@@ -238,21 +238,23 @@ impl<D: Disk> Store<D> {
         Ok(store)
     }
 
-    /// Rebuilds the tree by replaying the committed log. Writes nothing.
-    pub fn recover(disk: D) -> (store: Result<Store<D>, StoreError>)
-        requires
-            disk.model().quiet(),
+    /// Rebuilds the tree by replaying the committed log. Syncs first: a
+    /// killed process leaves its writes unsynced in the page cache.
+    pub fn recover(mut disk: D) -> (store: Result<Store<D>, StoreError>)
         ensures
             store matches Ok(store) ==> {
                 &&& store.inv()
                 &&& !store.failed()
-                &&& store.device() == disk.model()
+                &&& store.device() == disk.model().sync()
                 &&& recovered(Crashed { head: disk.model().head, body: disk.model().body }) == Some(
                     store.durable(),
                 )
                 &&& store.pending() == Seq::<SpecOp>::empty()
             },
     {
+        if disk.sync().is_err() {
+            return Err(StoreError::Io);
+        }
         let Ok(head) = disk.read_head() else {
             return Err(StoreError::Io);
         };

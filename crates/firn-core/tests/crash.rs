@@ -34,6 +34,7 @@ impl Rng {
 #[derive(Clone)]
 struct SimDisk(Rc<RefCell<Sim>>);
 
+#[derive(Clone)]
 struct Sim {
     head: Vec<u8>,
     heads: Vec<Vec<u8>>,
@@ -288,6 +289,51 @@ fn recovery_after_a_crash_at_any_device_call_is_a_committed_tree() {
                 "seed {seed}, budget {budget}"
             );
             if !failed {
+                break;
+            }
+        }
+    }
+}
+
+/// A process death keeps unsynced writes in the page cache, so the next
+/// mount reads a head a later power loss may still undo. The mount then
+/// checkpoints into the half that undone head names.
+#[test]
+fn a_power_loss_after_a_killed_checkpoint_and_a_remount_is_a_committed_tree() {
+    for seed in 1..=20 {
+        for killed in 0.. {
+            let mut rng = Rng(seed);
+            let disk = SimDisk::new(1 << 20);
+            let mut store = Store::format(disk.clone()).unwrap();
+            let mut next_ino = ROOT;
+            for _ in 0..50 {
+                step(&mut rng, &mut store, &mut next_ino).unwrap();
+            }
+            store.commit().unwrap();
+            let tree = dump(&store);
+            disk.set_budget(killed);
+            let died = store.checkpoint().is_err();
+            drop(store);
+            disk.set_budget(usize::MAX);
+            for crash_at in 0.. {
+                let remounted = SimDisk(Rc::new(RefCell::new(disk.0.borrow().clone())));
+                let mut store = Store::recover(remounted.clone()).expect("remount");
+                remounted.set_budget(crash_at);
+                let failed = store.checkpoint().is_err();
+                drop(store);
+                let recovered = Store::recover(remounted.crash(&mut rng)).unwrap_or_else(|e| {
+                    panic!("seed {seed}, killed {killed}, crash {crash_at}: {e:?}")
+                });
+                assert_eq!(
+                    dump(&recovered),
+                    tree,
+                    "seed {seed}, killed {killed}, crash {crash_at}"
+                );
+                if !failed {
+                    break;
+                }
+            }
+            if !died {
                 break;
             }
         }

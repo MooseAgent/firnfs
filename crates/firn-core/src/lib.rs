@@ -8,6 +8,7 @@ use vstd::prelude::*;
 
 pub mod digest;
 pub mod disk;
+pub mod hash;
 pub mod model;
 pub mod store;
 pub mod stored;

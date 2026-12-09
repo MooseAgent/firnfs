@@ -71,7 +71,6 @@ pub open spec fn has_entry(t: Tree, e: Entry) -> bool {
     t.contains_key(e.dir) && t[e.dir].names().contains_key(e.name)
 }
 
-/// The directory a node is linked in.
 pub open spec fn parent(t: Tree, i: Ino) -> Option<Ino> {
     if t.contains_key(i) && t[i].link is Some {
         Some(t[i].link.unwrap().dir)

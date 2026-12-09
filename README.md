@@ -182,6 +182,7 @@ Stronger than typical Linux filesystems:
 - A checkpoint rewrites the whole metadata log, and mount replays it. Both grow with the number of files and extents, not with the amount of data.
 - Space freed by an overwrite, a truncate or an unlink comes back at the next checkpoint. A full device triggers one.
 - A write that does not cover whole blocks reads the edge blocks first.
+- A write that fills the device part-way fails with `ENOSPC` and can leave its first part applied.
 - Each log half is 1/64 of the device, at least 1 MiB. The metadata of the tree has to fit in one half.
 - File data is not checksummed.
 - After the first I/O error the store stops writing to the device, and later mutations fail with `EIO`. A remount recovers the last commit.

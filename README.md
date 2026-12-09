@@ -58,7 +58,7 @@ log half 0 | log half 1 | data blocks (4096 bytes each)
 - A write first puts its bytes into free blocks, then updates the in-memory block map and queues a small record that names the extent. The record carries no data.
 - Nothing is overwritten in place. Overwriting a block allocates a new one. Blocks are freed only at a checkpoint, so every block the durable history refers to stays intact until the head has moved past that history.
 - Each successful operation is appended, encoded, to a pending buffer.
-- A commit syncs the data, appends the pending buffer to the log, syncs, then moves a head that records the committed length and its checksum, and syncs again. A crash before the head moves leaves the old history. A crash after leaves the new one.
+- A commit appends the pending buffer to the log and syncs, which also makes the data durable. Then it moves a head that records the committed length and its checksum, and syncs again. A crash before the head moves leaves the old history. A crash after leaves the new one.
 - Recovery reads the head, checks the checksums, and replays the committed log. It reads no file data.
 - A checkpoint keeps the log short and frees blocks. The head says which log half is live. A checkpoint writes a fresh log that rebuilds the current tree into the idle half, switches the head, and then treats every block the new log does not name as free. It runs at mount, when the log has doubled since the last checkpoint, and when the log or the data region is full.
 

@@ -104,10 +104,10 @@ impl Mount {
         if let Err(e) = state.write(ino, 0, content, meta.mtime) {
             // A symlink without its target must not stay behind.
             let _ = state.mutate(CoreOp::Unlink { at });
-            state.reap_if_unreferenced(ino);
+            self.engine.reap_if_unreferenced(&mut state, ino);
             return Err(errno(e));
         }
-        state.remember(ino);
+        self.engine.remember(ino);
         entry(&state, ino)
     }
 
@@ -124,7 +124,7 @@ impl Mount {
         }
         let at = link(parent, name);
         state.mutate(CoreOp::Unlink { at }).map_err(errno)?;
-        state.reap_if_unreferenced(child);
+        self.engine.reap_if_unreferenced(&mut state, child);
         Ok(())
     }
 
@@ -148,7 +148,7 @@ impl Mount {
         let (from, to) = (link(parent, name), link(newparent, newname));
         state.mutate(CoreOp::Rename { from, to }).map_err(errno)?;
         if let Some(replaced) = replaced {
-            state.reap_if_unreferenced(replaced);
+            self.engine.reap_if_unreferenced(&mut state, replaced);
         }
         Ok(())
     }
@@ -181,7 +181,7 @@ impl Mount {
     }
 
     fn list(&self, ino: Ino) -> Result<Arc<[Listed]>, Errno> {
-        let state = self.engine.lock();
+        let state = self.engine.view();
         let node = state.node(ino).ok_or(libc::ENOENT)?;
         let Body::Dir(names) = &node.body else {
             return Err(libc::ENOTDIR);
@@ -233,7 +233,7 @@ impl Mount {
     }
 
     fn statfs(&self) -> StatfsOut {
-        let state = self.engine.lock();
+        let state = self.engine.view();
         let store = state.store();
         let free = store.free_blocks();
         let files = store.fs().nodes().len() as u64;
@@ -257,24 +257,23 @@ impl Serve for Mount {
         let regular = |mode: u32, umask: u32| libc::S_IFREG | mode & !umask & PERM_MASK;
         match op {
             Op::Lookup { name } => {
-                let mut state = self.engine.lock();
+                let state = self.engine.view();
                 let found = child(&state, ino, name)?;
-                state.remember(found);
+                self.engine.remember(found);
                 out.put(&entry(&state, found)?)
             }
             Op::Forget { nlookup } => {
-                self.engine.lock().forget(ino, nlookup);
+                self.engine.forget(ino, nlookup);
                 Ok(())
             }
             Op::BatchForget { items } => {
-                let mut state = self.engine.lock();
-                forgets(items).for_each(|one| state.forget(one.nodeid, one.nlookup));
+                forgets(items).for_each(|one| self.engine.forget(one.nodeid, one.nlookup));
                 Ok(())
             }
-            Op::Getattr => out.put(&attr_out(&self.engine.lock(), ino)?),
+            Op::Getattr => out.put(&attr_out(&self.engine.view(), ino)?),
             Op::Setattr(set) => out.put(&self.setattr(ino, &set)?),
             Op::Readlink => {
-                let target = self.engine.lock().read(ino, 0, usize::MAX);
+                let target = self.engine.view().read(ino, 0, usize::MAX);
                 out.bytes(&target.map_err(errno)?)
             }
             Op::Symlink { name, target } => {
@@ -303,7 +302,7 @@ impl Serve for Mount {
             Op::Read(args) => {
                 let data = self
                     .engine
-                    .lock()
+                    .view()
                     .read(ino, args.offset, args.size as usize);
                 out.bytes(&data.map_err(errno)?)
             }

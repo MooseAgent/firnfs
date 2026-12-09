@@ -108,7 +108,7 @@ impl State {
     }
 
     pub fn node(&self, ino: Ino) -> Option<&Node> {
-        self.store.fs().nodes().get(&ino)
+        self.store.fs().get(ino)
     }
 
     /// A full log may be mostly garbage, so compact once before giving up.

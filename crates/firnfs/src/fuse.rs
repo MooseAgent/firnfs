@@ -3,7 +3,8 @@
 use crate::attr::{attr, errno, kind, nanos, now, PERM_MASK};
 use crate::engine::{link, Engine, State};
 use firn_core::model::{Ino, Meta, Op, NAME_MAX, ROOT};
-use firn_core::tree::{Body, Node};
+use firn_core::store::StoreError;
+use firn_core::tree::Body;
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     KernelConfig, LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
@@ -138,10 +139,19 @@ fn checked(name: &OsStr) -> Result<&[u8], Errno> {
 }
 
 fn child(state: &State, dir: Ino, name: &[u8]) -> Result<Ino, Errno> {
-    match &state.node(dir).ok_or(Errno::ENOENT)?.body {
-        Body::Dir(names) => names.get(name).ok_or(Errno::ENOENT),
-        Body::File(_) => Err(Errno::ENOTDIR),
-    }
+    state
+        .store()
+        .fs()
+        .lookup(dir, name)
+        .map_err(|e| errno(StoreError::Fs(e)))
+}
+
+fn read(state: &State, ino: Ino, offset: u64, size: usize) -> Result<&[u8], Errno> {
+    state
+        .store()
+        .fs()
+        .read(ino, offset, size)
+        .map_err(|e| errno(StoreError::Fs(e)))
 }
 
 fn entry(state: &State, ino: Ino) -> Result<FileAttr, Errno> {
@@ -149,13 +159,6 @@ fn entry(state: &State, ino: Ino) -> Result<FileAttr, Errno> {
         .node(ino)
         .map(|node| attr(ino, node))
         .ok_or(Errno::ENOENT)
-}
-
-fn file(node: &Node) -> Result<&[u8], Errno> {
-    match &node.body {
-        Body::File(data) => Ok(data),
-        Body::Dir(_) => Err(Errno::EISDIR),
-    }
 }
 
 fn reply_entry(reply: ReplyEntry, result: Result<FileAttr, Errno>) {
@@ -260,7 +263,7 @@ impl Filesystem for Mount {
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         let state = self.engine.lock();
-        match state.node(ino.0).ok_or(Errno::ENOENT).and_then(file) {
+        match read(&state, ino.0, 0, usize::MAX) {
             Ok(target) => reply.data(target),
             Err(e) => reply.error(e),
         }
@@ -383,12 +386,8 @@ impl Filesystem for Mount {
         reply: ReplyData,
     ) {
         let state = self.engine.lock();
-        match state.node(ino.0).ok_or(Errno::ENOENT).and_then(file) {
-            Ok(data) => {
-                let start = data.len().min(offset as usize);
-                let end = data.len().min(start + size as usize);
-                reply.data(&data[start..end]);
-            }
+        match read(&state, ino.0, offset, size as usize) {
+            Ok(data) => reply.data(data),
             Err(e) => reply.error(e),
         }
     }

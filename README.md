@@ -22,6 +22,7 @@ Stated against the model: the durable state is always a prefix of the operation 
 - Commit is atomic under crashes. Every device write in `Store::commit_within` carries a proof that each state a crash could leave recovers to the old history or the new one (`store.rs`).
 - Checkpoint is atomic under crashes and keeps the tree. Each state a crash could leave recovers to the old history or to a history whose replay is the current tree (`Store::checkpoint_within`).
 - Recovery returns exactly the history the device holds, and the tree it builds is the replay of that history (`store.rs`).
+- `lookup` and `read` return what the model says (`model/query.rs`, `tree/fs.rs`).
 
 ## What is trusted
 
@@ -30,11 +31,11 @@ Stated against the model: the durable state is always a prefix of the operation 
 - The device model in `disk/mod.rs`: a 16-byte head write is atomic, an unsynced body write may leave any bytes in its range, and sync makes earlier writes durable. `disk/file.rs` implements it over a file with no proof.
 - `tree/names.rs`: six specifications assumed of `BTreeMap<Vec<u8>, u64>`.
 - The specifications vstd assumes of the Rust standard library.
-- All of `crates/firnfs`: the FUSE adapter, the lock, inode allocation, and every read path.
+- All of `crates/firnfs`: the FUSE adapter, the lock, inode allocation, and the translation of nodes into attributes and directory listings.
 
 ## What is not proved
 
-- Reads. The shell reads the verified tree directly.
+- Attributes and directory listings. The shell builds them from the verified tree with no proof.
 - Linearizability. One mutex serializes everything, and the mutex is trusted.
 - Progress and timing. The model lets any mutation fail with `ENOSPC`.
 - Detection of media corruption. There are no checksums yet.

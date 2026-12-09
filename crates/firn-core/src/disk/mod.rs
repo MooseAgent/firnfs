@@ -8,6 +8,10 @@
 use crate::wire::HEAD_LEN;
 use vstd::prelude::*;
 
+mod file;
+
+pub use file::FileDisk;
+
 verus! {
 
 pub ghost struct DiskView {

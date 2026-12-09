@@ -1,7 +1,7 @@
 #[cfg(verus_keep_ghost)]
 use super::DiskView;
 use super::{Crashed, Disk, IoError};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -68,6 +68,12 @@ impl Disk for FileDisk {
 impl FileDisk {
     pub fn open(path: &Path) -> io::Result<FileDisk> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
+        file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => {
+                io::Error::new(io::ErrorKind::WouldBlock, "image in use by another process")
+            }
+            TryLockError::Error(e) => e,
+        })?;
         let cap = file.metadata()?.len().checked_sub(BODY_AT).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,

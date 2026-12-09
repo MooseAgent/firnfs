@@ -48,6 +48,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "firn-fuse"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "firnfs"
 version = "0.1.0"
 dependencies = [

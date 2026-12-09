@@ -102,16 +102,6 @@ impl Digest {
     }
 }
 
-pub fn digest_of(bytes: &[u8]) -> (digest: Digest)
-    ensures
-        digest == blake3(bytes@),
-{
-    let mut hasher = Hasher::new();
-    hasher.feed(bytes);
-    assert(hasher.fed() =~= bytes@);
-    hasher.digest()
-}
-
 /// A digest in the making. It can be read at any point and fed further.
 #[verifier::external_body]
 pub struct Hasher {
@@ -146,16 +136,6 @@ impl Hasher {
         let bytes = self.inner.finalize();
         let word = |at: usize| u64::from_le_bytes(bytes.as_bytes()[at..at + 8].try_into().expect("eight bytes"));
         Digest { a: word(0), b: word(8), c: word(16), d: word(24) }
-    }
-
-    pub fn feed_digest(&mut self, digest: &Digest)
-        ensures
-            final(self).fed() == old(self).fed() + enc_digest(*digest),
-    {
-        let mut bytes = Vec::with_capacity(DIGEST_LEN);
-        digest.put(&mut bytes);
-        assert(bytes@ =~= enc_digest(*digest));
-        self.feed(bytes.as_slice());
     }
 
     #[verifier::external_body]

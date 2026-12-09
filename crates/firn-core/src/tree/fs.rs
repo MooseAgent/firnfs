@@ -1,8 +1,8 @@
 use super::names::Names;
 use super::node::{copy, same, Body, Node};
-use crate::model::{Error, Ino, Link, Meta, Op, Tree, FILE_MAX, NAME_MAX, ROOT};
 #[cfg(verus_keep_ghost)]
 use crate::model::{self, apply_preserves_wf, init, init_wf, wf};
+use crate::model::{Error, Ino, Link, Meta, Op, Tree, FILE_MAX, NAME_MAX, ROOT};
 use std::collections::BTreeMap;
 use vstd::prelude::*;
 use vstd::slice::slice_to_vec;

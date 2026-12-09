@@ -73,7 +73,13 @@ impl SimDisk {
     fn crash(&self, rng: &mut Rng) -> SimDisk {
         let sim = self.0.borrow();
         let head = sim.heads[rng.below(sim.heads.len() as u64) as usize].clone();
-        let torn = |(i, &stable): (usize, &u8)| if sim.dirty[i] { rng.next() as u8 } else { stable };
+        let torn = |(i, &stable): (usize, &u8)| {
+            if sim.dirty[i] {
+                rng.next() as u8
+            } else {
+                stable
+            }
+        };
         SimDisk::quiet(head, sim.stable.iter().enumerate().map(torn).collect())
     }
 }
@@ -135,14 +141,22 @@ impl Disk for SimDisk {
 }
 
 } // verus!
-type Dump = Vec<(Ino, Meta, Option<(Ino, Vec<u8>)>, Result<Vec<u8>, Vec<(Vec<u8>, Ino)>>)>;
+type Dump = Vec<(
+    Ino,
+    Meta,
+    Option<(Ino, Vec<u8>)>,
+    Result<Vec<u8>, Vec<(Vec<u8>, Ino)>>,
+)>;
 
 fn dump(fs: &Fs) -> Dump {
     let node = |(ino, node): (&Ino, &firn_core::tree::Node)| {
         let link = node.link.as_ref().map(|link| (link.dir, link.name.clone()));
         let body = match &node.body {
             Body::File(data) => Ok(data.clone()),
-            Body::Dir(names) => Err(names.iter().map(|(name, ino)| (name.to_vec(), ino)).collect()),
+            Body::Dir(names) => Err(names
+                .iter()
+                .map(|(name, ino)| (name.to_vec(), ino))
+                .collect()),
         };
         (*ino, node.meta, link, body)
     };
@@ -154,20 +168,48 @@ fn random_op(rng: &mut Rng, fs: &Fs, next_ino: &mut Ino) -> Op<Vec<u8>> {
     let mut ino = || inos[rng.below(inos.len() as u64) as usize];
     let (a, b) = (ino(), ino());
     let mut name = || vec![b'a' + rng.below(4) as u8];
-    let (from, to) = (Link { dir: a, name: name() }, Link { dir: b, name: name() });
-    let meta = Meta { mode: rng.next() as u32, uid: 1, gid: 2, mtime: rng.next() };
+    let (from, to) = (
+        Link {
+            dir: a,
+            name: name(),
+        },
+        Link {
+            dir: b,
+            name: name(),
+        },
+    );
+    let meta = Meta {
+        mode: rng.next() as u32,
+        uid: 1,
+        gid: 2,
+        mtime: rng.next(),
+    };
     match rng.below(10) {
         0..=2 => {
             *next_ino += 1;
-            Op::Create { at: from, ino: *next_ino, dir: rng.below(3) == 0, meta }
+            Op::Create {
+                at: from,
+                ino: *next_ino,
+                dir: rng.below(3) == 0,
+                meta,
+            }
         }
         3 => Op::Unlink { at: from },
         4 => Op::Rename { from, to },
         5..=6 => {
             let data = (0..rng.below(300)).map(|_| rng.next() as u8).collect();
-            Op::Write { ino: a, off: rng.below(500), data, mtime: meta.mtime }
+            Op::Write {
+                ino: a,
+                off: rng.below(500),
+                data,
+                mtime: meta.mtime,
+            }
         }
-        7 => Op::Truncate { ino: a, len: rng.below(500), mtime: meta.mtime },
+        7 => Op::Truncate {
+            ino: a,
+            len: rng.below(500),
+            mtime: meta.mtime,
+        },
         8 => Op::SetMeta { ino: a, meta },
         _ => Op::Reap { ino: a },
     }
@@ -193,7 +235,11 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
         if rng.below(8) == 0 {
             let target = dump(store.fs());
             legal = vec![durable.clone(), target.clone()];
-            let done = if rng.below(4) == 0 { store.checkpoint() } else { store.commit() };
+            let done = if rng.below(4) == 0 {
+                store.checkpoint()
+            } else {
+                store.commit()
+            };
             match done {
                 Ok(()) => durable = target,
                 Err(StoreError::NoSpace) => {}
@@ -212,7 +258,10 @@ fn recovery_after_a_crash_at_any_device_call_is_a_committed_tree() {
         for budget in 0.. {
             let (failed, crashed, legal) = run(seed, budget);
             let recovered = Store::recover(crashed).expect("recover");
-            assert!(legal.contains(&dump(recovered.fs())), "seed {seed}, budget {budget}");
+            assert!(
+                legal.contains(&dump(recovered.fs())),
+                "seed {seed}, budget {budget}"
+            );
             if !failed {
                 break;
             }

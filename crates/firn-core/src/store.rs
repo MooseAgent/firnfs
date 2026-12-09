@@ -9,16 +9,16 @@
 use crate::disk::DiskView;
 use crate::disk::{Crashed, Disk};
 #[cfg(verus_keep_ghost)]
-use crate::model::{apply, apply_adds_only_created, created, init, replay};
-#[cfg(verus_keep_ghost)]
 use crate::model::ROOT;
+#[cfg(verus_keep_ghost)]
+use crate::model::{apply, apply_adds_only_created, created, init, replay};
 use crate::model::{Error, Ino, Op, SpecOp, Tree};
 use crate::tree::{expand, plan, Fs};
-use crate::wire::{get_head, get_op, op_len, put_head, put_op};
 #[cfg(verus_keep_ghost)]
 use crate::wire::{all_encodable, dec_head, dec_head_inverts_enc, dec_log, enc_log};
 #[cfg(verus_keep_ghost)]
 use crate::wire::{dec_inverts_enc_op, dec_log_concat, dec_log_inverts_enc};
+use crate::wire::{get_head, get_op, op_len, put_head, put_op};
 use vstd::prelude::*;
 
 verus! {

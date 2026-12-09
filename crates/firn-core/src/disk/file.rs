@@ -69,16 +69,21 @@ impl FileDisk {
     /// Assumes nobody else writes the file, so the device starts quiet.
     pub fn open(path: &Path) -> io::Result<FileDisk> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let cap = file
-            .metadata()?
-            .len()
-            .checked_sub(BODY_AT)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "image smaller than its head block"))?;
+        let cap = file.metadata()?.len().checked_sub(BODY_AT).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "image smaller than its head block",
+            )
+        })?;
         Ok(FileDisk { file, cap })
     }
 
     pub fn create(path: &Path, size: u64) -> io::Result<FileDisk> {
-        let file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
         file.set_len(size)?;
         drop(file);
         Self::open(path)

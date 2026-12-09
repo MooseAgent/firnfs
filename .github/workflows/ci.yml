@@ -28,5 +28,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - run: cargo fmt --check
       - run: cargo build --workspace --all-targets
       - run: cargo test --workspace

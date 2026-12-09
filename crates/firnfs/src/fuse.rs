@@ -5,9 +5,10 @@ use crate::engine::{link, Engine, State};
 use firn_core::model::{Ino, Meta, Op, NAME_MAX, ROOT};
 use firn_core::tree::{Body, Node};
 use fuser::{
-    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, KernelConfig,
-    LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
+    KernelConfig, LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
+    WriteFlags,
 };
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -39,7 +40,11 @@ pub struct Mount {
 
 impl Mount {
     pub fn new(engine: Arc<Engine>) -> Mount {
-        Mount { engine, listings: Mutex::default(), next_handle: Mutex::new(1) }
+        Mount {
+            engine,
+            listings: Mutex::default(),
+            next_handle: Mutex::new(1),
+        }
     }
 
     fn create_node(
@@ -54,10 +59,27 @@ impl Mount {
         let name = checked(name)?;
         let mut state = self.engine.lock();
         let ino = state.alloc_ino();
-        let meta = Meta { mode, uid: owner.uid, gid: owner.gid, mtime: now() };
-        state.mutate(Op::Create { at: link(parent.0, name), ino, dir, meta }).map_err(errno)?;
+        let meta = Meta {
+            mode,
+            uid: owner.uid,
+            gid: owner.gid,
+            mtime: now(),
+        };
+        state
+            .mutate(Op::Create {
+                at: link(parent.0, name),
+                ino,
+                dir,
+                meta,
+            })
+            .map_err(errno)?;
         if !content.is_empty() {
-            let write = Op::Write { ino, off: 0, data: content.to_vec(), mtime: meta.mtime };
+            let write = Op::Write {
+                ino,
+                off: 0,
+                data: content.to_vec(),
+                mtime: meta.mtime,
+            };
             state.mutate(write).map_err(errno)?;
         }
         state.remember(ino);
@@ -68,13 +90,19 @@ impl Mount {
         let name = checked(name)?;
         let mut state = self.engine.lock();
         let child = child(&state, parent.0, name)?;
-        let is_dir = state.node(child).is_some_and(|node| matches!(node.body, Body::Dir(_)));
+        let is_dir = state
+            .node(child)
+            .is_some_and(|node| matches!(node.body, Body::Dir(_)));
         match (dir, is_dir) {
             (true, false) => return Err(Errno::ENOTDIR),
             (false, true) => return Err(Errno::EISDIR),
             _ => {}
         }
-        state.mutate(Op::Unlink { at: link(parent.0, name) }).map_err(errno)?;
+        state
+            .mutate(Op::Unlink {
+                at: link(parent.0, name),
+            })
+            .map_err(errno)?;
         state.reap_if_unreferenced(child);
         Ok(())
     }
@@ -82,12 +110,21 @@ impl Mount {
     fn list(&self, ino: Ino) -> Result<Arc<[Listed]>, Errno> {
         let state = self.engine.lock();
         let node = state.node(ino).ok_or(Errno::ENOENT)?;
-        let Body::Dir(names) = &node.body else { return Err(Errno::ENOTDIR) };
+        let Body::Dir(names) = &node.body else {
+            return Err(Errno::ENOTDIR);
+        };
         let parent = node.link.as_ref().map_or(ROOT, |link| link.dir);
         let dots = [(&b"."[..], ino), (&b".."[..], parent)];
-        let listed = dots.into_iter().chain(names.iter()).filter_map(|(name, ino)| {
-            Some(Listed { ino, kind: kind(state.node(ino)?), name: name.to_vec() })
-        });
+        let listed = dots
+            .into_iter()
+            .chain(names.iter())
+            .filter_map(|(name, ino)| {
+                Some(Listed {
+                    ino,
+                    kind: kind(state.node(ino)?),
+                    name: name.to_vec(),
+                })
+            });
         Ok(listed.collect())
     }
 }
@@ -108,7 +145,10 @@ fn child(state: &State, dir: Ino, name: &[u8]) -> Result<Ino, Errno> {
 }
 
 fn entry(state: &State, ino: Ino) -> Result<FileAttr, Errno> {
-    state.node(ino).map(|node| attr(ino, node)).ok_or(Errno::ENOENT)
+    state
+        .node(ino)
+        .map(|node| attr(ino, node))
+        .ok_or(Errno::ENOENT)
 }
 
 fn file(node: &Node) -> Result<&[u8], Errno> {
@@ -151,10 +191,12 @@ impl Filesystem for Mount {
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let mut state = self.engine.lock();
-        let found = checked(name).and_then(|name| child(&state, parent.0, name)).and_then(|ino| {
-            state.remember(ino);
-            entry(&state, ino)
-        });
+        let found = checked(name)
+            .and_then(|name| child(&state, parent.0, name))
+            .and_then(|ino| {
+                state.remember(ino);
+                entry(&state, ino)
+            });
         reply_entry(reply, found);
     }
 
@@ -189,7 +231,13 @@ impl Filesystem for Mount {
         let mut state = self.engine.lock();
         let result = (|| {
             if let Some(len) = size {
-                state.mutate(Op::Truncate { ino, len, mtime: now() }).map_err(errno)?;
+                state
+                    .mutate(Op::Truncate {
+                        ino,
+                        len,
+                        mtime: now(),
+                    })
+                    .map_err(errno)?;
             }
             let old = state.node(ino).ok_or(Errno::ENOENT)?.meta;
             let meta = Meta {
@@ -233,7 +281,10 @@ impl Filesystem for Mount {
             return reply.error(Errno::EPERM);
         }
         let mode = libc::S_IFREG | mode & !umask & PERM_MASK;
-        reply_entry(reply, self.create_node(parent, name, false, mode, owner, &[]));
+        reply_entry(
+            reply,
+            self.create_node(parent, name, false, mode, owner, &[]),
+        );
     }
 
     fn mkdir(
@@ -247,7 +298,10 @@ impl Filesystem for Mount {
         reply: ReplyEntry,
     ) {
         let mode = libc::S_IFDIR | mode & !umask & PERM_MASK;
-        reply_entry(reply, self.create_node(parent, name, true, mode, owner, &[]));
+        reply_entry(
+            reply,
+            self.create_node(parent, name, true, mode, owner, &[]),
+        );
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
@@ -269,7 +323,10 @@ impl Filesystem for Mount {
     ) {
         let mode = libc::S_IFLNK | 0o777;
         let target = target.as_os_str().as_bytes();
-        reply_entry(reply, self.create_node(parent, link_name, false, mode, owner, target));
+        reply_entry(
+            reply,
+            self.create_node(parent, link_name, false, mode, owner, target),
+        );
     }
 
     fn rename(
@@ -303,7 +360,14 @@ impl Filesystem for Mount {
         reply_empty(reply, result);
     }
 
-    fn open(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE);
     }
 
@@ -341,18 +405,37 @@ impl Filesystem for Mount {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let write = Op::Write { ino: ino.0, off: offset, data: data.to_vec(), mtime: now() };
+        let write = Op::Write {
+            ino: ino.0,
+            off: offset,
+            data: data.to_vec(),
+            mtime: now(),
+        };
         match self.engine.lock().mutate(write) {
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => reply.error(errno(e)),
         }
     }
 
-    fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lock_owner: LockOwner, reply: ReplyEmpty) {
+    fn flush(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _lock_owner: LockOwner,
+        reply: ReplyEmpty,
+    ) {
         reply.ok();
     }
 
-    fn fsync(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) {
+    fn fsync(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
         reply_empty(reply, self.engine.fsync().map_err(errno));
     }
 
@@ -369,7 +452,14 @@ impl Filesystem for Mount {
         }
     }
 
-    fn readdir(&self, _req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
+    fn readdir(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectory,
+    ) {
         // Offset zero is a rewind, which must see the directory as it is now.
         let listing = if offset == 0 {
             match self.list(ino.0) {
@@ -394,12 +484,26 @@ impl Filesystem for Mount {
         reply.ok();
     }
 
-    fn releasedir(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, _flags: OpenFlags, reply: ReplyEmpty) {
+    fn releasedir(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
         self.listings.lock().unwrap().remove(&fh.0);
         reply.ok();
     }
 
-    fn fsyncdir(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) {
+    fn fsyncdir(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
         reply_empty(reply, self.engine.fsync().map_err(errno));
     }
 
@@ -410,7 +514,16 @@ impl Filesystem for Mount {
         let used = store.committed() + store.queued() as u64;
         let free = store.capacity().saturating_sub(used) / BLOCK;
         let files = store.fs().nodes().len() as u64;
-        reply.statfs(store.capacity() / BLOCK, free, free, files, u64::MAX - files, BLOCK as u32, NAME_MAX as u32, BLOCK as u32);
+        reply.statfs(
+            store.capacity() / BLOCK,
+            free,
+            free,
+            files,
+            u64::MAX - files,
+            BLOCK as u32,
+            NAME_MAX as u32,
+            BLOCK as u32,
+        );
     }
 
     fn create(
@@ -427,7 +540,13 @@ impl Filesystem for Mount {
     ) {
         let mode = libc::S_IFREG | mode & !umask & PERM_MASK;
         match self.create_node(parent, name, false, mode, owner, &[]) {
-            Ok(attr) => reply.created(&TTL, &attr, GENERATION, FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE),
+            Ok(attr) => reply.created(
+                &TTL,
+                &attr,
+                GENERATION,
+                FileHandle(0),
+                FopenFlags::FOPEN_KEEP_CACHE,
+            ),
             Err(e) => reply.error(e),
         }
     }

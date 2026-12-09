@@ -9,11 +9,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const PERM_MASK: u32 = 0o7777;
 
 pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos() as u64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos() as u64)
 }
 
 pub fn nanos(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos() as u64)
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos() as u64)
 }
 
 pub fn kind(node: &Node) -> FileType {
@@ -25,7 +28,12 @@ pub fn kind(node: &Node) -> FileType {
 }
 
 pub fn attr(ino: Ino, node: &Node) -> FileAttr {
-    let Meta { mode, uid, gid, mtime } = node.meta;
+    let Meta {
+        mode,
+        uid,
+        gid,
+        mtime,
+    } = node.meta;
     let time = UNIX_EPOCH + Duration::from_nanos(mtime);
     let (size, nlink) = match &node.body {
         Body::File(data) => (data.len() as u64, node.link.is_some() as u32),

@@ -29,7 +29,9 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args.as_slice() {
         ["mkfs", image, size] => mkfs(Path::new(image), size),
-        ["mount", image, mountpoint, options @ ..] => mount(Path::new(image), Path::new(mountpoint), options),
+        ["mount", image, mountpoint, options @ ..] => {
+            mount(Path::new(image), Path::new(mountpoint), options)
+        }
         _ => Err(USAGE.into()),
     };
     match done {
@@ -48,7 +50,11 @@ fn parse_size(text: &str) -> Result<u64, Failure> {
         Some(b'G') => (&text[..text.len() - 1], 1 << 30),
         _ => (text, 1),
     };
-    digits.parse::<u64>().ok().and_then(|n| n.checked_mul(unit)).ok_or_else(|| format!("bad size: {text}").into())
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(|| format!("bad size: {text}").into())
 }
 
 fn mkfs(image: &Path, size: &str) -> Result<(), Failure> {
@@ -56,8 +62,15 @@ fn mkfs(image: &Path, size: &str) -> Result<(), Failure> {
     let mut store = Store::format(disk).map_err(|e| format!("format: {e:?}"))?;
     // The root starts owned by uid 0. Hand it to whoever made the image.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-    let meta = Meta { mode: libc::S_IFDIR | 0o755, uid, gid, mtime: attr::now() };
-    store.mutate(&Op::SetMeta { ino: ROOT, meta }).map_err(|e| format!("format: {e:?}"))?;
+    let meta = Meta {
+        mode: libc::S_IFDIR | 0o755,
+        uid,
+        gid,
+        mtime: attr::now(),
+    };
+    store
+        .mutate(&Op::SetMeta { ino: ROOT, meta })
+        .map_err(|e| format!("format: {e:?}"))?;
     store.commit().map_err(|e| format!("format: {e:?}"))?;
     Ok(())
 }
@@ -76,7 +89,8 @@ fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failur
             _ => return Err(USAGE.into()),
         }
     }
-    let engine = Engine::open(FileDisk::open(image)?, durability).map_err(|e| format!("recover: {e:?}"))?;
+    let engine =
+        Engine::open(FileDisk::open(image)?, durability).map_err(|e| format!("recover: {e:?}"))?;
     engine.spawn_committer(every);
     let mut config = Config::default();
     config.mount_options = vec![

@@ -42,7 +42,11 @@ impl Bench {
         let root = std::env::temp_dir().join(format!("firnfs-{name}-{}", std::process::id()));
         fs::create_dir_all(root.join("mnt")).unwrap();
         fs::create_dir_all(root.join("ref")).unwrap();
-        let mkfs = Command::new(env!("CARGO_BIN_EXE_firnfs")).arg("mkfs").arg(root.join("img")).arg("64M").status();
+        let mkfs = Command::new(env!("CARGO_BIN_EXE_firnfs"))
+            .arg("mkfs")
+            .arg(root.join("img"))
+            .arg("64M")
+            .status();
         assert!(mkfs.unwrap().success());
         Some(Bench { root, server: None })
     }
@@ -57,7 +61,10 @@ impl Bench {
 
     fn mount(&mut self) {
         let mut server = Command::new(env!("CARGO_BIN_EXE_firnfs"));
-        server.arg("mount").arg(self.root.join("img")).arg(self.mnt());
+        server
+            .arg("mount")
+            .arg(self.root.join("img"))
+            .arg(self.mnt());
         self.server = Some(server.spawn().unwrap());
         let device = fs::metadata(&self.root).unwrap().dev();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -68,7 +75,10 @@ impl Bench {
     }
 
     fn unmount(&mut self) {
-        let _ = Command::new("fusermount3").arg("-u").arg(self.mnt()).status();
+        let _ = Command::new("fusermount3")
+            .arg("-u")
+            .arg(self.mnt())
+            .status();
         if let Some(mut server) = self.server.take() {
             let _ = server.wait();
         }
@@ -79,7 +89,10 @@ impl Bench {
             server.kill().unwrap();
             server.wait().unwrap();
         }
-        let _ = Command::new("fusermount3").arg("-u").arg(self.mnt()).status();
+        let _ = Command::new("fusermount3")
+            .arg("-u")
+            .arg(self.mnt())
+            .status();
     }
 }
 
@@ -95,7 +108,9 @@ impl Drop for Bench {
 fn step(rng: &mut Rng, root: &Path) -> String {
     let mut path = || {
         let depth = 1 + rng.below(3);
-        (0..depth).fold(root.to_path_buf(), |path, _| path.join(format!("n{}", rng.below(4))))
+        (0..depth).fold(root.to_path_buf(), |path, _| {
+            path.join(format!("n{}", rng.below(4)))
+        })
     };
     let (a, b) = (path(), path());
     let bytes: Vec<u8> = (0..rng.below(5000)).map(|_| rng.next() as u8).collect();
@@ -103,8 +118,14 @@ fn step(rng: &mut Rng, root: &Path) -> String {
     let outcome = match rng.below(9) {
         0 => fs::create_dir(&a),
         1 => File::create(&a).and_then(|mut file| file.write_all(&bytes)),
-        2 => File::options().write(true).open(&a).and_then(|file| file.write_all_at(&bytes, offset)),
-        3 => File::options().write(true).open(&a).and_then(|file| file.set_len(offset)),
+        2 => File::options()
+            .write(true)
+            .open(&a)
+            .and_then(|file| file.write_all_at(&bytes, offset)),
+        3 => File::options()
+            .write(true)
+            .open(&a)
+            .and_then(|file| file.set_len(offset)),
         4 => fs::remove_file(&a),
         5 => fs::remove_dir(&a),
         // Directories only move within their parent; elsewhere the two
@@ -119,7 +140,10 @@ fn step(rng: &mut Rng, root: &Path) -> String {
 
 fn snapshot(root: &Path) -> Vec<(PathBuf, String)> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) {
-        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
         entries.sort();
         for path in entries {
             let meta = fs::symlink_metadata(&path).unwrap();
@@ -130,7 +154,10 @@ fn snapshot(root: &Path) -> Vec<(PathBuf, String)> {
             } else {
                 format!("{:?}", fs::read(&path).unwrap())
             };
-            out.push((path.strip_prefix(root).unwrap().to_path_buf(), format!("{:o} {content}", meta.mode())));
+            out.push((
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                format!("{:o} {content}", meta.mode()),
+            ));
             if meta.is_dir() {
                 walk(root, &path, out);
             }
@@ -147,11 +174,17 @@ fn sync(dir: &Path) {
 
 #[test]
 fn mount_agrees_with_a_plain_directory() {
-    let Some(mut bench) = Bench::new("agree") else { return };
+    let Some(mut bench) = Bench::new("agree") else {
+        return;
+    };
     bench.mount();
     let (mut ours, mut theirs) = (Rng(42), Rng(42));
     for round in 0..3000 {
-        assert_eq!(step(&mut ours, &bench.mnt()), step(&mut theirs, &bench.reference()), "round {round}");
+        assert_eq!(
+            step(&mut ours, &bench.mnt()),
+            step(&mut theirs, &bench.reference()),
+            "round {round}"
+        );
     }
     let expected = snapshot(&bench.reference());
     assert_eq!(snapshot(&bench.mnt()), expected);
@@ -168,7 +201,9 @@ fn mount_agrees_with_a_plain_directory() {
 
 #[test]
 fn space_comes_back_after_overwrites() {
-    let Some(mut bench) = Bench::new("space") else { return };
+    let Some(mut bench) = Bench::new("space") else {
+        return;
+    };
     bench.mount();
     let block = vec![7u8; 4 << 20];
     // 64 MiB image, 32 MiB usable: forty rewrites only fit if old data is

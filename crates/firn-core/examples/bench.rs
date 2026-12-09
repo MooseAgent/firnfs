@@ -12,11 +12,26 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const IMAGE: u64 = 2 << 30;
-const META: Meta = Meta { mode: 0o100644, uid: 0, gid: 0, mtime: 0 };
+const META: Meta = Meta {
+    mode: 0o100644,
+    uid: 0,
+    gid: 0,
+    mtime: 0,
+};
 
 fn create(store: &mut Store<FileDisk>, dir: Ino, name: &str, ino: Ino, is_dir: bool) {
-    let at = Link { dir, name: name.as_bytes().to_vec() };
-    store.mutate(&Op::Create { at, ino, dir: is_dir, meta: META }).unwrap();
+    let at = Link {
+        dir,
+        name: name.as_bytes().to_vec(),
+    };
+    store
+        .mutate(&Op::Create {
+            at,
+            ino,
+            dir: is_dir,
+            meta: META,
+        })
+        .unwrap();
 }
 
 fn timed<T>(work: impl FnOnce() -> T) -> (T, Duration) {
@@ -25,11 +40,16 @@ fn timed<T>(work: impl FnOnce() -> T) -> (T, Duration) {
 }
 
 fn report(what: &str, count: u64, unit: &str, took: Duration) {
-    println!("{what:<34} {:>12.0} {unit}/s", count as f64 / took.as_secs_f64());
+    println!(
+        "{what:<34} {:>12.0} {unit}/s",
+        count as f64 / took.as_secs_f64()
+    );
 }
 
 fn main() {
-    let path = std::env::args().nth(1).expect("usage: bench <scratch image path>");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: bench <scratch image path>");
     let path = Path::new(&path);
     let mut store = Store::format(FileDisk::create(path, IMAGE).unwrap()).unwrap();
     let mut ino = ROOT;
@@ -44,7 +64,12 @@ fn main() {
     let blocks = 2048u64;
     let ((), took) = timed(|| {
         for n in 0..blocks {
-            let write = Op::Write { ino: file, off: n * block.len() as u64, data: block.clone(), mtime: 0 };
+            let write = Op::Write {
+                ino: file,
+                off: n * block.len() as u64,
+                data: block.clone(),
+                mtime: 0,
+            };
             store.mutate(&write).unwrap();
             if n % 64 == 63 {
                 store.commit().unwrap();
@@ -52,7 +77,12 @@ fn main() {
         }
         store.commit().unwrap();
     });
-    report("append 128 KiB, commit per 8 MiB", blocks * block.len() as u64 >> 20, "MiB", took);
+    report(
+        "append 128 KiB, commit per 8 MiB",
+        blocks * block.len() as u64 >> 20,
+        "MiB",
+        took,
+    );
 
     let dir = fresh();
     create(&mut store, ROOT, "small", dir, true);
@@ -68,7 +98,12 @@ fn main() {
     let commits = 200u64;
     let ((), took) = timed(|| {
         for n in 0..commits {
-            store.mutate(&Op::SetMeta { ino: file, meta: Meta { mtime: n, ..META } }).unwrap();
+            store
+                .mutate(&Op::SetMeta {
+                    ino: file,
+                    meta: Meta { mtime: n, ..META },
+                })
+                .unwrap();
             store.commit().unwrap();
         }
     });
@@ -77,11 +112,22 @@ fn main() {
     let log = store.committed();
     let (done, took) = timed(|| store.checkpoint());
     done.unwrap();
-    println!("{:<34} {:>12.2} s  ({} -> {} MiB of log)", "checkpoint", took.as_secs_f64(), log >> 20, store.committed() >> 20);
+    println!(
+        "{:<34} {:>12.2} s  ({} -> {} MiB of log)",
+        "checkpoint",
+        took.as_secs_f64(),
+        log >> 20,
+        store.committed() >> 20
+    );
 
     drop(store);
     let (store, took) = timed(|| Store::recover(FileDisk::open(path).unwrap()));
-    println!("{:<34} {:>12.2} s  ({} nodes)", "recover", took.as_secs_f64(), store.unwrap().fs().nodes().len());
+    println!(
+        "{:<34} {:>12.2} s  ({} nodes)",
+        "recover",
+        took.as_secs_f64(),
+        store.unwrap().fs().nodes().len()
+    );
 
     std::fs::remove_file(path).unwrap();
 }

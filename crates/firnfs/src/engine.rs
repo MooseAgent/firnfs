@@ -41,15 +41,31 @@ const SMALL_LOG: u64 = 1 << 20;
 impl Engine {
     pub fn open(disk: FileDisk, durability: Durability) -> Result<Arc<Engine>, StoreError> {
         let store = Store::recover(disk)?;
-        let next_ino = store.fs().nodes().keys().next_back().map_or(ROOT, |last| *last) + 1;
-        let mut state = State { store, next_ino, lookups: HashMap::new(), compact: 0 };
+        let next_ino = store
+            .fs()
+            .nodes()
+            .keys()
+            .next_back()
+            .map_or(ROOT, |last| *last)
+            + 1;
+        let mut state = State {
+            store,
+            next_ino,
+            lookups: HashMap::new(),
+            compact: 0,
+        };
         state.reap_orphans()?;
         state.checkpoint()?;
-        Ok(Arc::new(Engine { state: Mutex::new(state), durability }))
+        Ok(Arc::new(Engine {
+            state: Mutex::new(state),
+            durability,
+        }))
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn fsync(&self) -> Result<(), StoreError> {
@@ -76,7 +92,9 @@ impl Engine {
         let engine = Arc::downgrade(self);
         thread::spawn(move || loop {
             thread::sleep(every);
-            let Some(engine) = engine.upgrade() else { return };
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
             if engine.commit().is_err() {
                 return;
             }
@@ -126,7 +144,9 @@ impl State {
     }
 
     pub fn forget(&mut self, ino: Ino, count: u64) {
-        let Some(held) = self.lookups.get_mut(&ino) else { return };
+        let Some(held) = self.lookups.get_mut(&ino) else {
+            return;
+        };
         *held = held.saturating_sub(count);
         if *held == 0 {
             self.lookups.remove(&ino);
@@ -148,10 +168,15 @@ impl State {
             .filter(|(ino, node)| **ino != ROOT && node.link.is_none())
             .map(|(ino, _)| *ino)
             .collect();
-        orphans.into_iter().try_for_each(|ino| self.store.mutate(&Op::Reap { ino }))
+        orphans
+            .into_iter()
+            .try_for_each(|ino| self.store.mutate(&Op::Reap { ino }))
     }
 }
 
 pub fn link(dir: Ino, name: &[u8]) -> Link<Vec<u8>> {
-    Link { dir, name: name.to_vec() }
+    Link {
+        dir,
+        name: name.to_vec(),
+    }
 }

@@ -151,29 +151,24 @@ The store alone, without FUSE (`cargo run --release --example bench -- <scratch 
 | Checkpoint 50,000 files | 0.12 to 0.31 s |
 | Recover them | 0.05 to 0.07 s |
 
-Through the mount, against ext4 on the same disk, one run each:
+Through the mount, against ext4 on the same disk, two runs for each transport:
 
-| Workload | firnfs | ext4 |
-| --- | --- | --- |
-| Write 1 GiB sequentially, then `fsync` | 265 to 480 MiB/s | 1,264 MiB/s |
-| Read it back from the page cache | 5,600 MiB/s | 6,500 MiB/s |
-| Overwrite random 4 KiB blocks | 34,000 to 77,000 /s | 54,000 /s |
-| Create a 4 KiB file | 4,000 to 5,500 /s | 59,000 /s |
-| Open and read a 4 KiB file | 383,000 /s | 358,000 /s |
-| Append 512 bytes, then `fsync` | 3,100 to 5,700 /s | 9,600 /s |
-| Unlink | 10,600 /s | 200,000 /s |
+| Workload | `/dev/fuse` | io_uring | ext4 |
+| --- | --- | --- | --- |
+| Write 1 GiB sequentially, then `fsync` | 600 to 620 MiB/s | 590 to 690 MiB/s | 1,965 MiB/s |
+| Read it back from the page cache | 5,500 to 6,700 MiB/s | 5,300 to 5,600 MiB/s | 7,300 MiB/s |
+| Overwrite random 4 KiB blocks | 21,000 to 22,000 /s | 29,000 to 30,000 /s | 48,000 /s |
+| Create a 4 KiB file | 7,000 to 7,200 /s | 15,500 to 16,700 /s | 74,800 /s |
+| Open and read a 4 KiB file | 370,000 to 404,000 /s | 309,000 to 465,000 /s | 375,000 /s |
+| Append 512 bytes, then `fsync` | 5,000 to 5,700 /s | 6,500 to 7,000 /s | 9,100 /s |
+| Unlink | 15,300 to 15,600 /s | 40,500 /s | 202,000 /s |
+| `stat` of a missing name (one round trip) | 32,000 /s | 217,000 /s | 638,000 /s |
 
-Cached reads match ext4, because the kernel serves them without calling the server. Everything that has to reach the server is slower, by 3 to 20 times for metadata. The store is not the limit there: it does two orders of magnitude more operations per second than the mount delivers. The limit is the number of requests and the cost of each. Creating, writing and closing a small file takes about five requests, each a round trip between the kernel and the server process.
+Cached reads match ext4, because the kernel serves them without calling the server. Everything that has to reach the server is slower: with io_uring, about 5 times for create and unlink, 3 times for sequential writes, and less than 2 times for small overwrites and `fsync`. The store is not the limit there: it does an order of magnitude more operations per second than the mount delivers. The limit is the number of requests an operation takes and the cost of each.
 
-The table above is over `/dev/fuse`. There a round trip costs about 28 us on this VM when the server wakes on another core, and about 3 us on the same core. Over io_uring the server always answers on the caller's core. Same build, two runs of each transport:
+Over `/dev/fuse` a round trip costs about 28 microseconds on this VM when the server wakes on another core, and about 3 on the same core. Over io_uring the server always answers on the caller's core. The cross-core cost is probably higher in a VM than on bare metal, so expect a smaller gain there.
 
-| Workload | `/dev/fuse` | io_uring |
-| --- | --- | --- |
-| `stat` of a missing name (one round trip) | 32,000 to 89,000 /s | 176,000 to 178,000 /s |
-| Create a 4 KiB file | 4,800 to 4,900 /s | 9,300 to 9,400 /s |
-| Unlink | 11,400 to 12,500 /s | 25,400 to 26,200 /s |
-
-Sequential and random writes did not change beyond the noise. The cross-core cost is probably higher in a VM than on bare metal, so expect a smaller gain there.
+The kernel's writeback cache is off by default. With `--writeback-cache` the kernel batches small writes, and random 4 KiB overwrites rose to between 66,000 and 91,000 per second over io_uring. The kernel then also owns file times and sends them in requests of their own: create fell by about 20%, unlink by 35%, and append with `fsync` by 40%. firnfs already acknowledges a write without waiting for the device, so the second cache buys little elsewhere.
 
 The commit numbers flatter the design on this VM, where `fdatasync` costs about 0.1 ms. On a device that really flushes, the commit rate is the flush rate.
 

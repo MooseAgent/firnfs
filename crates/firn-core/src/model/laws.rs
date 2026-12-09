@@ -157,6 +157,44 @@ pub proof fn apply_preserves_wf(t: Tree, op: SpecOp)
     }
 }
 
+pub open spec fn same_but_names(a: Node, b: Node) -> bool {
+    a.meta == b.meta && a.link == b.link && a.body is Dir == b.body is Dir && a.data() == b.data()
+}
+
+/// Entries and links are inverse, so two well-formed trees that agree on
+/// everything but directory contents agree on those too.
+pub proof fn links_determine_names(a: Tree, b: Tree)
+    requires
+        wf(a),
+        wf(b),
+        a.dom() == b.dom(),
+        forall|i: Ino| a.contains_key(i) ==> same_but_names(#[trigger] a[i], b[i]),
+    ensures
+        a == b,
+{
+    assert forall|i: Ino| a.contains_key(i) implies a[i] == b[i] by {
+        assert(same_but_names(a[i], b[i]));
+        let (x, y) = (a[i].names(), b[i].names());
+        assert forall|name: Seq<u8>|
+            #![trigger x.contains_key(name)]
+            #![trigger y.contains_key(name)]
+            x.contains_key(name) == y.contains_key(name) && (x.contains_key(name) ==> x[name] == y[name]) by {
+            let e = Link { dir: i, name };
+            if has_entry(a, e) {
+                assert(same_but_names(a[target(a, e)], b[target(a, e)]));
+                assert(b.contains_key(target(a, e)));
+            }
+            if has_entry(b, e) {
+                assert(a.contains_key(target(b, e)));
+                assert(same_but_names(a[target(b, e)], b[target(b, e)]));
+            }
+        }
+        assert(x =~= y);
+        assert(a[i].body == b[i].body);
+    }
+    assert(a =~= b);
+}
+
 /// Inodes an operation may add to the tree.
 pub open spec fn created(op: SpecOp) -> Set<Ino> {
     match op {

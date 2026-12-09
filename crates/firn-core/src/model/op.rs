@@ -10,7 +10,6 @@ pub enum Error {
     NotDir,
     IsDir,
     NotEmpty,
-    CrossDir,
     Invalid,
     TooBig,
 }
@@ -162,6 +161,18 @@ pub open spec fn unlink(t: Tree, at: Entry) -> Result<Tree, Error> {
 /// A directory may only be renamed within its parent, which rules out
 /// cycles without an ancestor walk. A file may replace a file and a
 /// directory an empty directory; the replaced node becomes an orphan.
+/// Whether `ino` is `top` or lies below it, climbing at most `fuel` links.
+pub open spec fn under(t: Tree, top: Ino, ino: Ino, fuel: nat) -> bool
+    decreases fuel,
+{
+    ino == top || (fuel > 0 && t.contains_key(ino) && t[ino].link is Some && under(
+        t,
+        top,
+        t[ino].link.unwrap().dir,
+        (fuel - 1) as nat,
+    ))
+}
+
 pub open spec fn rename(t: Tree, from: Entry, to: Entry) -> Result<Tree, Error> {
     if !valid_name(to.name) {
         Err(Error::Invalid)
@@ -175,8 +186,8 @@ pub open spec fn rename(t: Tree, from: Entry, to: Entry) -> Result<Tree, Error> 
         Ok(t)
     } else {
         let moved = target(t, from);
-        if t[moved].body is Dir && from.dir != to.dir {
-            Err(Error::CrossDir)
+        if t[moved].body is Dir && under(t, moved, to.dir, t.dom().len()) {
+            Err(Error::Invalid)
         } else if has_entry(t, to) && t[target(t, to)].body is Dir != t[moved].body is Dir {
             Err(
                 if t[moved].body is Dir {

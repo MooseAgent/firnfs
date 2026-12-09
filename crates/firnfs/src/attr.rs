@@ -65,7 +65,6 @@ pub fn errno(error: StoreError) -> Errno {
         StoreError::Fs(Error::NotDir) => Errno::ENOTDIR,
         StoreError::Fs(Error::IsDir) => Errno::EISDIR,
         StoreError::Fs(Error::NotEmpty) => Errno::ENOTEMPTY,
-        StoreError::Fs(Error::CrossDir) => Errno::EXDEV,
         StoreError::Fs(Error::Invalid) => Errno::EINVAL,
         StoreError::Fs(Error::TooBig) => Errno::EFBIG,
         StoreError::NoSpace => Errno::ENOSPC,

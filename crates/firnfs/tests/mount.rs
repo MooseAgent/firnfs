@@ -128,9 +128,6 @@ fn step(rng: &mut Rng, root: &Path) -> String {
             .and_then(|file| file.set_len(offset)),
         4 => fs::remove_file(&a),
         5 => fs::remove_dir(&a),
-        // Directories only move within their parent; elsewhere the two
-        // filesystems would disagree by design.
-        6 if a.is_dir() => fs::rename(&a, a.with_file_name("moved")),
         6 => fs::rename(&a, &b),
         7 => symlink(format!("n{}", rng.below(4)), &a),
         _ => fs::read(&a).map(drop),

@@ -364,6 +364,36 @@ impl Fs {
         Ok(())
     }
 
+    fn under(&self, Ghost(body): Ghost<Seq<u8>>, top: Ino, ino: Ino) -> (yes: bool)
+        requires
+            self.inv(body),
+        ensures
+            yes == model::under(self.tree(body), top, ino, self.tree(body).dom().len()),
+    {
+        let ghost tree = self.tree(body);
+        let mut at = ino;
+        let mut fuel = self.len(Ghost(body));
+        loop
+            invariant
+                self.sound(),
+                tree == self.tree(body),
+                model::under(tree, top, ino, tree.dom().len()) == model::under(tree, top, at, fuel as nat),
+            decreases fuel,
+        {
+            if at == top {
+                return true;
+            }
+            if fuel == 0 {
+                return false;
+            }
+            let Some(Node { link: Some(link), .. }) = self.peek(Ghost(body), at) else {
+                return false;
+            };
+            at = link.dir;
+            fuel -= 1;
+        }
+    }
+
     fn rename(&mut self, Ghost(body): Ghost<Seq<u8>>, from: &Link<Vec<u8>>, to: &Link<Vec<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
@@ -387,8 +417,8 @@ impl Fs {
             return Err(Error::NotFound);
         };
         let moving_dir = node.is_dir();
-        if moving_dir && from.dir != to.dir {
-            return Err(Error::CrossDir);
+        if moving_dir && self.under(Ghost(body), moved, to.dir) {
+            return Err(Error::Invalid);
         }
         if let Some(replaced) = replaced {
             assert(model::has_entry(self.tree(body), to@));

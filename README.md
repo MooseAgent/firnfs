@@ -147,6 +147,18 @@ Stronger than typical Linux filesystems:
 - Each file is one contiguous buffer, so growing a large file can copy it.
 - After the first I/O error the store stops writing to the device, and later mutations fail with `EIO`.
 
+## Roadmap
+
+In priority order:
+
+1. Keep file data on the device and only metadata in memory. This removes the RAM bound, the second copy during a checkpoint, and the replay of data at mount. It is the largest change and the one the rest of the design was planned around.
+2. Commit without stalling operations, by handing the pending buffer to a committer. The invariant then has three histories: durable, in flight, and pending.
+3. Checksums on the head and on log frames, so recovery detects corruption the device model does not cover.
+4. Prove the assumed specifications in `tree/names.rs`, or drop them when vstd gains ordering laws for byte strings.
+5. Prove the namespace acyclic, then allow renaming a directory into another parent.
+6. Per-file `fsync`: a partial order on durable operations, so `fsync(file)` flushes only what that file depends on.
+7. Extended attributes and hard links, if real workloads need them.
+
 ## Name
 
 Firn is snow that has survived a melt season and is compacting into glacier ice. Fresh snow is memory, each layer is a commit, and the ice below is the durable state, laid down in order.

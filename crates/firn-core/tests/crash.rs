@@ -240,15 +240,16 @@ fn step(rng: &mut Rng, store: &mut Store<SimDisk>, next_ino: &mut Ino) -> Result
         gid: 2,
         mtime: rng.next(),
     };
-    // Offsets and sizes land on block edges about half the time, so both
-    // accepted and refused shapes are exercised.
-    let size = rng.below(4) * BLOCK
-        + if rng.below(2) == 0 {
-            0
-        } else {
-            rng.below(BLOCK)
-        };
-    let (off, dir) = (rng.below(4) * BLOCK, rng.below(3) == 0);
+    // Offsets and sizes land on block edges about half the time.
+    let ragged = |rng: &mut Rng| {
+        rng.below(4) * BLOCK
+            + if rng.below(2) == 0 {
+                0
+            } else {
+                rng.below(BLOCK)
+            }
+    };
+    let (size, off, dir) = (ragged(rng), ragged(rng), rng.below(3) == 0);
     let done = match rng.below(10) {
         0..=2 => {
             *next_ino += 1;
@@ -263,21 +264,9 @@ fn step(rng: &mut Rng, store: &mut Store<SimDisk>, next_ino: &mut Ino) -> Result
         4 => store.mutate(&Op::Rename { from, to }),
         5..=6 => {
             let data: Vec<u8> = (0..size.max(1)).map(|_| rng.next() as u8).collect();
-            let mut written = 0;
-            let mut done = Ok(());
-            while done.is_ok() && written < data.len() {
-                match store.write_run(a, off + written as u64, &data[written..], meta.mtime) {
-                    Ok(n) => written += n,
-                    Err(e) => done = Err(e),
-                }
-            }
-            done
+            store.pwrite(a, off, &data, meta.mtime)
         }
-        7 => store.mutate(&Op::Truncate {
-            ino: a,
-            len: size,
-            mtime: meta.mtime,
-        }),
+        7 => store.ptruncate(a, size, meta.mtime),
         8 => store.mutate(&Op::SetMeta { ino: a, meta }),
         _ => store.mutate(&StoredOp::Reap { ino: a }),
     };

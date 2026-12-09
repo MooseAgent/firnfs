@@ -5,6 +5,7 @@ mod acyclic;
 mod history;
 mod laws;
 mod op;
+mod posix;
 mod query;
 mod state;
 
@@ -15,6 +16,8 @@ pub use history::*;
 #[cfg(verus_keep_ghost)]
 pub use laws::*;
 pub use op::*;
+#[cfg(verus_keep_ghost)]
+pub use posix::*;
 #[cfg(verus_keep_ghost)]
 pub use query::*;
 pub use state::*;

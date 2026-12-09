@@ -5,7 +5,7 @@ use super::marks::Marks;
 use crate::disk::below;
 use crate::disk::{Disk, Extent};
 #[cfg(verus_keep_ghost)]
-use crate::model::{apply, init, lookup, read, replay, Link, SpecOp, Tree, BLOCK, ROOT};
+use crate::model::{apply, file_at, init, lookup, read, replay, Link, SpecOp, Tree, BLOCK, ROOT};
 use crate::model::{Error, Ino, Op};
 #[cfg(verus_keep_ghost)]
 use crate::stored::{covered, extent, resolve, resolve_all, resolve_depends_on_covered};
@@ -317,6 +317,21 @@ impl Image {
             resolve_all(ops, a) == resolve_all(ops, b),
     {
         old.ignores_unmarked(ops, a, b);
+    }
+
+    pub fn size(&self, ino: Ino, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (size: Result<
+        u64,
+        Error,
+    >)
+        requires
+            self.inv(ops, body),
+        ensures
+            match size {
+                Ok(size) => file_at(self.tree(body), ino) is Ok && size == self.tree(body)[ino].data().len(),
+                Err(e) => file_at(self.tree(body), ino) == Err::<(), Error>(e),
+            },
+    {
+        self.fs.size(Ghost(body), ino)
     }
 
     pub closed spec fn same_fs(&self, other: &Image) -> bool {

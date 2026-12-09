@@ -11,6 +11,7 @@ mod error;
 mod image;
 mod layout;
 mod marks;
+mod posix;
 mod store;
 
 pub use error::*;

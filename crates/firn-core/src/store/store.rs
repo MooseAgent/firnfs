@@ -7,7 +7,7 @@ use crate::hash::Hasher;
 use crate::hash::{blake3, no_collision};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
-    apply, apply_adds_only_created, created, init, lookup, read, replay, replay_wf,
+    apply, apply_adds_only_created, created, file_at, init, lookup, read, replay, replay_wf,
 };
 use crate::model::{Error, Ino, Op, Tree, BLOCK, FILE_MAX};
 #[cfg(verus_keep_ghost)]
@@ -2517,6 +2517,26 @@ impl<D: Disk> Store<D> {
         }
     }
 
+
+    /// The size of a file.
+    pub fn size(&self, ino: Ino) -> (size: Result<u64, StoreError>)
+        requires
+            self.inv(),
+        ensures
+            match size {
+                Ok(size) => !self.failed() && file_at(self@, ino) is Ok && size == self@[ino].data().len(),
+                Err(StoreError::Fs(e)) => !self.failed() && file_at(self@, ino) == Err::<(), Error>(e),
+                Err(_) => true,
+            },
+    {
+        if self.failed {
+            return Err(StoreError::Io);
+        }
+        match self.image.size(ino, Ghost(self.all()), Ghost(self.disk.model().body)) {
+            Ok(size) => Ok(size),
+            Err(e) => Err(StoreError::Fs(e)),
+        }
+    }
 
     /// Bytes of log on the device.
     pub fn committed(&self) -> u64 {

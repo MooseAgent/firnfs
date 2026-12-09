@@ -217,6 +217,18 @@ impl Fs {
         }
     }
 
+    pub fn size(&self, Ghost(body): Ghost<Seq<u8>>, ino: Ino) -> (size: Result<u64, Error>)
+        requires
+            self.inv(body),
+        ensures
+            match size {
+                Ok(size) => model::file_at(self.tree(body), ino) is Ok && size == self.tree(body)[ino].data().len(),
+                Err(e) => model::file_at(self.tree(body), ino) == Err::<(), Error>(e),
+            },
+    {
+        self.size_of(Ghost(body), ino)
+    }
+
     fn size_of(&self, Ghost(body): Ghost<Seq<u8>>, ino: Ino) -> (size: Result<u64, Error>)
         requires
             self.sound(),

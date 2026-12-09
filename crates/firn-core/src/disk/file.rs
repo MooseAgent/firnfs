@@ -3,7 +3,6 @@ use super::DiskView;
 use super::{Crashed, Disk, Done, IoError, Pending};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use vstd::prelude::*;
@@ -94,19 +93,26 @@ impl FileDisk {
         Ok(FileDisk { file, cap })
     }
 
-    pub fn create(path: &Path, size: u64) -> io::Result<FileDisk> {
+    /// Creates an image of `size` bytes. Unless `sparse`, every byte is
+    /// written once. A host filesystem is slow the first time a block of a
+    /// file is written, and firnfs never overwrites in place, so on a sparse
+    /// or merely reserved image every write would pay that.
+    pub fn create(path: &Path, size: u64, sparse: bool) -> io::Result<FileDisk> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(path)?;
         file.set_len(size)?;
-        // In a sparse image every flush also waits for the host filesystem
-        // to journal the blocks it just allocated.
-        // SAFETY: plain syscall on an open descriptor.
-        match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, size as libc::off_t) } {
-            0 | libc::EOPNOTSUPP | libc::EINVAL => {}
-            errno => return Err(io::Error::from_raw_os_error(errno)),
+        if !sparse {
+            let zeros = vec![0u8; 1 << 20];
+            let mut at = 0;
+            while at < size {
+                let step = zeros.len().min((size - at) as usize);
+                file.write_all_at(&zeros[..step], at)?;
+                at += step as u64;
+            }
+            file.sync_all()?;
         }
         drop(file);
         Self::open(path)

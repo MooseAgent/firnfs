@@ -12,10 +12,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const USAGE: &str = "\
-usage: firnfs mkfs <image> <size>[K|M|G]
+usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
        firnfs mount <image> <mountpoint> [options]
 
-mkfs   creates <image> holding an empty filesystem
+mkfs   creates <image> holding an empty filesystem and writes every
+       byte of it once; --sparse skips that and leaves writes slower
 mount  serves <image> at <mountpoint> until it is unmounted
 
 --commit-ms <n>     commit pending work every n milliseconds (default 50)
@@ -34,7 +35,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args.as_slice() {
-        ["mkfs", image, size] => mkfs(Path::new(image), size),
+        ["mkfs", image, size] => mkfs(Path::new(image), size, false),
+        ["mkfs", image, size, "--sparse"] => mkfs(Path::new(image), size, true),
         ["mount", image, mountpoint, options @ ..] => {
             mount(Path::new(image), Path::new(mountpoint), options)
         }
@@ -63,8 +65,8 @@ fn parse_size(text: &str) -> Result<u64, Failure> {
         .ok_or_else(|| format!("bad size: {text}").into())
 }
 
-fn mkfs(image: &Path, size: &str) -> Result<(), Failure> {
-    let disk = FileDisk::create(image, parse_size(size)?)?;
+fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
+    let disk = FileDisk::create(image, parse_size(size)?, sparse)?;
     let mut store = Store::format(disk).map_err(|e| format!("format: {e:?}"))?;
     // The root starts owned by uid 0. Hand it to whoever made the image.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };

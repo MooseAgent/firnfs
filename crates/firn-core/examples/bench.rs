@@ -51,7 +51,7 @@ fn main() {
         .nth(1)
         .expect("usage: bench <scratch image path>");
     let path = Path::new(&path);
-    let mut store = Store::format(FileDisk::create(path, IMAGE).unwrap()).unwrap();
+    let mut store = Store::format(FileDisk::create(path, IMAGE, false).unwrap()).unwrap();
     let mut ino = ROOT;
     let mut fresh = || {
         ino += 1;

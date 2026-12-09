@@ -158,9 +158,6 @@ pub open spec fn unlink(t: Tree, at: Entry) -> Result<Tree, Error> {
     }
 }
 
-/// A directory may only be renamed within its parent, which rules out
-/// cycles without an ancestor walk. A file may replace a file and a
-/// directory an empty directory; the replaced node becomes an orphan.
 /// Whether `ino` is `top` or lies below it, climbing at most `fuel` links.
 pub open spec fn under(t: Tree, top: Ino, ino: Ino, fuel: nat) -> bool
     decreases fuel,
@@ -173,6 +170,9 @@ pub open spec fn descends(t: Tree, top: Ino, ino: Ino) -> bool {
     exists|fuel: nat| under(t, top, ino, fuel)
 }
 
+/// A directory cannot move into itself or anything below it. A file may
+/// replace a file and a directory an empty directory; the replaced node
+/// becomes an orphan.
 pub open spec fn rename(t: Tree, from: Entry, to: Entry) -> Result<Tree, Error> {
     if !valid_name(to.name) {
         Err(Error::Invalid)

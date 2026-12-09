@@ -25,6 +25,7 @@ Stated against the model: the durable state is always a prefix of the operation 
 - Commit is atomic under crashes, and operations may run while it flushes. A commit goes in two steps (`seal` and `settle` in `store/store.rs`), and the store is free between them. Every device write, by the commit or by an operation running beside it, carries a proof that each state a crash could leave recovers to the durable history, alone or with the whole batch in flight.
 - Checkpoint is atomic under crashes and keeps the tree. Each state a crash could leave recovers to the old history or to a history whose replay is the current tree (`Store::checkpoint_within`).
 - Recovery returns the history of the newest head the device bears out: the log has the digest the head names, and so does the data that head vouches for. Data a head does not vouch for was durable before the head was written. After any crash that is the durable history, alone or with the whole batch in flight. The tree recovery builds is the replay of that history.
+- A write or a truncation at any offset does what `pwrite` and `ftruncate` do (`model/posix.rs`, `store/posix.rs`). The tree only replaces whole blocks, so the store widens a change to the block edges with the bytes already there, and the proof says the widened change is the asked one.
 - `lookup` and `read` return what the model says, with `read` fetching the bytes from the device (`model/query.rs`, `tree/fs.rs`, `store/store.rs`).
 
 ## What is trusted
@@ -34,12 +35,11 @@ Stated against the model: the durable state is always a prefix of the operation 
 - The device model in `disk/mod.rs`: an unflushed body write may leave any bytes in its range, and a flush makes durable everything written before it began. An unflushed write to a head slot leaves the old head, the new one, or bytes whose trailing digest does not match them. Bytes written while a flush runs are not covered by it. The store is told a flush finished by a token that only waiting on that flush produces. `disk/file.rs` implements the model over a file with no proof.
 - BLAKE3, in two ways (`hash.rs`). The `blake3` crate computes it, with no proof. And the proof assumes that two different inputs never have the same digest. That is false as mathematics and is the standard cryptographic assumption: nobody can find such a pair.
 - The specifications vstd assumes of the Rust standard library.
-- All of `crates/firn-fuse`, which speaks the FUSE protocol to the kernel, and all of `crates/firnfs`: the FUSE adapter, the lock, inode allocation, the translation of nodes into attributes and directory listings, and the widening of a write to block edges.
+- All of `crates/firn-fuse`, which speaks the FUSE protocol to the kernel, and all of `crates/firnfs`: the FUSE adapter, the lock, inode allocation, and the translation of nodes into attributes and directory listings.
 
 ## What is not proved
 
 - Attributes and directory listings. The shell builds them from the verified tree with no proof.
-- Unaligned writes. The model accepts only block-aligned writes. The shell reads the edge blocks and writes whole blocks, and that step has no proof. The end-to-end test compares it with Linux.
 - Linearizability. One reader-writer lock orders everything: changes run alone, reads share. The lock and that split are trusted.
 - Progress and timing. The model lets any mutation fail with `ENOSPC`.
 - Detection of damage that is not a crash. The model has no bit rot. In practice the digests catch damage to a head, to the log, and to the hashed data of the newest commit. Damage to the newest commit looks like a crash that tore it, so recovery falls back to the commit before it. Damage to anything older in the log is reported. Data blocks of older commits are not checked.
@@ -240,16 +240,30 @@ Stronger than typical Linux filesystems:
 
 ## Roadmap
 
-In priority order. Each item follows from [Hardware assumed](#hardware-assumed).
+The aim is a filesystem you can put data you care about on. It is not there. Until it is, the on-disk format and every interface may change, and this is the time to change them: what is listed first is what is cheap to fix now and hard to fix later.
 
-1. Data writes outside the lock. A write leases free blocks under the lock, fills and hashes them without it, and records the operation under it. The device model gains leases, and the allocator tells lent blocks from used ones.
-2. Direct, asynchronous device I/O on a raw block device: data in chunks of 128 KiB, the log padded to 4 KiB, and a commit submitted as one wave. This removes the copy into the image's cache and the host filesystem from the path.
-3. The commit record at the end of the log write, in place of a separate head write. One request fewer per commit.
-4. Stored metadata and incremental checkpoints, so mount time and checkpoint cost follow what changed and the tree need not fit in one log half. This needs a design first.
-5. Prove the shell's widening of unaligned writes, or move it into the store, without reading from the device.
-6. Allocation per core, placement hints that keep the log and data apart on the device, and discard of freed blocks.
-7. Digests of old data checked on read. They have to be per block and stored, at 32 bytes per 4 KiB.
-8. A bitmap allocator, then extended attributes and hard links if real workloads need them.
+Before the format is fixed:
+
+1. Geometry in the head. Where the log and the data are is computed from the size of the device today, so an image that is resized, or a device that reports another size, reads as a different layout. The head should record the geometry and a mount should check it.
+2. An identity and feature flags in the head, so a later addition can be refused by old code and ignored where that is safe.
+3. Stored metadata and incremental checkpoints. Today the tree has to fit in memory and in one log half, a mount replays the whole log, and a checkpoint rewrites all of it with operations waiting. This changes the format more than anything else here and needs a design first.
+4. What a node is: hard links, extended attributes, change and access times. Each changes the model and the log records. Decide which are in before the format is fixed, and say which are out for good.
+5. A second copy of the metadata, or a reasoned decision against one. Today one unreadable sector in the log or under both heads loses the filesystem.
+6. Whether file data carries digests that are checked on read. They have to be per block and stored, at 32 bytes per 4 KiB.
+
+Before it holds data you care about:
+
+1. A checker and a salvage tool that reads what it can from an image recovery refuses.
+2. Tests from outside: the POSIX test suites that apply, random file operations checked against a plain file for days, and crash runs on a real device.
+3. A smaller unproved shell. Attributes, directory listings, inode allocation and the lock are still trusted.
+4. Clear behaviour at the edges: a full device, an I/O error, a device that drops flushes.
+
+Performance, each following from [Hardware assumed](#hardware-assumed):
+
+1. Data writes outside the lock. A write leases free blocks under the lock, fills them without it, and records the operation under it.
+2. Direct, asynchronous device I/O on a raw block device: data in chunks of 128 KiB, the log padded to 4 KiB, and a commit submitted as one wave.
+3. The commit record at the end of the log write, in place of a separate head write.
+4. Allocation per core, placement hints that keep the log and data apart on the device, and discard of freed blocks.
 
 ## Name
 

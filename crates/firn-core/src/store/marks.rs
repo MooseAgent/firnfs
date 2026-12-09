@@ -146,9 +146,7 @@ impl Marks {
             Some(k) => Some(k),
             None => self.search(0, self.cursor),
         };
-        let Some(first) = found else {
-            return None;
-        };
+        let first = found?;
         let mut k = first;
         while k < n && ((k - first) as u64) < want && !self.bits[k]
             invariant

@@ -17,7 +17,7 @@ use crate::model::{Link, SpecOp, ROOT};
 #[cfg(verus_keep_ghost)]
 use crate::stored::{covered, extent, resolve, resolve_all};
 use crate::stored::{SpecStoredOp, StoredOp};
-use crate::tree::{plan, ReadError};
+use crate::tree::{plan, Fs, ReadError};
 #[cfg(verus_keep_ghost)]
 use crate::wire::{all_encodable, dec_head, dec_head_inverts_enc, dec_log, enc_log};
 #[cfg(verus_keep_ghost)]
@@ -346,7 +346,7 @@ impl<D: Disk> Store<D> {
     }
 
     /// Applies `op` in memory and queues it for the next commit. The device
-    /// is not touched. Writes carry data and go through `write`.
+    /// is not touched. Writes carry data and go through `write_run`.
     pub fn mutate(&mut self, op: &StoredOp) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),
@@ -402,7 +402,7 @@ impl<D: Disk> Store<D> {
     /// queues the operation. Returns how many bytes it took; the caller
     /// repeats for the rest. Only free blocks are written, so a crash
     /// recovers the durable history whatever happens here.
-    pub fn write(
+    pub fn write_run_within(
         &mut self,
         ino: Ino,
         off: u64,
@@ -529,7 +529,7 @@ impl<D: Disk> Store<D> {
         proof {
             dec_log_inverts_enc(pending);
         }
-        if self.pend.len() == 0 {
+        if self.pend.is_empty() {
             proof {
                 if pending.len() > 0 {
                     dec_inverts_enc_op(pending.last(), Seq::empty());
@@ -816,7 +816,6 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// Up to `len` bytes of a file at `off`, fewer at its end.
     pub fn read(&self, ino: Ino, off: u64, len: usize) -> (data: Result<Vec<u8>, StoreError>)
         requires
             self.inv(),
@@ -853,7 +852,7 @@ impl<D: Disk> Store<D> {
         Self::format_within(disk, Ghost(|c: Crashed| true))
     }
 
-    /// `write` under the tightest contract.
+    /// `write_run_within` under the tightest contract.
     pub fn write_run(&mut self, ino: Ino, off: u64, data: &[u8], mtime: u64) -> (done: Result<usize, StoreError>)
         requires
             old(self).inv(),
@@ -862,7 +861,7 @@ impl<D: Disk> Store<D> {
             final(self).inv(),
     {
         let ghost durable = self.durable();
-        self.write(ino, off, data, mtime, Ghost(|c: Crashed| recovered(c) == Some(durable)))
+        self.write_run_within(ino, off, data, mtime, Ghost(|c: Crashed| recovered(c) == Some(durable)))
     }
 
     /// `commit_within` under the tightest contract.
@@ -921,26 +920,9 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    pub fn has_failed(&self) -> (failed: bool)
-        ensures
-            failed == self.failed(),
-    {
-        self.failed
-    }
-
-    /// Size of each log half.
-    pub fn log_room(&self) -> u64 {
-        self.layout.room
-    }
-
     /// Bytes of log on the device.
     pub fn committed(&self) -> u64 {
         self.len
-    }
-
-    /// Bytes of log waiting for the next commit.
-    pub fn queued(&self) -> usize {
-        self.pend.len()
     }
 
     pub fn data_blocks(&self) -> u64 {
@@ -951,7 +933,7 @@ impl<D: Disk> Store<D> {
         self.image.free_blocks()
     }
 
-    pub fn fs(&self) -> &crate::tree::Fs {
+    pub fn fs(&self) -> &Fs {
         self.image.fs()
     }
 

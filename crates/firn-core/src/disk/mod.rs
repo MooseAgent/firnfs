@@ -82,6 +82,14 @@ impl DiskView {
         &&& self.dirty.disjoint(set_int_range(at, end))
     }
 
+    pub proof fn held_bytes_read_back(self, at: int, bytes: Seq<u8>)
+        requires
+            self.holds(at, bytes),
+        ensures
+            self.body.subrange(at, at + bytes.len()) == bytes,
+    {
+    }
+
     pub proof fn held_bytes_survive_crash(self, c: Crashed, at: int, bytes: Seq<u8>)
         requires
             self.holds(at, bytes),
@@ -116,6 +124,17 @@ impl DiskView {
         assert(after.body.subrange(at, end) =~= self.body.subrange(at, end));
     }
 
+    pub proof fn quiet_bytes_are_held(self, at: int, len: int)
+        requires
+            self.quiet(),
+            0 <= at,
+            0 <= len,
+            at + len <= self.body.len(),
+        ensures
+            self.holds(at, self.body.subrange(at, at + len)),
+    {
+    }
+
     pub proof fn synced_bytes_are_held(self, at: int, len: int)
         requires
             0 <= at,
@@ -128,6 +147,28 @@ impl DiskView {
 }
 
 pub struct IoError;
+
+/// Addresses below `n`, as a predicate value.
+pub open spec fn below(n: nat) -> spec_fn(int) -> bool {
+    |i: int| 0 <= i < n
+}
+
+/// A run of bytes in the body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Extent {
+    pub addr: u64,
+    pub len: u64,
+}
+
+impl Extent {
+    pub open spec fn of(self, body: Seq<u8>) -> Seq<u8> {
+        body.subrange(self.addr as int, self.addr + self.len)
+    }
+
+    pub open spec fn within(self, size: nat) -> bool {
+        self.addr + self.len <= size
+    }
+}
 
 /// Every write names the crash states its caller allows, and must show
 /// that each state the write can leave is among them. Callers cannot

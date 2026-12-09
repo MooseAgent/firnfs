@@ -13,14 +13,17 @@ use std::time::Duration;
 
 const USAGE: &str = "\
 usage: firnfs mkfs <image> <size>[K|M|G]
-       firnfs mount <image> <mountpoint> [--commit-ms <n>] [--relaxed]
+       firnfs mount <image> <mountpoint> [options]
 
 mkfs   creates <image> holding an empty filesystem
 mount  serves <image> at <mountpoint> until it is unmounted
 
---commit-ms <n>  commit pending work every n milliseconds (default 50)
---relaxed        fsync returns at once; a crash may lose one commit
-                 interval of acknowledged work, never its ordering";
+--commit-ms <n>     commit pending work every n milliseconds (default 50)
+--relaxed           fsync returns at once; a crash may lose one commit
+                    interval of acknowledged work, never its ordering
+--writeback-cache   let the kernel batch small writes; faster for many
+                    small overwrites, slower for create, unlink and fsync
+--io-uring          fail unless requests travel over io_uring";
 
 /// The kernel checks permissions, so the server never has to.
 const MOUNT_OPTIONS: &str = "fsname=firnfs,subtype=firnfs,default_permissions,nosuid,nodev";
@@ -81,10 +84,13 @@ fn mkfs(image: &Path, size: &str) -> Result<(), Failure> {
 fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failure> {
     let mut every = Duration::from_millis(50);
     let mut durability = Durability::Strict;
+    let mut transport = firn_fuse::Options::default();
     let mut options = options.iter();
     while let Some(option) = options.next() {
         match *option {
             "--relaxed" => durability = Durability::Relaxed,
+            "--writeback-cache" => transport.writeback_cache = true,
+            "--io-uring" => transport.require_io_uring = true,
             "--commit-ms" => {
                 let millis = options.next().and_then(|n| n.parse().ok()).ok_or(USAGE)?;
                 every = Duration::from_millis(millis);
@@ -96,7 +102,7 @@ fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failur
         Engine::open(FileDisk::open(image)?, durability).map_err(|e| format!("recover: {e:?}"))?;
     engine.spawn_committer(every);
     let dev = firn_fuse::mount(mountpoint, MOUNT_OPTIONS)?;
-    firn_fuse::serve(dev, Arc::new(fuse::Mount::new(engine.clone())))?;
+    firn_fuse::serve(dev, Arc::new(fuse::Mount::new(engine.clone())), transport)?;
     engine
         .commit()
         .map_err(|e| format!("final commit: {e:?}"))?;

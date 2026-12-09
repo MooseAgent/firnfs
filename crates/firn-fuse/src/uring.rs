@@ -328,13 +328,14 @@ fn possible_cpus() -> usize {
 }
 
 /// Starts one worker per queue. Until every queue has registered, and for
-/// good if one cannot, the kernel keeps using `/dev/fuse`.
-pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>) {
+/// good if one cannot, the kernel keeps using `/dev/fuse`. With `required`,
+/// a queue that cannot register ends the process instead.
+pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) {
     for qid in 0..possible_cpus() as u16 {
         let server = Arc::clone(server);
         thread::spawn(move || match work(dev, qid, &*server) {
             (_, Ok(())) => {}
-            (0, Err(e)) => eprintln!("firnfs: io_uring queue {qid} not used: {e}"),
+            (0, Err(e)) if !required => eprintln!("firnfs: io_uring queue {qid} not used: {e}"),
             (_, Err(e)) => {
                 // The kernel has no other path to this queue's requests.
                 eprintln!("firnfs: io_uring queue {qid} failed: {e}");

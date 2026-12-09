@@ -7,6 +7,7 @@ use vstd::prelude::*;
 
 pub mod model;
 pub mod tree;
+pub mod wire;
 
 #[allow(unused_braces)]
 mod layout {

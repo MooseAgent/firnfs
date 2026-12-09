@@ -15,34 +15,20 @@ pub enum Error {
     TooBig,
 }
 
+/// `N` is how names are held and `D` how written data is: bytes in the
+/// model, a device extent once stored.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Op<B> {
-    Create { at: Link<B>, ino: Ino, dir: bool, meta: Meta },
-    Unlink { at: Link<B> },
-    Rename { from: Link<B>, to: Link<B> },
-    Write { ino: Ino, off: u64, data: B, mtime: u64 },
+pub enum Op<N, D> {
+    Create { at: Link<N>, ino: Ino, dir: bool, meta: Meta },
+    Unlink { at: Link<N> },
+    Rename { from: Link<N>, to: Link<N> },
+    Write { ino: Ino, off: u64, data: D, mtime: u64 },
     Truncate { ino: Ino, len: u64, mtime: u64 },
     SetMeta { ino: Ino, meta: Meta },
     Reap { ino: Ino },
 }
 
-pub type SpecOp = Op<Seq<u8>>;
-
-impl View for Op<Vec<u8>> {
-    type V = SpecOp;
-
-    open spec fn view(&self) -> SpecOp {
-        match *self {
-            Op::Create { at, ino, dir, meta } => Op::Create { at: at@, ino, dir, meta },
-            Op::Unlink { at } => Op::Unlink { at: at@ },
-            Op::Rename { from, to } => Op::Rename { from: from@, to: to@ },
-            Op::Write { ino, off, data, mtime } => Op::Write { ino, off, data: data@, mtime },
-            Op::Truncate { ino, len, mtime } => Op::Truncate { ino, len, mtime },
-            Op::SetMeta { ino, meta } => Op::SetMeta { ino, meta },
-            Op::Reap { ino } => Op::Reap { ino },
-        }
-    }
-}
+pub type SpecOp = Op<Seq<u8>, Seq<u8>>;
 
 pub open spec fn valid_name(name: Seq<u8>) -> bool {
     0 < name.len() <= NAME_MAX
@@ -79,6 +65,15 @@ pub open spec fn file_at(t: Tree, i: Ino) -> Result<(), Error> {
     } else {
         Ok(())
     }
+}
+
+/// A change to `[off, off + len)` of a file of `size` bytes replaces whole
+/// blocks: it starts on a block boundary and ends on one or at or past the
+/// end of the file. So no stored block is ever partly overwritten, and the
+/// tree never needs old data to apply a change. Callers align by reading
+/// the edges first.
+pub open spec fn block_aligned(size: nat, off: nat, len: nat) -> bool {
+    off % BLOCK as nat == 0 && ((off + len) % BLOCK as nat == 0 || off + len >= size)
 }
 
 pub open spec fn zeros(n: nat) -> Seq<u8> {
@@ -213,6 +208,8 @@ pub open spec fn write(t: Tree, ino: Ino, off: u64, data: Seq<u8>, mtime: u64) -
         Err(e)
     } else if off + data.len() > FILE_MAX {
         Err(Error::TooBig)
+    } else if !block_aligned(t[ino].data().len(), off as nat, data.len()) {
+        Err(Error::Invalid)
     } else {
         Ok(t.insert(ino, with_data(t[ino], spliced(t[ino].data(), off as nat, data), mtime)))
     }
@@ -223,6 +220,8 @@ pub open spec fn truncate(t: Tree, ino: Ino, len: u64, mtime: u64) -> Result<Tre
         Err(e)
     } else if len > FILE_MAX {
         Err(Error::TooBig)
+    } else if len % BLOCK != 0 && len < t[ino].data().len() {
+        Err(Error::Invalid)
     } else {
         Ok(t.insert(ino, with_data(t[ino], resized(t[ino].data(), len as nat), mtime)))
     }

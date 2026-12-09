@@ -2,9 +2,10 @@
 //! have: inode allocation and kernel reference counts.
 
 use firn_core::disk::FileDisk;
-use firn_core::model::{Ino, Link, Op, ROOT};
+use firn_core::model::{Error, Ino, Link, Op, BLOCK, ROOT};
 use firn_core::store::{Store, StoreError};
-use firn_core::tree::Node;
+use firn_core::stored::StoredOp;
+use firn_core::tree::{Body, Node};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -108,18 +109,94 @@ impl State {
     }
 
     pub fn node(&self, ino: Ino) -> Option<&Node> {
-        self.store.fs().get(ino)
+        self.store.fs().nodes().get(&ino)
     }
 
-    /// A full log may be mostly garbage, so compact once before giving up.
-    pub fn mutate(&mut self, op: Op<Vec<u8>>) -> Result<(), StoreError> {
-        match self.store.mutate(&op) {
+    /// A full device may be mostly garbage, so checkpoint once before giving
+    /// up: that compacts the log and frees unreferenced blocks.
+    fn retrying<T>(
+        &mut self,
+        mut attempt: impl FnMut(&mut Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        match attempt(self) {
             Err(StoreError::NoSpace) => {
                 self.checkpoint()?;
-                self.store.mutate(&op)
+                attempt(self)
             }
             done => done,
         }
+    }
+
+    pub fn mutate(&mut self, op: StoredOp) -> Result<(), StoreError> {
+        self.retrying(|state| state.store.mutate(&op))
+    }
+
+    pub fn read(&self, ino: Ino, off: u64, len: usize) -> Result<Vec<u8>, StoreError> {
+        self.store.read(ino, off, len)
+    }
+
+    fn size(&self, ino: Ino) -> Result<u64, StoreError> {
+        match self.node(ino).map(|node| &node.body) {
+            Some(Body::File(file)) => Ok(file.len()),
+            Some(Body::Dir(_)) => Err(StoreError::Fs(Error::IsDir)),
+            None => Err(StoreError::Fs(Error::NotFound)),
+        }
+    }
+
+    /// Writes `data` at `off`. The store only replaces whole blocks, so a
+    /// write that starts or ends inside one is widened to the block edges
+    /// with the bytes already there.
+    pub fn write(&mut self, ino: Ino, off: u64, data: &[u8], mtime: u64) -> Result<(), StoreError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let size = self.size(ino)?;
+        let too_big = StoreError::Fs(Error::TooBig);
+        let end = off.checked_add(data.len() as u64).ok_or(too_big)?;
+        let start = off / BLOCK * BLOCK;
+        let stop = if end >= size {
+            end
+        } else {
+            end.checked_next_multiple_of(BLOCK)
+                .ok_or(too_big)?
+                .min(size)
+        };
+        let mut widened;
+        let whole = if start == off && stop == end {
+            data
+        } else {
+            widened = vec![0; (stop - start) as usize];
+            let head = self.read(ino, start, (off - start) as usize)?;
+            let tail = self.read(ino, end, (stop - end) as usize)?;
+            widened[..head.len()].copy_from_slice(&head);
+            widened[(off - start) as usize..][..data.len()].copy_from_slice(data);
+            widened[(end - start) as usize..][..tail.len()].copy_from_slice(&tail);
+            &widened
+        };
+        let mut done = 0;
+        while done < whole.len() {
+            let rest = &whole[done..];
+            done += self
+                .retrying(|state| state.store.write_run(ino, start + done as u64, rest, mtime))?;
+        }
+        Ok(())
+    }
+
+    /// Sets the size. The store shrinks only to a block edge, so a cut
+    /// inside a block drops that block and writes its kept part back.
+    pub fn truncate(&mut self, ino: Ino, len: u64, mtime: u64) -> Result<(), StoreError> {
+        let size = self.size(ino)?;
+        let kept = len % BLOCK;
+        if len >= size || kept == 0 {
+            return self.mutate(Op::Truncate { ino, len, mtime });
+        }
+        let edge = self.read(ino, len - kept, kept as usize)?;
+        self.mutate(Op::Truncate {
+            ino,
+            len: len - kept,
+            mtime,
+        })?;
+        self.write(ino, len - kept, &edge, mtime)
     }
 
     /// A checkpoint that finds no room changes nothing and is not an error:

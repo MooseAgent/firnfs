@@ -10,6 +10,8 @@ pub const NAME_MAX: usize = 255;
 
 pub const FILE_MAX: u64 = 0x100_0000_0000;
 
+pub const BLOCK: u64 = 4096;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Meta {
     pub mode: u32,

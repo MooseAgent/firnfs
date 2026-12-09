@@ -64,13 +64,12 @@ fn main() {
     let blocks = 2048u64;
     let ((), took) = timed(|| {
         for n in 0..blocks {
-            let write = Op::Write {
-                ino: file,
-                off: n * block.len() as u64,
-                data: block.clone(),
-                mtime: 0,
-            };
-            store.mutate(&write).unwrap();
+            let (off, mut done) = (n * block.len() as u64, 0);
+            while done < block.len() {
+                done += store
+                    .write_run(file, off + done as u64, &block[done..], 0)
+                    .unwrap();
+            }
             if n % 64 == 63 {
                 store.commit().unwrap();
             }

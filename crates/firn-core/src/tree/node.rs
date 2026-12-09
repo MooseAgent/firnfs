@@ -1,15 +1,16 @@
-use super::bytes;
+use super::file::File;
 use super::names::Names;
-use crate::model::{self, Ino, Link, Meta};
+use crate::disk::Extent;
 #[cfg(verus_keep_ghost)]
-use crate::model::{with_data, with_names};
+use crate::model::{self, block_aligned, with_data, with_names, BLOCK, FILE_MAX};
+use crate::model::{Ino, Link, Meta};
 use vstd::prelude::*;
 use vstd::slice::slice_to_vec;
 
 verus! {
 
 pub enum Body {
-    File(Vec<u8>),
+    File(File),
     Dir(Names),
 }
 
@@ -17,24 +18,6 @@ pub struct Node {
     pub meta: Meta,
     pub link: Option<Link<Vec<u8>>>,
     pub body: Body,
-}
-
-impl View for Node {
-    type V = model::Node;
-
-    open spec fn view(&self) -> model::Node {
-        model::Node {
-            meta: self.meta,
-            link: match self.link {
-                Some(link) => Some(link@),
-                None => None,
-            },
-            body: match self.body {
-                Body::File(data) => model::Body::File(data@),
-                Body::Dir(names) => model::Body::Dir(names@),
-            },
-        }
-    }
 }
 
 pub fn same(a: &Link<Vec<u8>>, b: &Link<Vec<u8>>) -> (eq: bool)
@@ -54,16 +37,38 @@ pub fn copy(link: &Link<Vec<u8>>) -> (out: Link<Vec<u8>>)
 }
 
 impl Node {
+    /// The model node this stands for, given the device body.
+    pub open spec fn model(&self, body: Seq<u8>) -> model::Node {
+        model::Node {
+            meta: self.meta,
+            link: match self.link {
+                Some(link) => Some(link@),
+                None => None,
+            },
+            body: match self.body {
+                Body::File(file) => model::Body::File(file.bytes(body)),
+                Body::Dir(names) => model::Body::Dir(names@),
+            },
+        }
+    }
+
     pub open spec fn inv(&self) -> bool {
         match self.body {
             Body::Dir(names) => names.inv(),
-            Body::File(_) => true,
+            Body::File(file) => file.inv(),
+        }
+    }
+
+    pub open spec fn confined(&self, allowed: spec_fn(int) -> bool) -> bool {
+        match self.body {
+            Body::Dir(_) => true,
+            Body::File(file) => file.confined(allowed),
         }
     }
 
     pub fn is_dir(&self) -> (dir: bool)
         ensures
-            dir == self@.body is Dir,
+            dir == self.body is Dir,
     {
         match &self.body {
             Body::Dir(_) => true,
@@ -75,7 +80,8 @@ impl Node {
     /// links determine them.
     pub fn same_but_names(&self, other: &Node) -> (eq: bool)
         ensures
-            eq ==> model::same_but_names(self@, other@),
+            eq ==> forall|body: Seq<u8>|
+                model::same_but_names(#[trigger] self.model(body), other.model(body)),
     {
         let meta = self.meta.mode == other.meta.mode && self.meta.uid == other.meta.uid
             && self.meta.gid == other.meta.gid && self.meta.mtime == other.meta.mtime;
@@ -85,39 +91,39 @@ impl Node {
             _ => false,
         };
         let body = match (&self.body, &other.body) {
-            (Body::File(a), Body::File(b)) => {
-                let eq = a == b;
-                assert(eq ==> a@ =~= b@);
-                eq
-            },
+            (Body::File(a), Body::File(b)) => a.same(b),
             (Body::Dir(_), Body::Dir(_)) => true,
             _ => false,
         };
         meta && link && body
     }
 
-    pub fn has_no_names(&self) -> (none: bool)
+    pub fn has_no_names(&self, Ghost(body): Ghost<Seq<u8>>) -> (none: bool)
         requires
             self.inv(),
         ensures
-            none == self@.names().dom().is_empty(),
+            none == self.model(body).names().dom().is_empty(),
     {
         match &self.body {
             Body::Dir(names) => names.is_empty(),
             Body::File(_) => {
-                assert(self@.names().dom() =~= Set::empty());
+                assert(self.model(body).names().dom() =~= Set::empty());
                 true
             },
         }
     }
 
-    pub fn insert_name(&mut self, name: Vec<u8>, ino: Ino)
+    pub fn insert_name(&mut self, name: Vec<u8>, ino: Ino, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
-            old(self)@.body is Dir,
+            old(self).body is Dir,
         ensures
             final(self).inv(),
-            final(self)@ == with_names(old(self)@, old(self)@.names().insert(name@, ino)),
+            final(self).body is Dir,
+            final(self).model(body) == with_names(
+                old(self).model(body),
+                old(self).model(body).names().insert(name@, ino),
+            ),
     {
         match &mut self.body {
             Body::Dir(names) => names.insert(name, ino),
@@ -125,13 +131,17 @@ impl Node {
         }
     }
 
-    pub fn remove_name(&mut self, name: &[u8])
+    pub fn remove_name(&mut self, name: &[u8], Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
-            old(self)@.body is Dir,
+            old(self).body is Dir,
         ensures
             final(self).inv(),
-            final(self)@ == with_names(old(self)@, old(self)@.names().remove(name@)),
+            final(self).body is Dir,
+            final(self).model(body) == with_names(
+                old(self).model(body),
+                old(self).model(body).names().remove(name@),
+            ),
     {
         match &mut self.body {
             Body::Dir(names) => names.remove(name),
@@ -139,32 +149,62 @@ impl Node {
         }
     }
 
-    pub fn splice(&mut self, off: usize, src: &[u8], mtime: u64)
+    pub fn write(&mut self, off: u64, at: Extent, mtime: u64, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
-            old(self)@.body is File,
-            off + src.len() <= usize::MAX,
+            old(self).body is File,
+            at.within(body.len()),
+            body.len() <= u64::MAX,
+            off + at.len <= FILE_MAX,
+            block_aligned(old(self).model(body).data().len(), off as nat, at.len as nat),
         ensures
             final(self).inv(),
-            final(self)@ == with_data(old(self)@, model::spliced(old(self)@.data(), off as nat, src@), mtime),
+            final(self).model(body) == with_data(
+                old(self).model(body),
+                model::spliced(old(self).model(body).data(), off as nat, at.of(body)),
+                mtime,
+            ),
+            forall|allowed: spec_fn(int) -> bool|
+                old(self).confined(allowed) && (forall|i: int|
+                    at.addr <= i < at.addr + at.len ==> #[trigger] allowed(i)) ==> #[trigger] final(self).confined(
+                    allowed,
+                ),
     {
         match &mut self.body {
-            Body::File(data) => bytes::splice(data, off, src),
+            Body::File(file) => {
+                proof {
+                    file.size_is_len(body);
+                }
+                file.write(off, at, Ghost(body))
+            },
             Body::Dir(_) => {},
         }
         self.meta.mtime = mtime;
     }
 
-    pub fn resize(&mut self, len: usize, mtime: u64)
+    pub fn resize(&mut self, len: u64, mtime: u64, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
-            old(self)@.body is File,
+            old(self).body is File,
+            len <= FILE_MAX,
+            len % BLOCK == 0 || len >= old(self).model(body).data().len(),
         ensures
             final(self).inv(),
-            final(self)@ == with_data(old(self)@, model::resized(old(self)@.data(), len as nat), mtime),
+            final(self).model(body) == with_data(
+                old(self).model(body),
+                model::resized(old(self).model(body).data(), len as nat),
+                mtime,
+            ),
+            forall|allowed: spec_fn(int) -> bool|
+                old(self).confined(allowed) ==> #[trigger] final(self).confined(allowed),
     {
         match &mut self.body {
-            Body::File(data) => bytes::resize(data, len),
+            Body::File(file) => {
+                proof {
+                    file.size_is_len(body);
+                }
+                file.resize(len, Ghost(body))
+            },
             Body::Dir(_) => {},
         }
         self.meta.mtime = mtime;

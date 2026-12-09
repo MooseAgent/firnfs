@@ -2,8 +2,7 @@
 
 use crate::attr::{attr, errno, kind, nanos, now, PERM_MASK};
 use crate::engine::{link, Engine, State};
-use firn_core::model::{Ino, Meta, Op, NAME_MAX, ROOT};
-use firn_core::store::StoreError;
+use firn_core::model::{Ino, Meta, Op, BLOCK, NAME_MAX, ROOT};
 use firn_core::tree::Body;
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
@@ -74,15 +73,7 @@ impl Mount {
                 meta,
             })
             .map_err(errno)?;
-        if !content.is_empty() {
-            let write = Op::Write {
-                ino,
-                off: 0,
-                data: content.to_vec(),
-                mtime: meta.mtime,
-            };
-            state.mutate(write).map_err(errno)?;
-        }
+        state.write(ino, 0, content, meta.mtime).map_err(errno)?;
         state.remember(ino);
         entry(&state, ino)
     }
@@ -139,19 +130,7 @@ fn checked(name: &OsStr) -> Result<&[u8], Errno> {
 }
 
 fn child(state: &State, dir: Ino, name: &[u8]) -> Result<Ino, Errno> {
-    state
-        .store()
-        .fs()
-        .lookup(dir, name)
-        .map_err(|e| errno(StoreError::Fs(e)))
-}
-
-fn read(state: &State, ino: Ino, offset: u64, size: usize) -> Result<&[u8], Errno> {
-    state
-        .store()
-        .fs()
-        .read(ino, offset, size)
-        .map_err(|e| errno(StoreError::Fs(e)))
+    state.store().lookup(dir, name).map_err(errno)
 }
 
 fn entry(state: &State, ino: Ino) -> Result<FileAttr, Errno> {
@@ -234,13 +213,7 @@ impl Filesystem for Mount {
         let mut state = self.engine.lock();
         let result = (|| {
             if let Some(len) = size {
-                state
-                    .mutate(Op::Truncate {
-                        ino,
-                        len,
-                        mtime: now(),
-                    })
-                    .map_err(errno)?;
+                state.truncate(ino, len, now()).map_err(errno)?;
             }
             let old = state.node(ino).ok_or(Errno::ENOENT)?.meta;
             let meta = Meta {
@@ -263,9 +236,9 @@ impl Filesystem for Mount {
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         let state = self.engine.lock();
-        match read(&state, ino.0, 0, usize::MAX) {
-            Ok(target) => reply.data(target),
-            Err(e) => reply.error(e),
+        match state.read(ino.0, 0, usize::MAX) {
+            Ok(target) => reply.data(&target),
+            Err(e) => reply.error(errno(e)),
         }
     }
 
@@ -386,9 +359,9 @@ impl Filesystem for Mount {
         reply: ReplyData,
     ) {
         let state = self.engine.lock();
-        match read(&state, ino.0, offset, size as usize) {
-            Ok(data) => reply.data(data),
-            Err(e) => reply.error(e),
+        match state.read(ino.0, offset, size as usize) {
+            Ok(data) => reply.data(&data),
+            Err(e) => reply.error(errno(e)),
         }
     }
 
@@ -404,13 +377,7 @@ impl Filesystem for Mount {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let write = Op::Write {
-            ino: ino.0,
-            off: offset,
-            data: data.to_vec(),
-            mtime: now(),
-        };
-        match self.engine.lock().mutate(write) {
+        match self.engine.lock().write(ino.0, offset, data, now()) {
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => reply.error(errno(e)),
         }
@@ -507,14 +474,12 @@ impl Filesystem for Mount {
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        const BLOCK: u64 = 4096;
         let state = self.engine.lock();
         let store = state.store();
-        let used = store.committed() + store.queued() as u64;
-        let free = store.capacity().saturating_sub(used) / BLOCK;
+        let free = store.free_blocks();
         let files = store.fs().nodes().len() as u64;
         reply.statfs(
-            store.capacity() / BLOCK,
+            store.data_blocks(),
             free,
             free,
             files,

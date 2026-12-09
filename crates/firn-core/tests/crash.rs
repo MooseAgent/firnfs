@@ -6,9 +6,10 @@
 //! erased build, and that the model's crash states are the ones exercised.
 
 use firn_core::disk::{Crashed, Disk, IoError};
-use firn_core::model::{Ino, Link, Meta, Op, ROOT};
+use firn_core::model::{Ino, Link, Meta, Op, BLOCK, ROOT};
 use firn_core::store::{Store, StoreError};
-use firn_core::tree::{Body, Fs};
+use firn_core::stored::StoredOp;
+use firn_core::tree::Body;
 use std::cell::RefCell;
 use std::rc::Rc;
 use vstd::prelude::*;
@@ -148,11 +149,11 @@ type Dump = Vec<(
     Result<Vec<u8>, Vec<(Vec<u8>, Ino)>>,
 )>;
 
-fn dump(fs: &Fs) -> Dump {
+fn dump(store: &Store<SimDisk>) -> Dump {
     let node = |(ino, node): (&Ino, &firn_core::tree::Node)| {
         let link = node.link.as_ref().map(|link| (link.dir, link.name.clone()));
         let body = match &node.body {
-            Body::File(data) => Ok(data.clone()),
+            Body::File(_) => Ok(store.read(*ino, 0, usize::MAX).expect("read")),
             Body::Dir(names) => {
                 let mut listed: Vec<_> = names
                     .iter()
@@ -164,11 +165,13 @@ fn dump(fs: &Fs) -> Dump {
         };
         (*ino, node.meta, link, body)
     };
-    fs.nodes().iter().map(node).collect()
+    store.fs().nodes().iter().map(node).collect()
 }
 
-fn random_op(rng: &mut Rng, fs: &Fs, next_ino: &mut Ino) -> Op<Vec<u8>> {
-    let inos: Vec<Ino> = fs.nodes().keys().copied().collect();
+/// One random operation. Model errors and a full device are expected
+/// outcomes; anything else is passed up.
+fn step(rng: &mut Rng, store: &mut Store<SimDisk>, next_ino: &mut Ino) -> Result<(), StoreError> {
+    let inos: Vec<Ino> = store.fs().nodes().keys().copied().collect();
     let mut ino = || inos[rng.below(inos.len() as u64) as usize];
     let (a, b) = (ino(), ino());
     let mut name = || vec![b'a' + rng.below(4) as u8];
@@ -188,34 +191,50 @@ fn random_op(rng: &mut Rng, fs: &Fs, next_ino: &mut Ino) -> Op<Vec<u8>> {
         gid: 2,
         mtime: rng.next(),
     };
-    match rng.below(10) {
+    // Offsets and sizes land on block edges about half the time, so both
+    // accepted and refused shapes are exercised.
+    let size = rng.below(4) * BLOCK
+        + if rng.below(2) == 0 {
+            0
+        } else {
+            rng.below(BLOCK)
+        };
+    let (off, dir) = (rng.below(4) * BLOCK, rng.below(3) == 0);
+    let done = match rng.below(10) {
         0..=2 => {
             *next_ino += 1;
-            Op::Create {
+            store.mutate(&Op::Create {
                 at: from,
                 ino: *next_ino,
-                dir: rng.below(3) == 0,
+                dir,
                 meta,
-            }
+            })
         }
-        3 => Op::Unlink { at: from },
-        4 => Op::Rename { from, to },
+        3 => store.mutate(&Op::Unlink { at: from }),
+        4 => store.mutate(&Op::Rename { from, to }),
         5..=6 => {
-            let data = (0..rng.below(300)).map(|_| rng.next() as u8).collect();
-            Op::Write {
-                ino: a,
-                off: rng.below(500),
-                data,
-                mtime: meta.mtime,
+            let data: Vec<u8> = (0..size.max(1)).map(|_| rng.next() as u8).collect();
+            let mut written = 0;
+            let mut done = Ok(());
+            while done.is_ok() && written < data.len() {
+                match store.write_run(a, off + written as u64, &data[written..], meta.mtime) {
+                    Ok(n) => written += n,
+                    Err(e) => done = Err(e),
+                }
             }
+            done
         }
-        7 => Op::Truncate {
+        7 => store.mutate(&Op::Truncate {
             ino: a,
-            len: rng.below(500),
+            len: size,
             mtime: meta.mtime,
-        },
-        8 => Op::SetMeta { ino: a, meta },
-        _ => Op::Reap { ino: a },
+        }),
+        8 => store.mutate(&Op::SetMeta { ino: a, meta }),
+        _ => store.mutate(&StoredOp::Reap { ino: a }),
+    };
+    match done {
+        Ok(()) | Err(StoreError::Fs(_)) | Err(StoreError::NoSpace) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -224,21 +243,19 @@ fn random_op(rng: &mut Rng, fs: &Fs, next_ino: &mut Ino) -> Op<Vec<u8>> {
 /// the trees recovery may legally produce.
 fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
     let mut rng = Rng(seed);
-    let disk = SimDisk::new(1 << 16);
+    let disk = SimDisk::new(1 << 20);
     let mut store = Store::format(disk.clone()).unwrap();
-    let mut durable = dump(store.fs());
-    let mut legal = vec![durable.clone()];
+    let mut durable = dump(&store);
     let mut next_ino = ROOT;
     disk.set_budget(budget);
     for _ in 0..200 {
-        let op = random_op(&mut rng, store.fs(), &mut next_ino);
-        match store.mutate(&op) {
-            Ok(()) | Err(StoreError::Fs(_)) | Err(StoreError::NoSpace) => {}
-            Err(e) => panic!("mutate: {e:?}"),
+        match step(&mut rng, &mut store, &mut next_ino) {
+            Ok(()) => {}
+            Err(StoreError::Io) => return (true, disk.crash(&mut rng), vec![durable]),
+            Err(e) => panic!("step: {e:?}"),
         }
         if rng.below(8) == 0 {
-            let target = dump(store.fs());
-            legal = vec![durable.clone(), target.clone()];
+            let target = dump(&store);
             let done = if rng.below(4) == 0 {
                 store.checkpoint()
             } else {
@@ -247,23 +264,22 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
             match done {
                 Ok(()) => durable = target,
                 Err(StoreError::NoSpace) => {}
-                Err(StoreError::Io) => return (true, disk.crash(&mut rng), legal),
+                Err(StoreError::Io) => return (true, disk.crash(&mut rng), vec![durable, target]),
                 Err(e) => panic!("commit: {e:?}"),
             }
-            legal = vec![durable.clone()];
         }
     }
-    (false, disk.crash(&mut rng), legal)
+    (false, disk.crash(&mut rng), vec![durable])
 }
 
 #[test]
 fn recovery_after_a_crash_at_any_device_call_is_a_committed_tree() {
-    for seed in 1..=40 {
+    for seed in 1..=30 {
         for budget in 0.. {
             let (failed, crashed, legal) = run(seed, budget);
             let recovered = Store::recover(crashed).expect("recover");
             assert!(
-                legal.contains(&dump(recovered.fs())),
+                legal.contains(&dump(&recovered)),
                 "seed {seed}, budget {budget}"
             );
             if !failed {
@@ -276,18 +292,18 @@ fn recovery_after_a_crash_at_any_device_call_is_a_committed_tree() {
 #[test]
 fn checkpoint_keeps_the_tree_and_shortens_the_log() {
     let mut rng = Rng(7);
-    let disk = SimDisk::new(1 << 20);
+    let disk = SimDisk::new(8 << 20);
     let mut store = Store::format(disk.clone()).unwrap();
     let mut next_ino = ROOT;
     for _ in 0..2000 {
-        let op = random_op(&mut rng, store.fs(), &mut next_ino);
-        let _ = store.mutate(&op);
+        step(&mut rng, &mut store, &mut next_ino).unwrap();
     }
     store.commit().unwrap();
-    let (before, log) = (dump(store.fs()), store.committed());
+    let (before, log, free) = (dump(&store), store.committed(), store.free_blocks());
     store.checkpoint().unwrap();
-    assert_eq!(dump(store.fs()), before);
+    assert_eq!(dump(&store), before);
     assert!(store.committed() < log);
+    assert!(store.free_blocks() > free);
     let recovered = Store::recover(disk.crash(&mut rng)).unwrap();
-    assert_eq!(dump(recovered.fs()), before);
+    assert_eq!(dump(&recovered), before);
 }

@@ -1,12 +1,12 @@
 #[cfg(verus_keep_ghost)]
 use super::{frame::dec_ignores_rest, op::*};
 #[cfg(verus_keep_ghost)]
-use crate::model::SpecOp;
+use crate::stored::SpecStoredOp;
 use vstd::prelude::*;
 
 verus! {
 
-pub open spec fn enc_log(ops: Seq<SpecOp>) -> Seq<u8>
+pub open spec fn enc_log(ops: Seq<SpecStoredOp>) -> Seq<u8>
     decreases ops.len(),
 {
     if ops.len() == 0 {
@@ -17,7 +17,7 @@ pub open spec fn enc_log(ops: Seq<SpecOp>) -> Seq<u8>
 }
 
 /// `None` unless `b` is exactly a sequence of operations.
-pub open spec fn dec_log(b: Seq<u8>) -> Option<Seq<SpecOp>>
+pub open spec fn dec_log(b: Seq<u8>) -> Option<Seq<SpecStoredOp>>
     decreases b.len(),
 {
     if b.len() == 0 {
@@ -33,11 +33,11 @@ pub open spec fn dec_log(b: Seq<u8>) -> Option<Seq<SpecOp>>
     }
 }
 
-pub open spec fn all_encodable(ops: Seq<SpecOp>) -> bool {
+pub open spec fn all_encodable(ops: Seq<SpecStoredOp>) -> bool {
     forall|i: int| 0 <= i < ops.len() ==> encodable(#[trigger] ops[i])
 }
 
-pub proof fn enc_log_concat(a: Seq<SpecOp>, b: Seq<SpecOp>)
+pub proof fn enc_log_concat(a: Seq<SpecStoredOp>, b: Seq<SpecStoredOp>)
     ensures
         enc_log(a + b) == enc_log(a) + enc_log(b),
     decreases b.len(),
@@ -52,7 +52,7 @@ pub proof fn enc_log_concat(a: Seq<SpecOp>, b: Seq<SpecOp>)
     }
 }
 
-pub proof fn dec_log_inverts_enc(ops: Seq<SpecOp>)
+pub proof fn dec_log_inverts_enc(ops: Seq<SpecStoredOp>)
     requires
         all_encodable(ops),
     ensures
@@ -63,8 +63,8 @@ pub proof fn dec_log_inverts_enc(ops: Seq<SpecOp>)
         let (head, tail) = (ops[0], ops.skip(1));
         assert(ops =~= seq![head] + tail);
         enc_log_concat(seq![head], tail);
-        assert(seq![head].drop_last() =~= Seq::<SpecOp>::empty());
-        assert(enc_log(Seq::<SpecOp>::empty()) =~= Seq::<u8>::empty());
+        assert(seq![head].drop_last() =~= Seq::<SpecStoredOp>::empty());
+        assert(enc_log(Seq::<SpecStoredOp>::empty()) =~= Seq::<u8>::empty());
         assert(enc_log(seq![head]) =~= enc_op(head));
         dec_inverts_enc_op(head, enc_log(tail));
         assert((enc_op(head) + enc_log(tail)).skip(enc_op(head).len() as int) =~= enc_log(tail));

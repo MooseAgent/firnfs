@@ -1,0 +1,547 @@
+#[cfg(verus_keep_ghost)]
+use crate::disk::below;
+use crate::disk::{Disk, Extent, IoError};
+use crate::model::BLOCK;
+#[cfg(verus_keep_ghost)]
+use crate::model::FILE_MAX;
+#[cfg(verus_keep_ghost)]
+use crate::model::{block_aligned, resized, spliced};
+use vstd::prelude::*;
+
+verus! {
+
+/// File contents as a map from block number to where that block sits on
+/// the device. `len` is how many of the block's bytes are stored; the rest
+/// of the block reads as zero, and `len == 0` is a hole.
+pub struct File {
+    size: u64,
+    blocks: Vec<Extent>,
+}
+
+spec fn byte(blocks: Seq<Extent>, body: Seq<u8>, j: int) -> u8 {
+    let (k, r) = (j / BLOCK as int, j % BLOCK as int);
+    if k < blocks.len() && r < blocks[k].len {
+        body[blocks[k].addr + r]
+    } else {
+        0
+    }
+}
+
+spec fn content(size: nat, blocks: Seq<Extent>, body: Seq<u8>) -> Seq<u8> {
+    Seq::new(size, |j: int| byte(blocks, body, j))
+}
+
+/// No block claims bytes past the end of the file or past a block.
+spec fn tidy(size: nat, blocks: Seq<Extent>) -> bool {
+    forall|k: int|
+        0 <= k < blocks.len() ==> (#[trigger] blocks[k]).len <= BLOCK && k * BLOCK + blocks[k].len <= size
+}
+
+spec fn fenced(blocks: Seq<Extent>, allowed: spec_fn(int) -> bool) -> bool {
+    forall|k: int, r: int|
+        0 <= k < blocks.len() && 0 <= r < (#[trigger] blocks[k]).len ==> allowed(
+            #[trigger] (blocks[k].addr + r),
+        )
+}
+
+/// Block `i` of a run stored at `at`.
+spec fn piece(at: Extent, i: int) -> Extent {
+    Extent {
+        addr: (at.addr + i * BLOCK) as u64,
+        len: if at.len - i * BLOCK < BLOCK {
+            (at.len - i * BLOCK) as u64
+        } else {
+            BLOCK
+        },
+    }
+}
+
+spec fn pieces(len: int) -> int {
+    (len + BLOCK - 1) / BLOCK as int
+}
+
+/// `blocks` with the first `n` blocks of a run at `at` laid over it from
+/// block `first`.
+spec fn laid(blocks: Seq<Extent>, first: int, at: Extent, n: int) -> Seq<Extent> {
+    Seq::new(
+        if blocks.len() > first + n {
+            blocks.len()
+        } else {
+            (first + n) as nat
+        },
+        |k: int|
+            if first <= k < first + n {
+                piece(at, k - first)
+            } else {
+                blocks[k]
+            },
+    )
+}
+
+/// `padded` is `before` extended with holes up to block `first`.
+spec fn pads(before: Seq<Extent>, padded: Seq<Extent>, first: int) -> bool {
+    &&& padded.len() >= before.len()
+    &&& padded.len() >= first
+    &&& padded.len() == before.len() || padded.len() == first
+    &&& forall|k: int| 0 <= k < before.len() ==> padded[k] == before[k]
+    &&& forall|k: int| before.len() <= k < padded.len() ==> (#[trigger] padded[k]).len == 0
+}
+
+spec fn grown(size: nat, off: nat, len: nat) -> nat {
+    if off + len > size {
+        off + len
+    } else {
+        size
+    }
+}
+
+proof fn laying_splices(size: nat, before: Seq<Extent>, padded: Seq<Extent>, off: nat, at: Extent, body: Seq<u8>)
+    requires
+        tidy(size, before),
+        block_aligned(size, off, at.len as nat),
+        at.addr + at.len <= body.len() <= u64::MAX,
+        pads(before, padded, off as int / BLOCK as int),
+    ensures
+        content(
+            grown(size, off, at.len as nat),
+            laid(padded, off as int / BLOCK as int, at, pieces(at.len as int)),
+            body,
+        ) == spliced(content(size, before, body), off, at.of(body)),
+{
+    let (first, count) = (off as int / BLOCK as int, pieces(at.len as int));
+    let (new_size, blocks) = (grown(size, off, at.len as nat), laid(padded, first, at, count));
+    let (old_bytes, src) = (content(size, before, body), at.of(body));
+    let want = spliced(old_bytes, off, src);
+    let head = resized(old_bytes, off);
+    assert forall|j: int| 0 <= j < new_size implies byte(blocks, body, j) == want[j] by {
+        let (k, r) = (j / BLOCK as int, j % BLOCK as int);
+        if j < off {
+            assert(want[j] == head[j]);
+            if j < size {
+                assert(head[j] == old_bytes[j]);
+            } else if k < before.len() {
+                assert(k * BLOCK + before[k].len <= size);
+            }
+        } else if j < off + at.len {
+            assert(j - off == (k - first) * BLOCK + r);
+            assert(want[j] == src[j - off]);
+        } else {
+            assert(want[j] == old_bytes[j]);
+        }
+    }
+    assert(content(new_size, blocks, body) =~= want);
+}
+
+proof fn laying_keeps_tidy(size: nat, before: Seq<Extent>, padded: Seq<Extent>, off: nat, at: Extent)
+    requires
+        tidy(size, before),
+        off % BLOCK as nat == 0,
+        pads(before, padded, off as int / BLOCK as int),
+    ensures
+        tidy(grown(size, off, at.len as nat), laid(padded, off as int / BLOCK as int, at, pieces(at.len as int))),
+{
+    let (first, count) = (off as int / BLOCK as int, pieces(at.len as int));
+    let blocks = laid(padded, first, at, count);
+    assert forall|k: int| 0 <= k < blocks.len() implies (#[trigger] blocks[k]).len <= BLOCK && k * BLOCK
+        + blocks[k].len <= grown(size, off, at.len as nat) by {
+        if !(first <= k < first + count) && k < before.len() {
+            assert(before[k].len <= BLOCK);
+        }
+    }
+}
+
+proof fn laying_keeps_fence(
+    before: Seq<Extent>,
+    padded: Seq<Extent>,
+    first: int,
+    at: Extent,
+    allowed: spec_fn(int) -> bool,
+)
+    requires
+        fenced(before, allowed),
+        forall|i: int| at.addr <= i < at.addr + at.len ==> #[trigger] allowed(i),
+        pads(before, padded, first),
+        at.addr + at.len <= u64::MAX,
+    ensures
+        fenced(laid(padded, first, at, pieces(at.len as int)), allowed),
+{
+    let blocks = laid(padded, first, at, pieces(at.len as int));
+    assert forall|k: int, r: int|
+        0 <= k < blocks.len() && 0 <= r < (#[trigger] blocks[k]).len implies allowed(
+        #[trigger] (blocks[k].addr + r),
+    ) by {
+        if first <= k < first + pieces(at.len as int) {
+            assert(allowed(at.addr + ((k - first) * BLOCK + r)));
+        } else if k < before.len() {
+            assert(allowed(before[k].addr + r));
+        }
+    }
+}
+
+impl File {
+    pub closed spec fn size(&self) -> nat {
+        self.size as nat
+    }
+
+    pub closed spec fn bytes(&self, body: Seq<u8>) -> Seq<u8> {
+        content(self.size as nat, self.blocks@, body)
+    }
+
+    pub closed spec fn inv(&self) -> bool {
+        self.size <= FILE_MAX && tidy(self.size as nat, self.blocks@)
+    }
+
+    /// Every stored byte lies at an address `allowed` accepts.
+    pub closed spec fn confined(&self, allowed: spec_fn(int) -> bool) -> bool {
+        fenced(self.blocks@, allowed)
+    }
+
+    /// Contents depend only on the device bytes the file is confined to.
+    pub proof fn bytes_depend_on_confined(&self, allowed: spec_fn(int) -> bool, a: Seq<u8>, b: Seq<u8>)
+        requires
+            self.confined(allowed),
+            forall|i: int| allowed(i) ==> a[i] == b[i],
+        ensures
+            self.bytes(a) == self.bytes(b),
+    {
+        assert forall|j: int| 0 <= j < self.size implies byte(self.blocks@, a, j) == byte(
+            self.blocks@,
+            b,
+            j,
+        ) by {
+            let (k, r) = (j / BLOCK as int, j % BLOCK as int);
+            if k < self.blocks@.len() && r < self.blocks@[k].len {
+                assert(allowed(self.blocks@[k].addr + r));
+            }
+        }
+        assert(self.bytes(a) =~= self.bytes(b));
+    }
+
+    pub proof fn confined_weakens(&self, a: spec_fn(int) -> bool, b: spec_fn(int) -> bool)
+        requires
+            self.confined(a),
+            forall|i: int| #![trigger a(i)] a(i) ==> b(i),
+        ensures
+            self.confined(b),
+    {
+        assert forall|k: int, r: int|
+            0 <= k < self.blocks@.len() && 0 <= r < (#[trigger] self.blocks@[k]).len implies b(
+            #[trigger] (self.blocks@[k].addr + r),
+        ) by {
+            assert(a(self.blocks@[k].addr + r));
+        }
+    }
+
+    pub fn new() -> (file: File)
+        ensures
+            file.inv(),
+            file.size() == 0,
+            forall|body: Seq<u8>| #[trigger] file.bytes(body) == Seq::<u8>::empty(),
+            forall|allowed: spec_fn(int) -> bool| #[trigger] file.confined(allowed),
+    {
+        let file = File { size: 0, blocks: Vec::new() };
+        assert forall|body: Seq<u8>| #[trigger] file.bytes(body) == Seq::<u8>::empty() by {
+            assert(file.bytes(body) =~= Seq::<u8>::empty());
+        }
+        file
+    }
+
+    pub proof fn size_is_len(&self, body: Seq<u8>)
+        ensures
+            self.bytes(body).len() == self.size(),
+    {
+    }
+
+    /// Stored length of block `k`; zero for a hole or past the last block.
+    fn stored(&self, k: usize) -> (len: u64)
+        ensures
+            len == if k < self.blocks@.len() {
+                self.blocks@[k as int].len
+            } else {
+                0
+            },
+    {
+        if k < self.blocks.len() {
+            self.blocks[k].len
+        } else {
+            0
+        }
+    }
+
+    /// Whether two files hold the same bytes whatever the device holds:
+    /// same size, and block for block the same stored length and address.
+    /// Holes at the end of one map and absent from the other do not count.
+    pub fn same(&self, other: &File) -> (eq: bool)
+        ensures
+            eq ==> forall|body: Seq<u8>| #[trigger] self.bytes(body) == other.bytes(body),
+    {
+        if self.size != other.size {
+            return false;
+        }
+        let count = if self.blocks.len() > other.blocks.len() {
+            self.blocks.len()
+        } else {
+            other.blocks.len()
+        };
+        let mut k = 0;
+        while k < count
+            invariant
+                k <= count,
+                forall|i: int|
+                    #![trigger self.blocks@[i]]
+                    #![trigger other.blocks@[i]]
+                    0 <= i < k ==> {
+                        let mine = if i < self.blocks@.len() {
+                            self.blocks@[i].len
+                        } else {
+                            0
+                        };
+                        let theirs = if i < other.blocks@.len() {
+                            other.blocks@[i].len
+                        } else {
+                            0
+                        };
+                        mine == theirs && (mine > 0 ==> self.blocks@[i].addr == other.blocks@[i].addr)
+                    },
+            decreases count - k,
+        {
+            let len = self.stored(k);
+            if len != other.stored(k) || (len > 0 && self.blocks[k].addr != other.blocks[k].addr) {
+                return false;
+            }
+            k += 1;
+        }
+        assert forall|body: Seq<u8>| #[trigger] self.bytes(body) == other.bytes(body) by {
+            assert forall|j: int| 0 <= j < self.size implies byte(self.blocks@, body, j) == byte(
+                other.blocks@,
+                body,
+                j,
+            ) by {
+                let i = j / BLOCK as int;
+                if i < count {
+                    let _ = (self.blocks@[i], other.blocks@[i]);
+                }
+            }
+            assert(self.bytes(body) =~= other.bytes(body));
+        }
+        true
+    }
+
+    pub fn len(&self) -> (size: u64)
+        ensures
+            size == self.size(),
+    {
+        self.size
+    }
+
+    /// Points the blocks under `[off, off + at.len)` at `at`.
+    #[verifier::loop_isolation(false)]
+    pub fn write(&mut self, off: u64, at: Extent, Ghost(body): Ghost<Seq<u8>>)
+        requires
+            old(self).inv(),
+            at.within(body.len()),
+            body.len() <= u64::MAX,
+            off + at.len <= FILE_MAX,
+            block_aligned(old(self).size(), off as nat, at.len as nat),
+        ensures
+            final(self).inv(),
+            final(self).bytes(body) == spliced(old(self).bytes(body), off as nat, at.of(body)),
+            forall|allowed: spec_fn(int) -> bool|
+                old(self).confined(allowed) && (forall|i: int|
+                    at.addr <= i < at.addr + at.len ==> #[trigger] allowed(i)) ==> #[trigger] final(self).confined(
+                    allowed,
+                ),
+    {
+        let first = (off / BLOCK) as usize;
+        let ghost before = self.blocks@;
+        while self.blocks.len() < first
+            invariant
+                self.size == old(self).size,
+                self.blocks@.len() >= before.len(),
+                self.blocks@.len() == before.len() || self.blocks@.len() <= first,
+                forall|k: int| 0 <= k < before.len() ==> self.blocks@[k] == before[k],
+                forall|k: int| before.len() <= k < self.blocks@.len() ==> (#[trigger] self.blocks@[k]).len == 0,
+            decreases first - self.blocks.len(),
+        {
+            self.blocks.push(Extent { addr: 0, len: 0 });
+        }
+        let ghost padded = self.blocks@;
+        assert(self.blocks@ =~= laid(padded, first as int, at, 0));
+        let count = at.len / BLOCK + if at.len % BLOCK != 0 {
+            1
+        } else {
+            0
+        };
+        let mut i: u64 = 0;
+        while i < count
+            invariant
+                self.size == old(self).size,
+                i <= count == pieces(at.len as int),
+                self.blocks@ == laid(padded, first as int, at, i as int),
+            decreases count - i,
+        {
+            let done = i * BLOCK;
+            let len = if at.len - done < BLOCK {
+                at.len - done
+            } else {
+                BLOCK
+            };
+            let block = Extent { addr: at.addr + done, len };
+            let k = first + i as usize;
+            if k < self.blocks.len() {
+                self.blocks.set(k, block);
+            } else {
+                self.blocks.push(block);
+            }
+            i += 1;
+            assert(self.blocks@ =~= laid(padded, first as int, at, i as int));
+        }
+        if off + at.len > self.size {
+            self.size = off + at.len;
+        }
+        proof {
+            laying_splices(old(self).size as nat, before, padded, off as nat, at, body);
+            laying_keeps_tidy(old(self).size as nat, before, padded, off as nat, at);
+            assert forall|allowed: spec_fn(int) -> bool|
+                old(self).confined(allowed) && (forall|i: int|
+                    at.addr <= i < at.addr + at.len ==> #[trigger] allowed(i)) implies #[trigger] self.confined(
+                allowed,
+            ) by {
+                laying_keeps_fence(before, padded, first as int, at, allowed);
+            }
+        }
+    }
+
+    /// Sets the size. Shrinking forgets the blocks past the new end.
+    pub fn resize(&mut self, len: u64, Ghost(body): Ghost<Seq<u8>>)
+        requires
+            old(self).inv(),
+            len <= FILE_MAX,
+            len % BLOCK == 0 || len >= old(self).size(),
+        ensures
+            final(self).inv(),
+            final(self).bytes(body) == resized(old(self).bytes(body), len as nat),
+            forall|allowed: spec_fn(int) -> bool|
+                old(self).confined(allowed) ==> #[trigger] final(self).confined(allowed),
+    {
+        if len < self.size {
+            self.blocks.truncate((len / BLOCK) as usize);
+        }
+        self.size = len;
+        proof {
+            let want = resized(old(self).bytes(body), len as nat);
+            assert forall|j: int| 0 <= j < len implies byte(self.blocks@, body, j) == want[j] by {
+                if j < old(self).size {
+                    assert(old(self).bytes(body)[j] == byte(old(self).blocks@, body, j));
+                }
+            }
+            assert(self.bytes(body) =~= want);
+        }
+    }
+
+    /// Up to `len` bytes at `off`, fewer at the end of the file.
+    pub fn read<D: Disk>(&self, disk: &D, off: u64, len: usize) -> (data: Result<Vec<u8>, IoError>)
+        requires
+            self.inv(),
+            self.confined(below(disk.model().body.len())),
+        ensures
+            data matches Ok(data) ==> {
+                let all = self.bytes(disk.model().body);
+                let start = if off < all.len() {
+                    off as int
+                } else {
+                    all.len() as int
+                };
+                let end = if start + len < all.len() {
+                    start + len
+                } else {
+                    all.len() as int
+                };
+                data@ == all.subrange(start, end)
+            },
+    {
+        let ghost body = disk.model().body;
+        let ghost all = self.bytes(body);
+        let _ = disk.capacity();
+        let start = if off < self.size {
+            off
+        } else {
+            self.size
+        };
+        let end = if (len as u64) < self.size - start {
+            start + len as u64
+        } else {
+            self.size
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut at = start;
+        while at < end
+            invariant
+                start <= at <= end <= self.size,
+                self.inv(),
+                self.confined(below(body.len())),
+                body == disk.model().body,
+                body.len() <= u64::MAX,
+                all == self.bytes(body),
+                out@ == all.subrange(start as int, at as int),
+            decreases end - at,
+        {
+            let k = (at / BLOCK) as usize;
+            let r = at % BLOCK;
+            let stop = if end - at < BLOCK - r {
+                end
+            } else {
+                at - r + BLOCK
+            };
+            let stored = if k < self.blocks.len() && r < self.blocks[k].len {
+                let block = self.blocks[k];
+                let have = if stop - at < block.len - r {
+                    stop - at
+                } else {
+                    block.len - r
+                };
+                proof {
+                    assert(below(body.len())(block.addr + r));
+                    assert(below(body.len())(block.addr + (r + have - 1)));
+                }
+                let got = disk.read(block.addr + r, have as usize)?;
+                let mut got = got;
+                out.append(&mut got);
+                have
+            } else {
+                0
+            };
+            let ghost filled = out@;
+            let mut zero = at + stored;
+            while zero < stop
+                invariant
+                    at + stored <= zero <= stop,
+                    out@ == filled + Seq::new((zero - (at + stored)) as nat, |i: int| 0u8),
+                decreases stop - zero,
+            {
+                out.push(0);
+                zero += 1;
+            }
+            proof {
+                let next = all.subrange(start as int, stop as int);
+                assert forall|j: int| 0 <= j < out@.len() implies out@[j] == next[j] by {
+                    let p = start + j;
+                    if p >= at {
+                        assert(all[p] == byte(self.blocks@, body, p));
+                        assert(p / BLOCK as int == k);
+                    }
+                }
+                assert(out@ =~= next);
+            }
+            at = stop;
+        }
+        Ok(out)
+    }
+}
+
+} // verus!
+impl File {
+    pub fn extents(&self) -> &[Extent] {
+        &self.blocks
+    }
+}

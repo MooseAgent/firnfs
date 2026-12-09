@@ -36,7 +36,7 @@ pub fn attr(ino: Ino, node: &Node) -> FileAttr {
     } = node.meta;
     let time = UNIX_EPOCH + Duration::from_nanos(mtime);
     let (size, nlink) = match &node.body {
-        Body::File(data) => (data.len() as u64, node.link.is_some() as u32),
+        Body::File(file) => (file.len(), node.link.is_some() as u32),
         Body::Dir(_) => (0, 2),
     };
     FileAttr {

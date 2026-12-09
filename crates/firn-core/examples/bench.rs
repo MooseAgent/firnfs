@@ -1,0 +1,87 @@
+//! Times the store on a real file, without FUSE in the way.
+//!
+//!     cargo run --release --example bench -- <scratch image path>
+//!
+//! The image is created and removed. Numbers depend on the device under
+//! the path: commits are two `fdatasync` calls each.
+
+use firn_core::disk::FileDisk;
+use firn_core::model::{Ino, Link, Meta, Op, ROOT};
+use firn_core::store::Store;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const IMAGE: u64 = 2 << 30;
+const META: Meta = Meta { mode: 0o100644, uid: 0, gid: 0, mtime: 0 };
+
+fn create(store: &mut Store<FileDisk>, dir: Ino, name: &str, ino: Ino, is_dir: bool) {
+    let at = Link { dir, name: name.as_bytes().to_vec() };
+    store.mutate(&Op::Create { at, ino, dir: is_dir, meta: META }).unwrap();
+}
+
+fn timed<T>(work: impl FnOnce() -> T) -> (T, Duration) {
+    let start = Instant::now();
+    (work(), start.elapsed())
+}
+
+fn report(what: &str, count: u64, unit: &str, took: Duration) {
+    println!("{what:<34} {:>12.0} {unit}/s", count as f64 / took.as_secs_f64());
+}
+
+fn main() {
+    let path = std::env::args().nth(1).expect("usage: bench <scratch image path>");
+    let path = Path::new(&path);
+    let mut store = Store::format(FileDisk::create(path, IMAGE).unwrap()).unwrap();
+    let mut ino = ROOT;
+    let mut fresh = || {
+        ino += 1;
+        ino
+    };
+
+    let file = fresh();
+    create(&mut store, ROOT, "seq", file, false);
+    let block = vec![0xa5u8; 128 << 10];
+    let blocks = 2048u64;
+    let ((), took) = timed(|| {
+        for n in 0..blocks {
+            let write = Op::Write { ino: file, off: n * block.len() as u64, data: block.clone(), mtime: 0 };
+            store.mutate(&write).unwrap();
+            if n % 64 == 63 {
+                store.commit().unwrap();
+            }
+        }
+        store.commit().unwrap();
+    });
+    report("append 128 KiB, commit per 8 MiB", blocks * block.len() as u64 >> 20, "MiB", took);
+
+    let dir = fresh();
+    create(&mut store, ROOT, "small", dir, true);
+    let files = 100_000u64;
+    let ((), took) = timed(|| {
+        for n in 0..files {
+            create(&mut store, dir, &format!("f{n}"), fresh(), false);
+        }
+        store.commit().unwrap();
+    });
+    report("create empty file, one commit", files, "files", took);
+
+    let commits = 200u64;
+    let ((), took) = timed(|| {
+        for n in 0..commits {
+            store.mutate(&Op::SetMeta { ino: file, meta: Meta { mtime: n, ..META } }).unwrap();
+            store.commit().unwrap();
+        }
+    });
+    report("one small op, then commit", commits, "commits", took);
+
+    let log = store.committed();
+    let (done, took) = timed(|| store.checkpoint());
+    done.unwrap();
+    println!("{:<34} {:>12.2} s  ({} -> {} MiB of log)", "checkpoint", took.as_secs_f64(), log >> 20, store.committed() >> 20);
+
+    drop(store);
+    let (store, took) = timed(|| Store::recover(FileDisk::open(path).unwrap()));
+    println!("{:<34} {:>12.2} s  ({} nodes)", "recover", took.as_secs_f64(), store.unwrap().fs().nodes().len());
+
+    std::fs::remove_file(path).unwrap();
+}

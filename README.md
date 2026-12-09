@@ -107,6 +107,20 @@ Durability:
 - By default `fsync` commits before it returns.
 - With `--relaxed`, `fsync` returns at once. A crash can lose up to one commit interval of acknowledged work. Ordering still holds. This is unsafe for programs that acknowledge something to another machine after `fsync`.
 
+## Performance
+
+`cargo run --release --example bench -- <scratch image path>` times the store on a file, without FUSE. One run on a 2-core cloud VM with a virtual disk:
+
+| Workload | Result |
+| --- | --- |
+| Append 128 KiB blocks, commit every 8 MiB | 740 MiB/s |
+| Create 100,000 empty files, one commit | 1.19 M files/s |
+| One small operation, then commit | 10,068 commits/s |
+| Checkpoint a 262 MiB tree | 0.98 s |
+| Recover it (100,003 nodes) | 0.60 s |
+
+Read these as an upper bound. A commit is two `fdatasync` calls, and on that VM they cost almost nothing. On hardware that really flushes, the commit rate will be the device's flush rate. Through FUSE, copying a 64 MiB file took 0.18 s on the same machine.
+
 ## Differences from POSIX
 
 - No hard links.

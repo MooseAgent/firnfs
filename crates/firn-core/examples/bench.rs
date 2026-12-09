@@ -86,6 +86,7 @@ fn main() {
     let dir = fresh();
     create(&mut store, ROOT, "small", dir, true);
     let files = 100_000u64;
+    let first = dir + 1;
     let ((), took) = timed(|| {
         for n in 0..files {
             create(&mut store, dir, &format!("f{n}"), fresh(), false);
@@ -93,6 +94,27 @@ fn main() {
         store.commit().unwrap();
     });
     report("create empty file, one commit", files, "files", took);
+
+    let ((), took) = timed(|| {
+        for n in 0..files {
+            store.write_run(first + n, 0, &block[..4096], 0).unwrap();
+        }
+        store.commit().unwrap();
+    });
+    report("write 4 KiB file, one commit", files, "files", took);
+
+    let ((), took) = timed(|| {
+        for n in 0..files / 2 {
+            let at = Link {
+                dir,
+                name: format!("f{n}").into_bytes(),
+            };
+            store.mutate(&Op::Unlink { at }).unwrap();
+            store.mutate(&Op::Reap { ino: first + n }).unwrap();
+        }
+        store.commit().unwrap();
+    });
+    report("unlink and reap, one commit", files / 2, "files", took);
 
     let commits = 200u64;
     let ((), took) = timed(|| {

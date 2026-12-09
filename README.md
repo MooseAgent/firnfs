@@ -19,6 +19,7 @@ Stated against the model: the durable state is always a prefix of the operation 
 - Every operation keeps the tree well-formed: no dangling name, no node with two names (`model/laws.rs`).
 - The in-memory tree does what the model prescribes for every operation: the same new tree on success, the same error and an unchanged tree on failure (`tree/fs.rs`).
 - Decoding a log inverts encoding it (`wire/`).
+- The directory map is a hash table proved against a plain map (`tree/names.rs`). Nothing about it is assumed.
 - Commit is atomic under crashes. Every device write in `Store::commit_within` carries a proof that each state a crash could leave recovers to the old history or the new one (`store.rs`).
 - Checkpoint is atomic under crashes and keeps the tree. Each state a crash could leave recovers to the old history or to a history whose replay is the current tree (`Store::checkpoint_within`).
 - Recovery returns exactly the history the device holds, and the tree it builds is the replay of that history (`store.rs`).
@@ -29,7 +30,6 @@ Stated against the model: the durable state is always a prefix of the operation 
 - Verus, Z3, and rustc.
 - The model in `model/`. It is the definition of correct, so it has to be read.
 - The device model in `disk/mod.rs`: a 16-byte head write is atomic, an unsynced body write may leave any bytes in its range, and sync makes earlier writes durable. `disk/file.rs` implements it over a file with no proof.
-- `tree/names.rs`: six specifications assumed of `BTreeMap<Vec<u8>, u64>`.
 - The specifications vstd assumes of the Rust standard library.
 - All of `crates/firnfs`: the FUSE adapter, the lock, inode allocation, and the translation of nodes into attributes and directory listings.
 

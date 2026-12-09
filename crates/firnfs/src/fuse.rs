@@ -66,15 +66,21 @@ impl Mount {
             gid: owner.gid,
             mtime: now(),
         };
+        let at = link(parent.0, name);
         state
             .mutate(Op::Create {
-                at: link(parent.0, name),
+                at: at.clone(),
                 ino,
                 dir,
                 meta,
             })
             .map_err(errno)?;
-        state.write(ino, 0, content, meta.mtime).map_err(errno)?;
+        if let Err(e) = state.write(ino, 0, content, meta.mtime) {
+            // A symlink without its target must not stay behind.
+            let _ = state.mutate(Op::Unlink { at });
+            state.reap_if_unreferenced(ino);
+            return Err(errno(e));
+        }
         state.remember(ino);
         entry(&state, ino)
     }

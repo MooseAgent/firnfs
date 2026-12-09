@@ -424,8 +424,18 @@ impl<D: Disk> Store<D> {
         self.failed
     }
 
-    pub fn has_pending(&self) -> bool {
-        self.pend.len() > 0
+    pub fn capacity(&self) -> u64 {
+        self.cap
+    }
+
+    /// Bytes of log on the device.
+    pub fn committed(&self) -> u64 {
+        self.len
+    }
+
+    /// Bytes of log waiting for the next commit.
+    pub fn queued(&self) -> usize {
+        self.pend.len()
     }
 
     pub fn fs(&self) -> &Fs {

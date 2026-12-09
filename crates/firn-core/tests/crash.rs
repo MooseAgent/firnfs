@@ -1,0 +1,385 @@
+//! Runs the store against a device that fails at a chosen call and then
+//! crashes the way the model allows: the head is any head written since the
+//! last sync, and every unsynced body byte is garbage.
+//!
+//! The proofs already cover this. The test covers what they do not: the
+//! erased build, and that the model's crash states are the ones exercised.
+
+use firn_core::disk::{Crashed, Disk, IoError};
+use firn_core::model::{Ino, Link, Meta, Op, BLOCK, ROOT};
+use firn_core::store::{Store, StoreError};
+use firn_core::stored::StoredOp;
+use firn_core::tree::Body;
+use std::cell::RefCell;
+use std::rc::Rc;
+use vstd::prelude::*;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// A shared handle, so the test can still reach the device after the store
+/// takes ownership of it.
+#[derive(Clone)]
+struct SimDisk(Rc<RefCell<Sim>>);
+
+#[derive(Clone)]
+struct Sim {
+    head: Vec<u8>,
+    heads: Vec<Vec<u8>>,
+    body: Vec<u8>,
+    stable: Vec<u8>,
+    dirty: Vec<bool>,
+    /// Device calls left before every call fails.
+    budget: usize,
+}
+
+impl Sim {
+    fn spend(&mut self) -> Result<(), IoError> {
+        self.budget = self.budget.checked_sub(1).ok_or(IoError)?;
+        Ok(())
+    }
+}
+
+impl SimDisk {
+    fn new(size: usize) -> SimDisk {
+        SimDisk::quiet(Vec::new(), vec![0; size])
+    }
+
+    fn quiet(head: Vec<u8>, body: Vec<u8>) -> SimDisk {
+        SimDisk(Rc::new(RefCell::new(Sim {
+            heads: vec![head.clone()],
+            head,
+            stable: body.clone(),
+            dirty: vec![false; body.len()],
+            body,
+            budget: usize::MAX,
+        })))
+    }
+
+    /// Flips one stored bit, as a failing medium would.
+    fn rot(&self, pick: impl FnOnce(&mut Sim) -> &mut u8) {
+        *pick(&mut self.0.borrow_mut()) ^= 1;
+    }
+
+    fn set_budget(&self, budget: usize) {
+        self.0.borrow_mut().budget = budget;
+    }
+
+    fn crash(&self, rng: &mut Rng) -> SimDisk {
+        let sim = self.0.borrow();
+        let head = sim.heads[rng.below(sim.heads.len() as u64) as usize].clone();
+        let torn = |(i, &stable): (usize, &u8)| {
+            if sim.dirty[i] {
+                rng.next() as u8
+            } else {
+                stable
+            }
+        };
+        SimDisk::quiet(head, sim.stable.iter().enumerate().map(torn).collect())
+    }
+}
+
+verus! {
+
+impl Disk for SimDisk {
+    uninterp spec fn model(&self) -> firn_core::disk::DiskView;
+
+    #[verifier::external_body]
+    fn capacity(&self) -> u64 {
+        self.0.borrow().body.len() as u64
+    }
+
+    #[verifier::external_body]
+    fn read_head(&self) -> Result<Vec<u8>, IoError> {
+        Ok(self.0.borrow().head.clone())
+    }
+
+    #[verifier::external_body]
+    fn read(&self, off: u64, len: usize) -> Result<Vec<u8>, IoError> {
+        Ok(self.0.borrow().body[off as usize..off as usize + len].to_vec())
+    }
+
+    #[verifier::external_body]
+    fn write(&mut self, off: u64, data: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> Result<
+        (),
+        IoError,
+    > {
+        let mut sim = self.0.borrow_mut();
+        let range = off as usize..off as usize + data.len();
+        sim.dirty[range.clone()].fill(true);
+        sim.spend()?;
+        sim.body[range].copy_from_slice(data);
+        Ok(())
+    }
+
+    #[verifier::external_body]
+    fn write_head(&mut self, head: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> Result<
+        (),
+        IoError,
+    > {
+        let mut sim = self.0.borrow_mut();
+        sim.heads.push(head.to_vec());
+        sim.spend()?;
+        sim.head = head.to_vec();
+        Ok(())
+    }
+
+    #[verifier::external_body]
+    fn sync(&mut self) -> Result<(), IoError> {
+        let mut sim = self.0.borrow_mut();
+        sim.spend()?;
+        sim.heads = vec![sim.head.clone()];
+        sim.stable = sim.body.clone();
+        sim.dirty.fill(false);
+        Ok(())
+    }
+}
+
+} // verus!
+type Dump = Vec<(
+    Ino,
+    Meta,
+    Option<(Ino, Vec<u8>)>,
+    Result<Vec<u8>, Vec<(Vec<u8>, Ino)>>,
+)>;
+
+fn dump(store: &Store<SimDisk>) -> Dump {
+    let node = |(ino, node): (&Ino, &firn_core::tree::Node)| {
+        let link = node.link.as_ref().map(|link| (link.dir, link.name.clone()));
+        let body = match &node.body {
+            Body::File(_) => Ok(store.read(*ino, 0, usize::MAX).expect("read")),
+            Body::Dir(names) => {
+                let mut listed: Vec<_> = names
+                    .iter()
+                    .map(|(name, ino)| (name.to_vec(), ino))
+                    .collect();
+                listed.sort();
+                Err(listed)
+            }
+        };
+        (*ino, node.meta, link, body)
+    };
+    store.fs().nodes().iter().map(node).collect()
+}
+
+/// One random operation. Model errors and a full device are expected
+/// outcomes; anything else is passed up.
+fn step(rng: &mut Rng, store: &mut Store<SimDisk>, next_ino: &mut Ino) -> Result<(), StoreError> {
+    let inos: Vec<Ino> = store.fs().nodes().keys().copied().collect();
+    let mut ino = || inos[rng.below(inos.len() as u64) as usize];
+    let (a, b) = (ino(), ino());
+    let mut name = || vec![b'a' + rng.below(4) as u8];
+    let (from, to) = (
+        Link {
+            dir: a,
+            name: name(),
+        },
+        Link {
+            dir: b,
+            name: name(),
+        },
+    );
+    let meta = Meta {
+        mode: rng.next() as u32,
+        uid: 1,
+        gid: 2,
+        mtime: rng.next(),
+    };
+    // Offsets and sizes land on block edges about half the time, so both
+    // accepted and refused shapes are exercised.
+    let size = rng.below(4) * BLOCK
+        + if rng.below(2) == 0 {
+            0
+        } else {
+            rng.below(BLOCK)
+        };
+    let (off, dir) = (rng.below(4) * BLOCK, rng.below(3) == 0);
+    let done = match rng.below(10) {
+        0..=2 => {
+            *next_ino += 1;
+            store.mutate(&Op::Create {
+                at: from,
+                ino: *next_ino,
+                dir,
+                meta,
+            })
+        }
+        3 => store.mutate(&Op::Unlink { at: from }),
+        4 => store.mutate(&Op::Rename { from, to }),
+        5..=6 => {
+            let data: Vec<u8> = (0..size.max(1)).map(|_| rng.next() as u8).collect();
+            let mut written = 0;
+            let mut done = Ok(());
+            while done.is_ok() && written < data.len() {
+                match store.write_run(a, off + written as u64, &data[written..], meta.mtime) {
+                    Ok(n) => written += n,
+                    Err(e) => done = Err(e),
+                }
+            }
+            done
+        }
+        7 => store.mutate(&Op::Truncate {
+            ino: a,
+            len: size,
+            mtime: meta.mtime,
+        }),
+        8 => store.mutate(&Op::SetMeta { ino: a, meta }),
+        _ => store.mutate(&StoredOp::Reap { ino: a }),
+    };
+    match done {
+        Ok(()) | Err(StoreError::Fs(_)) | Err(StoreError::NoSpace) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Runs a seeded workload on a device that fails after `budget` calls, then
+/// crashes it. Returns whether the device failed, the crashed device, and
+/// the trees recovery may legally produce.
+fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
+    let mut rng = Rng(seed);
+    let disk = SimDisk::new(1 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let mut durable = dump(&store);
+    let mut next_ino = ROOT;
+    disk.set_budget(budget);
+    for _ in 0..200 {
+        match step(&mut rng, &mut store, &mut next_ino) {
+            Ok(()) => {}
+            Err(StoreError::Io) => return (true, disk.crash(&mut rng), vec![durable]),
+            Err(e) => panic!("step: {e:?}"),
+        }
+        if rng.below(8) == 0 {
+            let target = dump(&store);
+            let done = if rng.below(4) == 0 {
+                store.checkpoint()
+            } else {
+                store.commit()
+            };
+            match done {
+                Ok(()) => durable = target,
+                Err(StoreError::NoSpace) => {}
+                Err(StoreError::Io) => return (true, disk.crash(&mut rng), vec![durable, target]),
+                Err(e) => panic!("commit: {e:?}"),
+            }
+        }
+    }
+    (false, disk.crash(&mut rng), vec![durable])
+}
+
+#[test]
+fn recovery_after_a_crash_at_any_device_call_is_a_committed_tree() {
+    for seed in 1..=30 {
+        for budget in 0.. {
+            let (failed, crashed, legal) = run(seed, budget);
+            let recovered = Store::recover(crashed).expect("recover");
+            assert!(
+                legal.contains(&dump(&recovered)),
+                "seed {seed}, budget {budget}"
+            );
+            if !failed {
+                break;
+            }
+        }
+    }
+}
+
+/// A process death keeps unsynced writes in the page cache, so the next
+/// mount reads a head a later power loss may still undo. The mount then
+/// checkpoints into the half that undone head names.
+#[test]
+fn a_power_loss_after_a_killed_checkpoint_and_a_remount_is_a_committed_tree() {
+    for seed in 1..=20 {
+        for killed in 0.. {
+            let mut rng = Rng(seed);
+            let disk = SimDisk::new(1 << 20);
+            let mut store = Store::format(disk.clone()).unwrap();
+            let mut next_ino = ROOT;
+            for _ in 0..50 {
+                step(&mut rng, &mut store, &mut next_ino).unwrap();
+            }
+            store.commit().unwrap();
+            let tree = dump(&store);
+            disk.set_budget(killed);
+            let died = store.checkpoint().is_err();
+            drop(store);
+            disk.set_budget(usize::MAX);
+            for crash_at in 0.. {
+                let remounted = SimDisk(Rc::new(RefCell::new(disk.0.borrow().clone())));
+                let mut store = Store::recover(remounted.clone()).expect("remount");
+                remounted.set_budget(crash_at);
+                let failed = store.checkpoint().is_err();
+                drop(store);
+                let recovered = Store::recover(remounted.crash(&mut rng)).unwrap_or_else(|e| {
+                    panic!("seed {seed}, killed {killed}, crash {crash_at}: {e:?}")
+                });
+                assert_eq!(
+                    dump(&recovered),
+                    tree,
+                    "seed {seed}, killed {killed}, crash {crash_at}"
+                );
+                if !failed {
+                    break;
+                }
+            }
+            if !died {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn checkpoint_keeps_the_tree_and_shortens_the_log() {
+    let mut rng = Rng(7);
+    let disk = SimDisk::new(8 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let mut next_ino = ROOT;
+    for _ in 0..2000 {
+        step(&mut rng, &mut store, &mut next_ino).unwrap();
+    }
+    store.commit().unwrap();
+    let (before, log, free) = (dump(&store), store.committed(), store.free_blocks());
+    store.checkpoint().unwrap();
+    assert_eq!(dump(&store), before);
+    assert!(store.committed() < log);
+    assert!(store.free_blocks() > free);
+    let recovered = Store::recover(disk.crash(&mut rng)).unwrap();
+    assert_eq!(dump(&recovered), before);
+}
+
+#[test]
+fn a_flipped_bit_in_the_log_or_head_is_reported() {
+    let mut rng = Rng(3);
+    let disk = SimDisk::new(1 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let mut next_ino = ROOT;
+    for _ in 0..50 {
+        step(&mut rng, &mut store, &mut next_ino).unwrap();
+    }
+    store.commit().unwrap();
+    let committed = store.committed() as usize;
+    assert!(committed > 0);
+    drop(store);
+    for at in [0, committed / 2, committed - 1] {
+        let rotten = disk.crash(&mut rng);
+        rotten.rot(|sim| &mut sim.body[at]);
+        assert!(matches!(Store::recover(rotten), Err(StoreError::Corrupt)));
+    }
+    for at in [8, 16, 24, 39] {
+        let rotten = disk.crash(&mut rng);
+        rotten.rot(|sim| &mut sim.head[at]);
+        assert!(matches!(Store::recover(rotten), Err(StoreError::Corrupt)));
+    }
+}

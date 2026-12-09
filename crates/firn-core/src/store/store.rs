@@ -1,0 +1,1139 @@
+use super::error::StoreError;
+use super::image::Image;
+use super::layout::Layout;
+#[cfg(verus_keep_ghost)]
+use crate::digest::{digest, mix_nothing, mix_resumes};
+use crate::digest::{mix_more, START};
+#[cfg(verus_keep_ghost)]
+use crate::disk::DiskView;
+use crate::disk::{Crashed, Disk, Extent};
+#[cfg(verus_keep_ghost)]
+use crate::model::{
+    apply, apply_adds_only_created, created, init, lookup, read, replay, replay_wf,
+};
+use crate::model::{Error, Ino, Op, Tree, BLOCK, FILE_MAX};
+#[cfg(verus_keep_ghost)]
+use crate::model::{Link, SpecOp, ROOT};
+#[cfg(verus_keep_ghost)]
+use crate::stored::{covered, extent, resolve, resolve_all};
+use crate::stored::{SpecStoredOp, StoredOp};
+use crate::tree::{plan, ReadError};
+#[cfg(verus_keep_ghost)]
+use crate::wire::{all_encodable, dec_head, dec_head_inverts_enc, dec_log, enc_log};
+#[cfg(verus_keep_ghost)]
+use crate::wire::{dec_inverts_enc_op, dec_log_concat, dec_log_inverts_enc};
+use crate::wire::{get_head, get_op, op_len, put_head, put_op, WRITE_LEN};
+use vstd::prelude::*;
+use vstd::slice::slice_subrange;
+
+verus! {
+
+/// The committed log in a body, given what the head says.
+pub open spec fn log_in(body: Seq<u8>, half: u64, len: u64) -> Seq<u8> {
+    let at = Layout::of(body.len()).log_at(half);
+    body.subrange(at, at + len)
+}
+
+/// The history recovery reads from a crashed device.
+pub open spec fn recovered(c: Crashed) -> Option<Seq<SpecOp>> {
+    match dec_head(c.head) {
+        Some((half, len, sum)) if half <= 1 && len <= Layout::of(c.body.len()).room && sum == digest(
+            log_in(c.body, half, len),
+        ) => match dec_log(
+            log_in(c.body, half, len),
+        ) {
+            Some(stored) => Some(resolve_all(stored, c.body)),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// A device that holds a log and the data its operations refer to recovers
+/// that history after any crash.
+proof fn held_history_recovers(
+    d: DiskView,
+    c: Crashed,
+    body: Seq<u8>,
+    half: u64,
+    len: u64,
+    stored: Seq<SpecStoredOp>,
+)
+    requires
+        d.may_crash_to(c),
+        body.len() == d.stable.len(),
+        half <= 1,
+        len <= Layout::of(body.len()).room,
+        dec_head(c.head) == Some((half, len, digest(log_in(body, half, len)))),
+        d.holds(Layout::of(body.len()).log_at(half), log_in(body, half, len)),
+        dec_log(log_in(body, half, len)) == Some(stored),
+        forall|i: int|
+            0 <= i < stored.len() ==> extent(#[trigger] stored[i]).within(body.len()) && (extent(stored[i]).len > 0
+                ==> d.holds(extent(stored[i]).addr as int, extent(stored[i]).of(body))),
+    ensures
+        recovered(c) == Some(resolve_all(stored, body)),
+{
+    d.held_bytes_survive_crash(c, Layout::of(body.len()).log_at(half), log_in(body, half, len));
+    assert(log_in(c.body, half, len) == log_in(body, half, len));
+    assert forall|i: int| 0 <= i < stored.len() implies resolve(stored[i], c.body) == resolve(
+        stored[i],
+        body,
+    ) by {
+        let e = extent(stored[i]);
+        if e.len > 0 {
+            d.held_bytes_survive_crash(c, e.addr as int, e.of(body));
+        }
+        assert(e.of(c.body) =~= e.of(body));
+    }
+    assert(resolve_all(stored, c.body) =~= resolve_all(stored, body));
+}
+
+pub struct Store<D: Disk> {
+    disk: D,
+    image: Image,
+    layout: Layout,
+    /// Which log half is live: 0 or 1.
+    half: u64,
+    /// Committed length of the live log.
+    len: u64,
+    /// Digest of the committed log.
+    sum: u64,
+    /// Encoded pending operations.
+    pend: Vec<u8>,
+    /// Set by the first I/O error. Nothing touches the device afterwards.
+    failed: bool,
+    #[allow(dead_code)]
+    durable: Ghost<Seq<SpecStoredOp>>,
+    #[allow(dead_code)]
+    pending: Ghost<Seq<SpecStoredOp>>,
+}
+
+impl<D: Disk> View for Store<D> {
+    type V = Tree;
+
+    closed spec fn view(&self) -> Tree {
+        self.image.tree(self.disk.model().body)
+    }
+}
+
+impl<D: Disk> Store<D> {
+    /// Operations a crash cannot lose.
+    pub closed spec fn durable(&self) -> Seq<SpecOp> {
+        resolve_all(self.durable@, self.disk.model().body)
+    }
+
+    /// Operations applied in memory and not yet committed.
+    pub closed spec fn pending(&self) -> Seq<SpecOp> {
+        resolve_all(self.pending@, self.disk.model().body)
+    }
+
+    pub closed spec fn failed(&self) -> bool {
+        self.failed
+    }
+
+    pub closed spec fn device(&self) -> DiskView {
+        self.disk.model()
+    }
+
+    /// Every extent `stored` refers to is on stable storage.
+    spec fn held(d: DiskView, stored: Seq<SpecStoredOp>) -> bool {
+        forall|i: int|
+            0 <= i < stored.len() ==> extent(#[trigger] stored[i]).within(d.body.len()) && (extent(stored[i]).len
+                > 0 ==> d.holds(extent(stored[i]).addr as int, extent(stored[i]).of(d.body)))
+    }
+
+    pub closed spec fn inv(&self) -> bool {
+        self.failed || {
+            let d = self.disk.model();
+            &&& self.layout == Layout::of(d.body.len())
+            &&& self.image.layout() == self.layout
+            &&& self.layout.data_at == 2 * self.layout.room
+            &&& self.image.inv(self.durable@ + self.pending@, d.body)
+            &&& self.half <= 1
+            &&& self.len + self.pend@.len() <= self.layout.room
+            &&& d.heads == set![d.head]
+            &&& d.holds(self.layout.log_at(self.half), log_in(d.body, self.half, self.len))
+            &&& dec_head(d.head) == Some((self.half, self.len, self.sum))
+            &&& self.sum == digest(log_in(d.body, self.half, self.len))
+            &&& dec_log(log_in(d.body, self.half, self.len)) == Some(self.durable@)
+            &&& self.pend@ == enc_log(self.pending@)
+            &&& all_encodable(self.pending@)
+            &&& Self::held(d, self.durable@)
+        }
+    }
+
+    /// Between calls, every crash recovers exactly the durable history.
+    pub proof fn crash_recovers_durable(&self, c: Crashed)
+        requires
+            self.inv(),
+            !self.failed(),
+            self.device().may_crash_to(c),
+        ensures
+            recovered(c) == Some(self.durable()),
+    {
+        let d = self.disk.model();
+        held_history_recovers(d, c, d.body, self.half, self.len, self.durable@);
+    }
+
+    pub proof fn view_is_replay(&self)
+        requires
+            self.inv(),
+            !self.failed(),
+        ensures
+            replay(self.durable() + self.pending()) == Some(self@),
+    {
+        let body = self.disk.model().body;
+        self.image.tree_is_replay(self.durable@ + self.pending@, body);
+        assert(resolve_all(self.durable@ + self.pending@, body) =~= self.durable() + self.pending());
+    }
+
+    /// Starts an empty filesystem. Whatever the device held is given up, so
+    /// the caller must allow every crash state.
+    pub fn format_within(mut disk: D, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (store: Result<
+        Store<D>,
+        StoreError,
+    >)
+        requires
+            forall|c: Crashed| #[trigger] allowed(c),
+        ensures
+            store matches Ok(store) ==> {
+                &&& store.inv()
+                &&& !store.failed()
+                &&& store.durable() == Seq::<SpecOp>::empty()
+                &&& store.pending() == Seq::<SpecOp>::empty()
+                &&& store@ == init()
+            },
+    {
+        let head = put_head(0, 0, START);
+        proof {
+            dec_head_inverts_enc(0, 0, START);
+            mix_nothing(START);
+        }
+        if disk.write_head(head.as_slice(), Ghost(allowed)).is_err() {
+            return Err(StoreError::Io);
+        }
+        if disk.sync().is_err() {
+            return Err(StoreError::Io);
+        }
+        let layout = Layout::new(disk.capacity());
+        let ghost body = disk.model().body;
+        let store = Store {
+            image: Image::new(layout, Ghost(body)),
+            disk,
+            layout,
+            half: 0,
+            len: 0,
+            sum: START,
+            pend: Vec::new(),
+            failed: false,
+            durable: Ghost(Seq::empty()),
+            pending: Ghost(Seq::empty()),
+        };
+        proof {
+            assert(store.durable@ + store.pending@ =~= Seq::<SpecStoredOp>::empty());
+            assert(log_in(body, 0, 0) =~= Seq::<u8>::empty());
+            assert(store.durable() =~= Seq::<SpecOp>::empty());
+            assert(store.pending() =~= Seq::<SpecOp>::empty());
+        }
+        Ok(store)
+    }
+
+    /// Rebuilds the tree by replaying the committed log. Syncs first: a
+    /// killed process leaves its writes unsynced in the page cache.
+    pub fn recover(mut disk: D) -> (store: Result<Store<D>, StoreError>)
+        ensures
+            store matches Ok(store) ==> {
+                &&& store.inv()
+                &&& !store.failed()
+                &&& store.device() == disk.model().sync()
+                &&& recovered(Crashed { head: disk.model().head, body: disk.model().body }) == Some(
+                    store.durable(),
+                )
+                &&& store.pending() == Seq::<SpecOp>::empty()
+            },
+    {
+        if disk.sync().is_err() {
+            return Err(StoreError::Io);
+        }
+        let Ok(head) = disk.read_head() else {
+            return Err(StoreError::Io);
+        };
+        let Some((half, len, sum)) = get_head(head.as_slice()) else {
+            return Err(StoreError::Corrupt);
+        };
+        let layout = Layout::new(disk.capacity());
+        if half > 1 || len > layout.room {
+            return Err(StoreError::Corrupt);
+        }
+        let at = if half == 0 {
+            0
+        } else {
+            layout.room
+        };
+        let Ok(log) = disk.read(at, len as usize) else {
+            return Err(StoreError::Io);
+        };
+        if mix_more(START, log.as_slice()) != sum {
+            return Err(StoreError::Corrupt);
+        }
+        let ghost body = disk.model().body;
+        let mut image = Image::new(layout, Ghost(body));
+        let mut pos: usize = 0;
+        let ghost mut ops = Seq::<SpecStoredOp>::empty();
+        proof {
+            assert(log@.skip(0) =~= log@);
+            if let Some(rest) = dec_log(log@) {
+                assert(ops + rest =~= rest);
+            }
+        }
+        while pos < log.len()
+            invariant
+                pos <= log.len(),
+                image.inv(ops, body),
+                image.layout() == layout,
+                dec_log(log@) == match dec_log(log@.skip(pos as int)) {
+                    Some(rest) => Some(ops + rest),
+                    None => None,
+                },
+            decreases log.len() - pos,
+        {
+            let Some((op, next)) = get_op(log.as_slice(), pos) else {
+                return Err(StoreError::Corrupt);
+            };
+            if image.absorb(&op, Ghost(ops), Ghost(body)).is_err() {
+                return Err(StoreError::Corrupt);
+            }
+            proof {
+                let rest = log@.skip(pos as int);
+                assert(rest.skip(next - pos) =~= log@.skip(next as int));
+                if let Some(tail) = dec_log(log@.skip(next as int)) {
+                    assert(ops + (seq![op@] + tail) =~= ops.push(op@) + tail);
+                }
+                ops = ops.push(op@);
+            }
+            pos = next;
+        }
+        proof {
+            assert(ops + Seq::<SpecStoredOp>::empty() =~= ops);
+        }
+        let store = Store {
+            disk,
+            image,
+            layout,
+            half,
+            len,
+            sum,
+            pend: Vec::new(),
+            failed: false,
+            durable: Ghost(ops),
+            pending: Ghost(Seq::empty()),
+        };
+        proof {
+            let d = store.disk.model();
+            assert(store.durable@ + store.pending@ =~= ops);
+            store.image.tree_is_replay(ops, body);
+            d.quiet_bytes_are_held(layout.log_at(half), len as int);
+            assert forall|i: int| 0 <= i < ops.len() implies d.holds(
+                extent(#[trigger] ops[i]).addr as int,
+                extent(ops[i]).of(body),
+            ) by {
+                d.quiet_bytes_are_held(extent(ops[i]).addr as int, extent(ops[i]).len as int);
+            }
+            assert(Self::held(d, ops));
+            assert(store.pending() =~= Seq::<SpecOp>::empty());
+        }
+        Ok(store)
+    }
+
+    /// Applies `op` in memory and queues it for the next commit. The device
+    /// is not touched. Writes carry data and go through `write`.
+    pub fn mutate(&mut self, op: &StoredOp) -> (done: Result<(), StoreError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).failed() == old(self).failed(),
+            final(self).device() == old(self).device(),
+            final(self).durable() == old(self).durable(),
+            match done {
+                Ok(()) => {
+                    &&& !final(self).failed()
+                    &&& !(op is Write)
+                    &&& apply(old(self)@, resolve(op@, Seq::empty())) == Ok::<Tree, Error>(final(self)@)
+                    &&& final(self).pending() == old(self).pending().push(resolve(op@, Seq::empty()))
+                },
+                Err(e) => {
+                    &&& final(self)@ == old(self)@
+                    &&& final(self).pending() == old(self).pending()
+                    &&& !(op is Write) ==> (e matches StoreError::Fs(e) ==> apply(
+                        old(self)@,
+                        resolve(op@, Seq::empty()),
+                    ) == Err::<Tree, Error>(e))
+                },
+            },
+    {
+        if self.failed {
+            return Err(StoreError::Io);
+        }
+        if let Op::Write { .. } = op {
+            return Err(StoreError::Fs(Error::Invalid));
+        }
+        let free = self.layout.room - self.len - self.pend.len() as u64;
+        match op_len(op) {
+            Some(len) if len as u64 <= free => {},
+            _ => return Err(StoreError::NoSpace),
+        }
+        let ghost body = self.disk.model().body;
+        let ghost ops = self.durable@ + self.pending@;
+        assert(resolve(op@, body) == resolve(op@, Seq::empty()));
+        self.image.absorb(op, Ghost(ops), Ghost(body))?;
+        put_op(&mut self.pend, op);
+        proof {
+            let pending = self.pending@;
+            assert(pending.push(op@).drop_last() =~= pending);
+            assert(self.durable@ + pending.push(op@) =~= ops.push(op@));
+            assert(resolve_all(pending.push(op@), body) =~= resolve_all(pending, body).push(resolve(op@, body)));
+            self.pending@ = pending.push(op@);
+        }
+        Ok(())
+    }
+
+    /// Writes the start of `data` at `off` into one run of free blocks and
+    /// queues the operation. Returns how many bytes it took; the caller
+    /// repeats for the rest. Only free blocks are written, so a crash
+    /// recovers the durable history whatever happens here.
+    pub fn write(
+        &mut self,
+        ino: Ino,
+        off: u64,
+        data: &[u8],
+        mtime: u64,
+        Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
+    ) -> (done: Result<usize, StoreError>)
+        requires
+            old(self).inv(),
+            data.len() > 0,
+            forall|c: Crashed| recovered(c) == Some(old(self).durable()) ==> #[trigger] allowed(c),
+        ensures
+            final(self).inv(),
+            !final(self).failed() ==> final(self).durable() == old(self).durable(),
+            match done {
+                Ok(n) => {
+                    let op = Op::Write { ino, off, data: data@.take(n as int), mtime };
+                    &&& !final(self).failed()
+                    &&& 0 < n <= data.len()
+                    &&& apply(old(self)@, op) == Ok::<Tree, Error>(final(self)@)
+                    &&& final(self).pending() == old(self).pending().push(op)
+                },
+                Err(_) => final(self).failed() || (final(self)@ == old(self)@ && final(self).pending() == old(
+                    self,
+                ).pending()),
+            },
+    {
+        if self.failed {
+            return Err(StoreError::Io);
+        }
+        if data.len() as u64 > FILE_MAX {
+            return Err(StoreError::Fs(Error::TooBig));
+        }
+        let free = self.layout.room - self.len - self.pend.len() as u64;
+        if free < WRITE_LEN as u64 {
+            return Err(StoreError::NoSpace);
+        }
+        let ghost idle = self.disk.model();
+        let ghost ops = self.durable@ + self.pending@;
+        let ghost before = self.image;
+        let want = (data.len() as u64 + BLOCK - 1) / BLOCK;
+        let Some(run) = self.image.take(want, Ghost(ops), Ghost(idle.body)) else {
+            return Err(StoreError::NoSpace);
+        };
+        let n = if data.len() as u64 <= run.len {
+            data.len()
+        } else {
+            run.len as usize
+        };
+        let chunk = slice_subrange(data, 0, n);
+        let ghost written = idle.write(run.addr as int, chunk@);
+        proof {
+            self.image.tree_is_replay(ops, idle.body);
+            assert(self.image.marked(run.addr as int));
+            Self::data_write_keeps(
+                idle,
+                before,
+                self.image,
+                self.durable@,
+                self.pending@,
+                self.layout,
+                self.half,
+                self.len,
+                run.addr as int,
+                chunk@,
+            );
+            assert forall|c: Crashed| written.may_crash_to(c) implies #[trigger] allowed(c) by {
+                held_history_recovers(written, c, idle.body, self.half, self.len, self.durable@);
+            }
+        }
+        if self.disk.write(run.addr, chunk, Ghost(allowed)).is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        let ghost body = written.body;
+        let op = Op::Write { ino, off, data: Extent { addr: run.addr, len: n as u64 }, mtime };
+        proof {
+            assert(op@.arrow_Write_data().of(body) =~= data@.take(n as int));
+            crate::wire::write_has_fixed_len(op@);
+        }
+        self.image.absorb(&op, Ghost(ops), Ghost(body))?;
+        put_op(&mut self.pend, &op);
+        proof {
+            let pending = self.pending@;
+            assert(pending.push(op@).drop_last() =~= pending);
+            assert(self.durable@ + pending.push(op@) =~= ops.push(op@));
+            assert(resolve_all(pending.push(op@), body) =~= resolve_all(pending, body).push(resolve(op@, body)));
+            self.pending@ = pending.push(op@);
+        }
+        Ok(n)
+    }
+
+    /// Makes every pending operation durable, all or none. `allowed` is the
+    /// caller's crash contract: recovery must see the old history or the new
+    /// one.
+    pub fn commit_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<
+        (),
+        StoreError,
+    >)
+        requires
+            old(self).inv(),
+            forall|c: Crashed|
+                (recovered(c) == Some(old(self).durable()) || recovered(c) == Some(
+                    old(self).durable() + old(self).pending(),
+                )) ==> #[trigger] allowed(c),
+        ensures
+            final(self).inv(),
+            match done {
+                Ok(()) => {
+                    &&& !final(self).failed()
+                    &&& final(self)@ == old(self)@
+                    &&& final(self).durable() == old(self).durable() + old(self).pending()
+                    &&& final(self).pending() == Seq::<SpecOp>::empty()
+                },
+                Err(_) => final(self).failed(),
+            },
+    {
+        if self.failed {
+            return Err(StoreError::Io);
+        }
+        let ghost idle = self.disk.model();
+        let ghost (durable, pending) = (self.durable@, self.pending@);
+        let ghost after = durable + pending;
+        proof {
+            dec_log_inverts_enc(pending);
+        }
+        if self.pend.len() == 0 {
+            proof {
+                if pending.len() > 0 {
+                    dec_inverts_enc_op(pending.last(), Seq::empty());
+                }
+                assert(pending =~= Seq::<SpecStoredOp>::empty());
+                assert(self.pending() =~= Seq::<SpecOp>::empty());
+                assert(self.durable() + self.pending() =~= self.durable());
+            }
+            return Ok(());
+        }
+        let at = self.log_at(self.half);
+        let len = self.len + self.pend.len() as u64;
+        let ghost old_log = log_in(idle.body, self.half, self.len);
+        let ghost written = idle.write(at + self.len, self.pend@);
+        proof {
+            Self::log_write_keeps(idle, self.image, durable, pending, self.layout, at + self.len, self.pend@);
+            idle.held_bytes_survive_write(at as int, old_log, at + self.len, self.pend@);
+            assert forall|c: Crashed| written.may_crash_to(c) implies #[trigger] allowed(c) by {
+                held_history_recovers(written, c, idle.body, self.half, self.len, durable);
+            }
+        }
+        if self.disk.write(at + self.len, self.pend.as_slice(), Ghost(allowed)).is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        if self.disk.sync().is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        let sum = mix_more(self.sum, self.pend.as_slice());
+        let head = put_head(self.half, len, sum);
+        let ghost synced = written.sync();
+        let ghost body = written.body;
+        let ghost moved = synced.write_head(head@);
+        proof {
+            dec_head_inverts_enc(self.half, len, sum);
+            mix_resumes(START, old_log, self.pend@);
+            written.held_bytes_read_back(at as int, old_log);
+            assert(log_in(body, self.half, self.len) =~= old_log);
+            assert(log_in(body, self.half, len) =~= old_log + self.pend@);
+            dec_log_concat(old_log, self.pend@);
+            written.synced_bytes_are_held(at as int, self.len as int);
+            written.synced_bytes_are_held(at as int, len as int);
+            Self::sync_holds_all(written, self.image, after);
+            assert(Self::held(moved, after));
+            assert(Self::held(moved, durable)) by {
+                assert forall|i: int| 0 <= i < durable.len() implies durable[i] == after[i] by {}
+            }
+            assert(resolve_all(after, body) =~= resolve_all(durable, body) + resolve_all(pending, body));
+            assert forall|c: Crashed| moved.may_crash_to(c) implies #[trigger] allowed(c) by {
+                if c.head == head@ {
+                    held_history_recovers(moved, c, body, self.half, len, after);
+                } else {
+                    held_history_recovers(moved, c, body, self.half, self.len, durable);
+                }
+            }
+            moved.synced_bytes_are_held(at as int, len as int);
+            Self::sync_holds_all(moved, self.image, after);
+        }
+        if self.disk.write_head(head.as_slice(), Ghost(allowed)).is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        if self.disk.sync().is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        self.len = len;
+        self.sum = sum;
+        self.pend.clear();
+        proof {
+            self.durable@ = after;
+            self.pending@ = Seq::empty();
+            assert(after + Seq::<SpecStoredOp>::empty() =~= after);
+            assert(self.pending() =~= Seq::<SpecOp>::empty());
+        }
+        Ok(())
+    }
+
+    /// Replays a planned history into a fresh image and checks that it
+    /// rebuilds the current tree. Returns the image, its encoded log, and
+    /// the history. Touches nothing.
+    fn rebuild(&self) -> (out: Result<(Image, Vec<u8>, Ghost<Seq<SpecStoredOp>>), StoreError>)
+        requires
+            self.inv(),
+            !self.failed,
+        ensures
+            match out {
+                Ok((image, log, ops)) => {
+                    let body = self.disk.model().body;
+                    &&& image.inv(ops@, body)
+                    &&& image.layout() == self.layout
+                    &&& image.tree(body) == self@
+                    &&& log@ == enc_log(ops@)
+                    &&& all_encodable(ops@)
+                    &&& log@.len() <= self.layout.room
+                },
+                Err(e) => e == StoreError::NoSpace || e == StoreError::BadPlan,
+            },
+    {
+        let ghost body = self.disk.model().body;
+        let ghost mine = self.durable@ + self.pending@;
+        proof {
+            self.image.tree_is_replay(mine, body);
+        }
+        let steps = plan(self.image.fs());
+        let mut image = Image::new(self.layout, Ghost(body));
+        let mut made: Vec<Ino> = Vec::new();
+        let mut log: Vec<u8> = Vec::new();
+        let ghost mut ops = Seq::<SpecStoredOp>::empty();
+        let mut n = 0;
+        while n < steps.len()
+            invariant
+                n <= steps.len(),
+                image.inv(ops, body),
+                image.layout() == self.layout,
+                all_encodable(ops),
+                log@ == enc_log(ops),
+                log@.len() <= self.layout.room,
+                forall|i: Ino| #[trigger] image.tree(body).contains_key(i) ==> i == ROOT || made@.contains(i),
+            decreases steps.len() - n,
+        {
+            let op = &steps[n];
+            match op_len(op) {
+                Some(len) if len as u64 <= self.layout.room - log.len() as u64 => {},
+                _ => return Err(StoreError::NoSpace),
+            }
+            let ghost before = image.tree(body);
+            let ghost known = made@;
+            proof {
+                image.tree_is_replay(ops, body);
+                replay_wf(resolve_all(ops, body));
+            }
+            if image.absorb(op, Ghost(ops), Ghost(body)).is_err() {
+                return Err(StoreError::BadPlan);
+            }
+            if let Op::Create { ino, .. } = op {
+                made.push(*ino);
+            }
+            put_op(&mut log, op);
+            proof {
+                apply_adds_only_created(before, resolve(op@, body));
+                assert forall|i: Ino| #[trigger] image.tree(body).contains_key(i) implies i == ROOT
+                    || made@.contains(i) by {
+                    assert(before.dom().union(created(resolve(op@, body))).contains(i));
+                    if before.contains_key(i) && i != ROOT {
+                        let k = choose|k: int| 0 <= k < known.len() && known[k] == i;
+                        assert(made@[k] == i);
+                    } else if i != ROOT {
+                        assert(made@.last() == i);
+                    }
+                }
+                if op@ is Write {
+                    crate::wire::write_has_fixed_len(op@);
+                }
+                assert(ops.push(op@).drop_last() =~= ops);
+                ops = ops.push(op@);
+            }
+            n += 1;
+        }
+        if !self.image.same_tree(&image, &made, Ghost(mine), Ghost(ops), Ghost(body)) {
+            return Err(StoreError::BadPlan);
+        }
+        Ok((image, log, Ghost(ops)))
+    }
+
+    /// Replaces the log with a shorter one that rebuilds the same tree, and
+    /// commits pending work with it. Blocks no longer referred to become
+    /// free. `allowed` is the caller's crash contract: recovery must see
+    /// the old durable history, or some history whose replay is the
+    /// current tree.
+    ///
+    /// On `NoSpace` or `BadPlan` nothing has changed.
+    pub fn checkpoint_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<
+        (),
+        StoreError,
+    >)
+        requires
+            old(self).inv(),
+            forall|c: Crashed|
+                (recovered(c) == Some(old(self).durable()) || (recovered(c) matches Some(history)
+                    && replay(history) == Some(old(self)@))) ==> #[trigger] allowed(c),
+        ensures
+            final(self).inv(),
+            match done {
+                Ok(()) => {
+                    &&& !final(self).failed()
+                    &&& final(self)@ == old(self)@
+                    &&& replay(final(self).durable()) == Some(final(self)@)
+                    &&& final(self).pending() == Seq::<SpecOp>::empty()
+                },
+                Err(StoreError::NoSpace) | Err(StoreError::BadPlan) => {
+                    &&& final(self).failed() == old(self).failed()
+                    &&& final(self)@ == old(self)@
+                    &&& final(self).durable() == old(self).durable()
+                    &&& final(self).pending() == old(self).pending()
+                    &&& final(self).device() == old(self).device()
+                },
+                Err(_) => final(self).failed(),
+            },
+    {
+        if self.failed {
+            return Err(StoreError::Io);
+        }
+        let (image, log, Ghost(ops)) = self.rebuild()?;
+        let other = 1 - self.half;
+        let at = self.log_at(other);
+        let ghost live_at = self.layout.log_at(self.half);
+        let ghost idle = self.disk.model();
+        let ghost (durable, pending) = (self.durable@, self.pending@);
+        let ghost live = log_in(idle.body, self.half, self.len);
+        let ghost written = idle.write(at as int, log@);
+        proof {
+            dec_log_inverts_enc(ops);
+            Self::log_write_keeps(idle, self.image, durable, pending, self.layout, at as int, log@);
+            idle.held_bytes_survive_write(live_at, live, at as int, log@);
+            assert forall|c: Crashed| written.may_crash_to(c) implies #[trigger] allowed(c) by {
+                held_history_recovers(written, c, idle.body, self.half, self.len, durable);
+            }
+        }
+        if self.disk.write(at, log.as_slice(), Ghost(allowed)).is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        if self.disk.sync().is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        let len = log.len() as u64;
+        let sum = mix_more(START, log.as_slice());
+        let head = put_head(other, len, sum);
+        let ghost body = written.body;
+        let ghost synced = written.sync();
+        let ghost moved = synced.write_head(head@);
+        proof {
+            dec_head_inverts_enc(other, len, sum);
+            image.tree_is_replay(ops, idle.body);
+            assert forall|i: int| image.marked(i) implies idle.body[i] == body[i] by {
+                assert(image.layout().in_data(i));
+            }
+            image.ignores_unmarked(ops, idle.body, body);
+            written.held_bytes_read_back(live_at, live);
+            assert(log_in(body, self.half, self.len) =~= live);
+            assert(log_in(body, other, len) =~= log@);
+            written.synced_bytes_are_held(live_at, self.len as int);
+            written.synced_bytes_are_held(at as int, len as int);
+            Self::sync_holds_all(written, image, ops);
+            Self::sync_holds_all(written, self.image, durable + pending);
+            assert(Self::held(moved, ops));
+            assert(Self::held(moved, durable)) by {
+                assert forall|i: int| 0 <= i < durable.len() implies durable[i] == (durable + pending)[i] by {}
+            }
+            assert forall|c: Crashed| moved.may_crash_to(c) implies #[trigger] allowed(c) by {
+                if c.head == head@ {
+                    held_history_recovers(moved, c, body, other, len, ops);
+                    image.tree_is_replay(ops, body);
+                } else {
+                    held_history_recovers(moved, c, body, self.half, self.len, durable);
+                }
+            }
+            moved.synced_bytes_are_held(at as int, len as int);
+            Self::sync_holds_all(moved, image, ops);
+        }
+        if self.disk.write_head(head.as_slice(), Ghost(allowed)).is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        if self.disk.sync().is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        self.image = image;
+        self.half = other;
+        self.len = len;
+        self.sum = sum;
+        self.pend.clear();
+        proof {
+            self.durable@ = ops;
+            self.pending@ = Seq::empty();
+            assert(ops + Seq::<SpecStoredOp>::empty() =~= ops);
+            assert(self.pending() =~= Seq::<SpecOp>::empty());
+            self.image.tree_is_replay(ops, body);
+        }
+        Ok(())
+    }
+
+    /// Up to `len` bytes of a file at `off`, fewer at its end.
+    pub fn read(&self, ino: Ino, off: u64, len: usize) -> (data: Result<Vec<u8>, StoreError>)
+        requires
+            self.inv(),
+        ensures
+            match data {
+                Ok(data) => read(self@, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(data@),
+                Err(StoreError::Fs(e)) => !self.failed() ==> read(self@, ino, off as nat, len as nat) == Err::<
+                    Seq<u8>,
+                    Error,
+                >(e),
+                Err(_) => true,
+            },
+    {
+        if self.failed {
+            return Err(StoreError::Io);
+        }
+        match self.image.read(&self.disk, ino, off, len, Ghost(self.durable@ + self.pending@)) {
+            Ok(data) => Ok(data),
+            Err(ReadError::Fs(e)) => Err(StoreError::Fs(e)),
+            Err(ReadError::Io) => Err(StoreError::Io),
+        }
+    }
+
+    pub fn format(disk: D) -> (store: Result<Store<D>, StoreError>)
+        ensures
+            store matches Ok(store) ==> {
+                &&& store.inv()
+                &&& !store.failed()
+                &&& store.durable() == Seq::<SpecOp>::empty()
+                &&& store.pending() == Seq::<SpecOp>::empty()
+                &&& store@ == init()
+            },
+    {
+        Self::format_within(disk, Ghost(|c: Crashed| true))
+    }
+
+    /// `write` under the tightest contract.
+    pub fn write_run(&mut self, ino: Ino, off: u64, data: &[u8], mtime: u64) -> (done: Result<usize, StoreError>)
+        requires
+            old(self).inv(),
+            data.len() > 0,
+        ensures
+            final(self).inv(),
+    {
+        let ghost durable = self.durable();
+        self.write(ino, off, data, mtime, Ghost(|c: Crashed| recovered(c) == Some(durable)))
+    }
+
+    /// `commit_within` under the tightest contract.
+    pub fn commit(&mut self) -> (done: Result<(), StoreError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            done is Ok ==> !final(self).failed() && final(self)@ == old(self)@ && final(self).durable() == old(
+                self,
+            ).durable() + old(self).pending() && final(self).pending() == Seq::<SpecOp>::empty(),
+    {
+        let ghost before = self.durable();
+        let ghost after = self.durable() + self.pending();
+        self.commit_within(
+            Ghost(|c: Crashed| recovered(c) == Some(before) || recovered(c) == Some(after)),
+        )
+    }
+
+    /// `checkpoint_within` under the tightest contract.
+    pub fn checkpoint(&mut self) -> (done: Result<(), StoreError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            done is Ok ==> !final(self).failed() && final(self)@ == old(self)@ && replay(final(self).durable())
+                == Some(final(self)@) && final(self).pending() == Seq::<SpecOp>::empty(),
+    {
+        let ghost before = self.durable();
+        let ghost tree = self@;
+        self.checkpoint_within(
+            Ghost(
+                |c: Crashed|
+                    recovered(c) == Some(before) || (recovered(c) matches Some(history) && replay(history)
+                        == Some(tree)),
+            ),
+        )
+    }
+
+    pub fn lookup(&self, dir: Ino, name: &[u8]) -> (found: Result<Ino, StoreError>)
+        requires
+            self.inv(),
+        ensures
+            !self.failed() ==> match found {
+                Ok(ino) => lookup(self@, Link { dir, name: name@ }) == Ok::<Ino, Error>(ino),
+                Err(StoreError::Fs(e)) => lookup(self@, Link { dir, name: name@ }) == Err::<Ino, Error>(e),
+                Err(_) => false,
+            },
+    {
+        if self.failed {
+            return Err(StoreError::Io);
+        }
+        match self.image.lookup(dir, name, Ghost(self.durable@ + self.pending@), Ghost(self.disk.model().body)) {
+            Ok(ino) => Ok(ino),
+            Err(e) => Err(StoreError::Fs(e)),
+        }
+    }
+
+    pub fn has_failed(&self) -> (failed: bool)
+        ensures
+            failed == self.failed(),
+    {
+        self.failed
+    }
+
+    /// Size of each log half.
+    pub fn log_room(&self) -> u64 {
+        self.layout.room
+    }
+
+    /// Bytes of log on the device.
+    pub fn committed(&self) -> u64 {
+        self.len
+    }
+
+    /// Bytes of log waiting for the next commit.
+    pub fn queued(&self) -> usize {
+        self.pend.len()
+    }
+
+    pub fn data_blocks(&self) -> u64 {
+        self.layout.blocks
+    }
+
+    pub fn free_blocks(&self) -> u64 {
+        self.image.free_blocks()
+    }
+
+    pub fn fs(&self) -> &crate::tree::Fs {
+        self.image.fs()
+    }
+
+    fn log_at(&self, half: u64) -> (at: u64)
+        requires
+            self.inv(),
+            !self.failed,
+            half <= 1,
+        ensures
+            at == self.layout.log_at(half),
+            at + self.layout.room <= self.layout.data_at <= self.disk.model().body.len(),
+    {
+        proof {
+            self.image.tree_is_replay(self.durable@ + self.pending@, self.disk.model().body);
+        }
+        if half == 0 {
+            0
+        } else {
+            self.layout.room
+        }
+    }
+
+    /// Writing below the data region disturbs nothing the histories or the
+    /// tree refer to.
+    proof fn log_write_keeps(
+        d: DiskView,
+        image: Image,
+        durable: Seq<SpecStoredOp>,
+        pending: Seq<SpecStoredOp>,
+        layout: Layout,
+        at: int,
+        data: Seq<u8>,
+    )
+        requires
+            image.inv(durable + pending, d.body),
+            image.layout() == layout,
+            Self::held(d, durable),
+            0 <= at,
+            at + data.len() <= layout.data_at,
+        ensures
+            ({
+                let w = d.write(at, data);
+                &&& w.body.len() == d.body.len()
+                &&& image.inv(durable + pending, w.body)
+                &&& image.tree(w.body) == image.tree(d.body)
+                &&& resolve_all(durable, w.body) == resolve_all(durable, d.body)
+                &&& resolve_all(pending, w.body) == resolve_all(pending, d.body)
+                &&& forall|i: int|
+                    0 <= i < durable.len() ==> extent(#[trigger] durable[i]).within(d.body.len()) && (extent(
+                        durable[i],
+                    ).len > 0 ==> w.holds(extent(durable[i]).addr as int, extent(durable[i]).of(d.body)))
+            }),
+    {
+        let ops = durable + pending;
+        let w = d.write(at, data);
+        image.tree_is_replay(ops, d.body);
+        assert(w.body.len() == d.body.len());
+        assert forall|i: int| image.marked(i) implies d.body[i] == w.body[i] by {
+            assert(image.layout().in_data(i));
+        }
+        image.ignores_unmarked(ops, d.body, w.body);
+        assert(resolve_all(durable, w.body) =~= resolve_all(durable, d.body)) by {
+            assert(resolve_all(ops, w.body).subrange(0, durable.len() as int) =~= resolve_all(durable, w.body));
+            assert(resolve_all(ops, d.body).subrange(0, durable.len() as int) =~= resolve_all(durable, d.body));
+        }
+        assert(resolve_all(pending, w.body) =~= resolve_all(pending, d.body)) by {
+            assert(resolve_all(ops, w.body).skip(durable.len() as int) =~= resolve_all(pending, w.body));
+            assert(resolve_all(ops, d.body).skip(durable.len() as int) =~= resolve_all(pending, d.body));
+        }
+        assert forall|i: int| 0 <= i < durable.len() && extent(#[trigger] durable[i]).len > 0 implies w.holds(
+            extent(durable[i]).addr as int,
+            extent(durable[i]).of(d.body),
+        ) by {
+            let e = extent(durable[i]);
+            assert(durable[i] == ops[i]);
+            assert(image.allowed()(e.addr as int));
+            assert(image.layout().in_data(e.addr as int));
+            d.held_bytes_survive_write(e.addr as int, e.of(d.body), at, data);
+        }
+    }
+
+    /// After a sync, every extent the image's history refers to is held.
+    proof fn sync_holds_all(d: DiskView, image: Image, ops: Seq<SpecStoredOp>)
+        requires
+            image.inv(ops, d.body),
+        ensures
+            Self::held(d.sync(), ops),
+    {
+        image.tree_is_replay(ops, d.body);
+        assert forall|i: int| 0 <= i < ops.len() && extent(#[trigger] ops[i]).len > 0 implies d.sync().holds(
+            extent(ops[i]).addr as int,
+            extent(ops[i]).of(d.body),
+        ) by {
+            d.synced_bytes_are_held(extent(ops[i]).addr as int, extent(ops[i]).len as int);
+        }
+    }
+
+    /// Writing `data` where `before` had no marks disturbs nothing: the
+    /// image, both histories, the log and every durable extent stay as they
+    /// were. `image` is `before` with more marks.
+    proof fn data_write_keeps(
+        d: DiskView,
+        before: Image,
+        image: Image,
+        durable: Seq<SpecStoredOp>,
+        pending: Seq<SpecStoredOp>,
+        layout: Layout,
+        half: u64,
+        len: u64,
+        at: int,
+        data: Seq<u8>,
+    )
+        requires
+            before.inv(durable + pending, d.body),
+            image.inv(durable + pending, d.body),
+            image.same_fs(&before),
+            before.layout() == layout,
+            layout == Layout::of(d.body.len()),
+            layout.data_at == 2 * layout.room,
+            half <= 1,
+            len <= layout.room,
+            d.holds(layout.log_at(half), log_in(d.body, half, len)),
+            Self::held(d, durable),
+            0 <= at,
+            at + data.len() <= d.body.len(),
+            data.len() > 0,
+            layout.in_data(at),
+            forall|a: int| at <= a < at + data.len() ==> !before.marked(a),
+        ensures
+            ({
+                let w = d.write(at, data);
+                &&& w.body.len() == d.body.len()
+                &&& image.inv(durable + pending, w.body)
+                &&& image.tree(w.body) == image.tree(d.body)
+                &&& resolve_all(durable, w.body) == resolve_all(durable, d.body)
+                &&& resolve_all(pending, w.body) == resolve_all(pending, d.body)
+                &&& log_in(w.body, half, len) == log_in(d.body, half, len)
+                &&& w.holds(layout.log_at(half), log_in(d.body, half, len))
+                &&& Self::held(w, durable)
+                &&& forall|i: int|
+                    0 <= i < durable.len() ==> extent(#[trigger] durable[i]).within(d.body.len()) && (extent(
+                        durable[i],
+                    ).len > 0 ==> w.holds(extent(durable[i]).addr as int, extent(durable[i]).of(d.body)))
+            }),
+    {
+        let ops = durable + pending;
+        let w = d.write(at, data);
+        before.tree_is_replay(ops, d.body);
+        assert(w.body.len() == d.body.len());
+        assert forall|i: int| before.marked(i) implies d.body[i] == w.body[i] by {
+            assert(before.layout().in_data(i));
+        }
+        image.ignores_fresh(&before, ops, d.body, w.body);
+        assert(resolve_all(durable, w.body) =~= resolve_all(durable, d.body)) by {
+            assert(resolve_all(ops, w.body).subrange(0, durable.len() as int) =~= resolve_all(durable, w.body));
+            assert(resolve_all(ops, d.body).subrange(0, durable.len() as int) =~= resolve_all(durable, d.body));
+        }
+        assert(resolve_all(pending, w.body) =~= resolve_all(pending, d.body)) by {
+            assert(resolve_all(ops, w.body).skip(durable.len() as int) =~= resolve_all(pending, w.body));
+            assert(resolve_all(ops, d.body).skip(durable.len() as int) =~= resolve_all(pending, d.body));
+        }
+        d.held_bytes_survive_write(layout.log_at(half), log_in(d.body, half, len), at, data);
+        w.held_bytes_read_back(layout.log_at(half), log_in(d.body, half, len));
+        assert forall|i: int| 0 <= i < durable.len() && extent(#[trigger] durable[i]).len > 0 implies w.holds(
+            extent(durable[i]).addr as int,
+            extent(durable[i]).of(d.body),
+        ) && extent(durable[i]).of(w.body) == extent(durable[i]).of(d.body) by {
+            let e = extent(durable[i]);
+            assert(durable[i] == ops[i]);
+            // An overlap would be a byte both marked and not.
+            let a = if e.addr > at {
+                e.addr as int
+            } else {
+                at
+            };
+            if !(at + data.len() <= e.addr || e.addr + e.len <= at) {
+                assert(before.allowed()(a));
+            }
+            d.held_bytes_survive_write(e.addr as int, e.of(d.body), at, data);
+            w.held_bytes_read_back(e.addr as int, e.of(d.body));
+        }
+    }
+}
+
+} // verus!

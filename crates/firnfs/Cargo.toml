@@ -1,0 +1,12 @@
+[package]
+name = "firnfs"
+version = "0.1.0"
+description = "Mounts a firnfs image through FUSE. Unverified shell around firn-core."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+firn-core = { path = "../firn-core" }
+fuser = { version = "0.19", default-features = false }
+libc = "0.2"

@@ -1,0 +1,259 @@
+//! One lock around the store, plus what FUSE needs and the model does not
+//! have: inode allocation and kernel reference counts.
+
+use firn_core::disk::FileDisk;
+use firn_core::model::{Error, Ino, Link, Op, BLOCK, ROOT};
+use firn_core::store::{Store, StoreError};
+use firn_core::stored::StoredOp;
+use firn_core::tree::{Body, Node};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+/// When `fsync` returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    /// After everything before the call is on the device.
+    Strict,
+    /// At once. A crash may lose up to one commit interval of acknowledged
+    /// work; ordering still holds.
+    Relaxed,
+}
+
+pub struct Engine {
+    state: Mutex<State>,
+    durability: Durability,
+}
+
+pub struct State {
+    store: Store<FileDisk>,
+    next_ino: Ino,
+    /// Lookups the kernel holds per inode. An orphan is reaped when its
+    /// count reaches zero.
+    lookups: HashMap<Ino, u64>,
+    /// Log size right after the last checkpoint.
+    compact: u64,
+}
+
+/// A log below this size is not worth compacting.
+const SMALL_LOG: u64 = 1 << 20;
+
+impl Engine {
+    pub fn open(disk: FileDisk, durability: Durability) -> Result<Arc<Engine>, StoreError> {
+        let store = Store::recover(disk)?;
+        let next_ino = store
+            .fs()
+            .nodes()
+            .keys()
+            .next_back()
+            .map_or(ROOT, |last| *last)
+            + 1;
+        let mut state = State {
+            store,
+            next_ino,
+            lookups: HashMap::new(),
+            compact: 0,
+        };
+        state.reap_orphans()?;
+        state.checkpoint()?;
+        Ok(Arc::new(Engine {
+            state: Mutex::new(state),
+            durability,
+        }))
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn fsync(&self) -> Result<(), StoreError> {
+        match self.durability {
+            Durability::Strict => self.lock().store.commit(),
+            Durability::Relaxed => Ok(()),
+        }
+    }
+
+    /// Commits, and compacts the log once it has doubled since the last
+    /// checkpoint. That keeps the log within a constant factor of the tree
+    /// at amortized constant cost per byte logged.
+    pub fn commit(&self) -> Result<(), StoreError> {
+        let mut state = self.lock();
+        state.store.commit()?;
+        if state.store.committed() > 2 * state.compact + SMALL_LOG {
+            state.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Commits on a timer until the engine is dropped or the store fails.
+    pub fn spawn_committer(self: &Arc<Self>, every: Duration) {
+        let engine = Arc::downgrade(self);
+        thread::spawn(move || loop {
+            thread::sleep(every);
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
+            if engine.commit().is_err() {
+                return;
+            }
+        });
+    }
+}
+
+impl State {
+    pub fn store(&self) -> &Store<FileDisk> {
+        &self.store
+    }
+
+    pub fn node(&self, ino: Ino) -> Option<&Node> {
+        self.store.fs().nodes().get(&ino)
+    }
+
+    /// A full device may be mostly garbage, so checkpoint once before giving
+    /// up: that compacts the log and frees unreferenced blocks.
+    fn retrying<T>(
+        &mut self,
+        mut attempt: impl FnMut(&mut Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        match attempt(self) {
+            Err(StoreError::NoSpace) => {
+                self.checkpoint()?;
+                attempt(self)
+            }
+            done => done,
+        }
+    }
+
+    pub fn mutate(&mut self, op: StoredOp) -> Result<(), StoreError> {
+        self.retrying(|state| state.store.mutate(&op))
+    }
+
+    pub fn read(&self, ino: Ino, off: u64, len: usize) -> Result<Vec<u8>, StoreError> {
+        self.store.read(ino, off, len)
+    }
+
+    fn size(&self, ino: Ino) -> Result<u64, StoreError> {
+        match self.node(ino).map(|node| &node.body) {
+            Some(Body::File(file)) => Ok(file.len()),
+            Some(Body::Dir(_)) => Err(StoreError::Fs(Error::IsDir)),
+            None => Err(StoreError::Fs(Error::NotFound)),
+        }
+    }
+
+    /// Writes `data` at `off`. The store only replaces whole blocks, so a
+    /// write that starts or ends inside one is widened to the block edges
+    /// with the bytes already there.
+    pub fn write(&mut self, ino: Ino, off: u64, data: &[u8], mtime: u64) -> Result<(), StoreError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let size = self.size(ino)?;
+        let too_big = StoreError::Fs(Error::TooBig);
+        let end = off.checked_add(data.len() as u64).ok_or(too_big)?;
+        let start = off / BLOCK * BLOCK;
+        let stop = if end >= size {
+            end
+        } else {
+            end.checked_next_multiple_of(BLOCK)
+                .ok_or(too_big)?
+                .min(size)
+        };
+        let mut widened;
+        let whole = if start == off && stop == end {
+            data
+        } else {
+            widened = vec![0; (stop - start) as usize];
+            let head = self.read(ino, start, (off - start) as usize)?;
+            let tail = self.read(ino, end, (stop - end) as usize)?;
+            widened[..head.len()].copy_from_slice(&head);
+            widened[(off - start) as usize..][..data.len()].copy_from_slice(data);
+            widened[(end - start) as usize..][..tail.len()].copy_from_slice(&tail);
+            &widened
+        };
+        let mut done = 0;
+        while done < whole.len() {
+            let rest = &whole[done..];
+            done += self
+                .retrying(|state| state.store.write_run(ino, start + done as u64, rest, mtime))?;
+        }
+        Ok(())
+    }
+
+    /// Sets the size. The store shrinks only to a block edge, so a cut
+    /// inside a block drops that block and writes its kept part back.
+    pub fn truncate(&mut self, ino: Ino, len: u64, mtime: u64) -> Result<(), StoreError> {
+        let size = self.size(ino)?;
+        let kept = len % BLOCK;
+        if len >= size || kept == 0 {
+            return self.mutate(Op::Truncate { ino, len, mtime });
+        }
+        let edge = self.read(ino, len - kept, kept as usize)?;
+        self.mutate(Op::Truncate {
+            ino,
+            len: len - kept,
+            mtime,
+        })?;
+        self.write(ino, len - kept, &edge, mtime)
+    }
+
+    /// A checkpoint that finds no room changes nothing and is not an error:
+    /// the log stays as it is.
+    fn checkpoint(&mut self) -> Result<(), StoreError> {
+        match self.store.checkpoint() {
+            Ok(()) | Err(StoreError::NoSpace) => {}
+            Err(e) => return Err(e),
+        }
+        self.compact = self.store.committed();
+        self.store.commit()
+    }
+
+    pub fn alloc_ino(&mut self) -> Ino {
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        ino
+    }
+
+    pub fn remember(&mut self, ino: Ino) {
+        *self.lookups.entry(ino).or_insert(0) += 1;
+    }
+
+    pub fn forget(&mut self, ino: Ino, count: u64) {
+        let Some(held) = self.lookups.get_mut(&ino) else {
+            return;
+        };
+        *held = held.saturating_sub(count);
+        if *held == 0 {
+            self.lookups.remove(&ino);
+            self.reap_if_unreferenced(ino);
+        }
+    }
+
+    /// Call after an operation that may have orphaned `ino`.
+    pub fn reap_if_unreferenced(&mut self, ino: Ino) {
+        let orphan = ino != ROOT && self.node(ino).is_some_and(|node| node.link.is_none());
+        if orphan && !self.lookups.contains_key(&ino) {
+            // Failure leaves the orphan for the next mount to reap.
+            let _ = self.store.mutate(&Op::Reap { ino });
+        }
+    }
+
+    fn reap_orphans(&mut self) -> Result<(), StoreError> {
+        let orphans: Vec<Ino> = (self.store.fs().nodes().iter())
+            .filter(|(ino, node)| **ino != ROOT && node.link.is_none())
+            .map(|(ino, _)| *ino)
+            .collect();
+        orphans
+            .into_iter()
+            .try_for_each(|ino| self.store.mutate(&Op::Reap { ino }))
+    }
+}
+
+pub fn link(dir: Ino, name: &[u8]) -> Link<Vec<u8>> {
+    Link {
+        dir,
+        name: name.to_vec(),
+    }
+}

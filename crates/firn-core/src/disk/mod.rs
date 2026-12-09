@@ -1,0 +1,224 @@
+//! The device as the proofs see it.
+//!
+//! Trusted: this model is an assumption about hardware and the kernel. A
+//! device has a small head, written atomically, and a body, where an
+//! unsynced write may leave any bytes in the range it touched.
+
+#[cfg(verus_keep_ghost)]
+use crate::wire::HEAD_LEN;
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::set_lib::{range_set_properties, set_int_range};
+
+mod file;
+
+pub use file::FileDisk;
+
+verus! {
+
+pub ghost struct DiskView {
+    /// Head as read back now.
+    pub head: Seq<u8>,
+    /// Every head a crash may leave: the last synced one and each one
+    /// written since.
+    pub heads: Set<Seq<u8>>,
+    /// Body as read back now.
+    pub body: Seq<u8>,
+    /// Body as of the last sync.
+    pub stable: Seq<u8>,
+    /// Body offsets written since the last sync.
+    pub dirty: Set<int>,
+}
+
+/// What is on the device after a crash.
+pub ghost struct Crashed {
+    pub head: Seq<u8>,
+    pub body: Seq<u8>,
+}
+
+impl DiskView {
+    pub open spec fn may_crash_to(self, c: Crashed) -> bool {
+        &&& self.heads.contains(c.head)
+        &&& c.body.len() == self.stable.len()
+        &&& forall|i: int|
+            #![trigger c.body[i]]
+            0 <= i < c.body.len() && !self.dirty.contains(i) ==> c.body[i] == self.stable[i]
+    }
+
+    /// Nothing is in flight: a crash leaves exactly what is read back now.
+    pub open spec fn quiet(self) -> bool {
+        &&& self.heads == set![self.head]
+        &&& self.dirty == Set::<int>::empty()
+        &&& self.stable == self.body
+    }
+
+    pub open spec fn write(self, off: int, data: Seq<u8>) -> DiskView {
+        DiskView {
+            body: self.body.subrange(0, off) + data + self.body.subrange(
+                off + data.len(),
+                self.body.len() as int,
+            ),
+            dirty: self.dirty.union(set_int_range(off, off + data.len())),
+            ..self
+        }
+    }
+
+    pub open spec fn write_head(self, head: Seq<u8>) -> DiskView {
+        DiskView { head, heads: self.heads.insert(head), ..self }
+    }
+
+    pub open spec fn sync(self) -> DiskView {
+        DiskView { heads: set![self.head], stable: self.body, dirty: Set::empty(), ..self }
+    }
+
+    /// `bytes` sit at `at`, on stable storage, with no write over them in
+    /// flight.
+    pub open spec fn holds(self, at: int, bytes: Seq<u8>) -> bool {
+        let end = at + bytes.len();
+        &&& 0 <= at
+        &&& end <= self.stable.len() == self.body.len()
+        &&& self.stable.subrange(at, end) == bytes
+        &&& self.body.subrange(at, end) == bytes
+        &&& self.dirty.disjoint(set_int_range(at, end))
+    }
+
+    pub proof fn held_bytes_read_back(self, at: int, bytes: Seq<u8>)
+        requires
+            self.holds(at, bytes),
+        ensures
+            self.body.subrange(at, at + bytes.len()) == bytes,
+    {
+    }
+
+    pub proof fn held_bytes_survive_crash(self, c: Crashed, at: int, bytes: Seq<u8>)
+        requires
+            self.holds(at, bytes),
+            self.may_crash_to(c),
+        ensures
+            c.body.subrange(at, at + bytes.len()) == bytes,
+    {
+        let end = at + bytes.len();
+        range_set_properties::<int>(at, end);
+        let kept = c.body.subrange(at, end);
+        assert forall|j: int| 0 <= j < bytes.len() implies kept[j] == bytes[j] by {
+            assert(set_int_range(at, end).contains(at + j));
+            assert(c.body[at + j] == self.stable[at + j]);
+            assert(self.stable.subrange(at, end)[j] == self.stable[at + j]);
+        }
+        assert(kept =~= bytes);
+    }
+
+    pub proof fn held_bytes_survive_write(self, at: int, bytes: Seq<u8>, off: int, data: Seq<u8>)
+        requires
+            self.holds(at, bytes),
+            0 <= off,
+            off + data.len() <= self.body.len(),
+            off + data.len() <= at || at + bytes.len() <= off,
+        ensures
+            self.write(off, data).holds(at, bytes),
+    {
+        let end = at + bytes.len();
+        let after = self.write(off, data);
+        range_set_properties::<int>(at, end);
+        range_set_properties::<int>(off, off + data.len());
+        assert(after.body.subrange(at, end) =~= self.body.subrange(at, end));
+    }
+
+    pub proof fn quiet_bytes_are_held(self, at: int, len: int)
+        requires
+            self.quiet(),
+            0 <= at,
+            0 <= len,
+            at + len <= self.body.len(),
+        ensures
+            self.holds(at, self.body.subrange(at, at + len)),
+    {
+    }
+
+    pub proof fn synced_bytes_are_held(self, at: int, len: int)
+        requires
+            0 <= at,
+            0 <= len,
+            at + len <= self.body.len(),
+        ensures
+            self.sync().holds(at, self.body.subrange(at, at + len)),
+    {
+    }
+}
+
+pub struct IoError;
+
+/// Addresses below `n`, as a predicate value.
+pub open spec fn below(n: nat) -> spec_fn(int) -> bool {
+    |i: int| 0 <= i < n
+}
+
+/// A run of bytes in the body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Extent {
+    pub addr: u64,
+    pub len: u64,
+}
+
+impl Extent {
+    pub open spec fn of(self, body: Seq<u8>) -> Seq<u8> {
+        body.subrange(self.addr as int, self.addr + self.len)
+    }
+
+    pub open spec fn within(self, size: nat) -> bool {
+        self.addr + self.len <= size
+    }
+}
+
+/// Every write names the crash states its caller allows, and must show
+/// that each state the write can leave is among them. Callers cannot
+/// forge `allowed`, so a write that type-checks is one whose crash states
+/// were proved acceptable.
+pub trait Disk: Sized {
+    spec fn model(&self) -> DiskView;
+
+    fn capacity(&self) -> (cap: u64)
+        ensures
+            cap == self.model().body.len(),
+            self.model().stable.len() == cap,
+    ;
+
+    fn read_head(&self) -> (head: Result<Vec<u8>, IoError>)
+        ensures
+            head matches Ok(head) ==> head@ == self.model().head,
+    ;
+
+    fn read(&self, off: u64, len: usize) -> (data: Result<Vec<u8>, IoError>)
+        requires
+            off + len <= self.model().body.len(),
+        ensures
+            data matches Ok(data) ==> data@ == self.model().body.subrange(off as int, off + len),
+    ;
+
+    fn write(&mut self, off: u64, data: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done:
+        Result<(), IoError>)
+        requires
+            off + data.len() <= old(self).model().body.len(),
+            forall|c: Crashed|
+                old(self).model().write(off as int, data@).may_crash_to(c) ==> #[trigger] allowed(c),
+        ensures
+            done is Ok ==> final(self).model() == old(self).model().write(off as int, data@),
+    ;
+
+    fn write_head(&mut self, head: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done:
+        Result<(), IoError>)
+        requires
+            head.len() == HEAD_LEN,
+            forall|c: Crashed|
+                old(self).model().write_head(head@).may_crash_to(c) ==> #[trigger] allowed(c),
+        ensures
+            done is Ok ==> final(self).model() == old(self).model().write_head(head@),
+    ;
+
+    fn sync(&mut self) -> (done: Result<(), IoError>)
+        ensures
+            done is Ok ==> final(self).model() == old(self).model().sync(),
+    ;
+}
+
+} // verus!

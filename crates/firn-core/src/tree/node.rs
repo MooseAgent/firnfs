@@ -1,0 +1,214 @@
+use super::file::File;
+use super::names::Names;
+use crate::disk::Extent;
+#[cfg(verus_keep_ghost)]
+use crate::model::{self, block_aligned, with_data, with_names, BLOCK, FILE_MAX};
+use crate::model::{Ino, Link, Meta};
+use vstd::prelude::*;
+use vstd::slice::slice_to_vec;
+
+verus! {
+
+pub enum Body {
+    File(File),
+    Dir(Names),
+}
+
+pub struct Node {
+    pub meta: Meta,
+    pub link: Option<Link<Vec<u8>>>,
+    pub body: Body,
+}
+
+pub fn same(a: &Link<Vec<u8>>, b: &Link<Vec<u8>>) -> (eq: bool)
+    ensures
+        eq == (a@ == b@),
+{
+    let eq = a.dir == b.dir && a.name == b.name;
+    assert(eq ==> a@.name =~= b@.name);
+    eq
+}
+
+pub fn copy(link: &Link<Vec<u8>>) -> (out: Link<Vec<u8>>)
+    ensures
+        out@ == link@,
+{
+    Link { dir: link.dir, name: slice_to_vec(link.name.as_slice()) }
+}
+
+impl Node {
+    /// The model node this stands for, given the device body.
+    pub open spec fn model(&self, body: Seq<u8>) -> model::Node {
+        model::Node {
+            meta: self.meta,
+            link: match self.link {
+                Some(link) => Some(link@),
+                None => None,
+            },
+            body: match self.body {
+                Body::File(file) => model::Body::File(file.bytes(body)),
+                Body::Dir(names) => model::Body::Dir(names@),
+            },
+        }
+    }
+
+    pub open spec fn inv(&self) -> bool {
+        match self.body {
+            Body::Dir(names) => names.inv(),
+            Body::File(file) => file.inv(),
+        }
+    }
+
+    pub open spec fn confined(&self, allowed: spec_fn(int) -> bool) -> bool {
+        match self.body {
+            Body::Dir(_) => true,
+            Body::File(file) => file.confined(allowed),
+        }
+    }
+
+    pub fn is_dir(&self) -> (dir: bool)
+        ensures
+            dir == self.body is Dir,
+    {
+        match &self.body {
+            Body::Dir(_) => true,
+            Body::File(_) => false,
+        }
+    }
+
+    /// Directory contents are not compared: in a well-formed tree the
+    /// links determine them.
+    pub fn same_but_names(&self, other: &Node) -> (eq: bool)
+        ensures
+            eq ==> forall|body: Seq<u8>|
+                model::same_but_names(#[trigger] self.model(body), other.model(body)),
+    {
+        let meta = self.meta.mode == other.meta.mode && self.meta.uid == other.meta.uid
+            && self.meta.gid == other.meta.gid && self.meta.mtime == other.meta.mtime;
+        let link = match (&self.link, &other.link) {
+            (Some(a), Some(b)) => same(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let body = match (&self.body, &other.body) {
+            (Body::File(a), Body::File(b)) => a.same(b),
+            (Body::Dir(_), Body::Dir(_)) => true,
+            _ => false,
+        };
+        meta && link && body
+    }
+
+    pub fn has_no_names(&self, Ghost(body): Ghost<Seq<u8>>) -> (none: bool)
+        requires
+            self.inv(),
+        ensures
+            none == self.model(body).names().dom().is_empty(),
+    {
+        match &self.body {
+            Body::Dir(names) => names.is_empty(),
+            Body::File(_) => {
+                assert(self.model(body).names().dom() =~= Set::empty());
+                true
+            },
+        }
+    }
+
+    pub fn insert_name(&mut self, name: Vec<u8>, ino: Ino, Ghost(body): Ghost<Seq<u8>>)
+        requires
+            old(self).inv(),
+            old(self).body is Dir,
+        ensures
+            final(self).inv(),
+            final(self).body is Dir,
+            final(self).model(body) == with_names(
+                old(self).model(body),
+                old(self).model(body).names().insert(name@, ino),
+            ),
+    {
+        match &mut self.body {
+            Body::Dir(names) => names.insert(name, ino),
+            Body::File(_) => {},
+        }
+    }
+
+    pub fn remove_name(&mut self, name: &[u8], Ghost(body): Ghost<Seq<u8>>)
+        requires
+            old(self).inv(),
+            old(self).body is Dir,
+        ensures
+            final(self).inv(),
+            final(self).body is Dir,
+            final(self).model(body) == with_names(
+                old(self).model(body),
+                old(self).model(body).names().remove(name@),
+            ),
+    {
+        match &mut self.body {
+            Body::Dir(names) => names.remove(name),
+            Body::File(_) => {},
+        }
+    }
+
+    pub fn write(&mut self, off: u64, at: Extent, mtime: u64, Ghost(body): Ghost<Seq<u8>>)
+        requires
+            old(self).inv(),
+            old(self).body is File,
+            at.within(body.len()),
+            body.len() <= u64::MAX,
+            off + at.len <= FILE_MAX,
+            block_aligned(old(self).model(body).data().len(), off as nat, at.len as nat),
+        ensures
+            final(self).inv(),
+            final(self).model(body) == with_data(
+                old(self).model(body),
+                model::spliced(old(self).model(body).data(), off as nat, at.of(body)),
+                mtime,
+            ),
+            forall|allowed: spec_fn(int) -> bool|
+                old(self).confined(allowed) && (forall|i: int|
+                    at.addr <= i < at.addr + at.len ==> #[trigger] allowed(i)) ==> #[trigger] final(self).confined(
+                    allowed,
+                ),
+    {
+        match &mut self.body {
+            Body::File(file) => {
+                proof {
+                    file.size_is_len(body);
+                }
+                file.write(off, at, Ghost(body))
+            },
+            Body::Dir(_) => {},
+        }
+        self.meta.mtime = mtime;
+    }
+
+    pub fn resize(&mut self, len: u64, mtime: u64, Ghost(body): Ghost<Seq<u8>>)
+        requires
+            old(self).inv(),
+            old(self).body is File,
+            len <= FILE_MAX,
+            len % BLOCK == 0 || len >= old(self).model(body).data().len(),
+        ensures
+            final(self).inv(),
+            final(self).model(body) == with_data(
+                old(self).model(body),
+                model::resized(old(self).model(body).data(), len as nat),
+                mtime,
+            ),
+            forall|allowed: spec_fn(int) -> bool|
+                old(self).confined(allowed) ==> #[trigger] final(self).confined(allowed),
+    {
+        match &mut self.body {
+            Body::File(file) => {
+                proof {
+                    file.size_is_len(body);
+                }
+                file.resize(len, Ghost(body))
+            },
+            Body::Dir(_) => {},
+        }
+        self.meta.mtime = mtime;
+    }
+}
+
+} // verus!

@@ -5,7 +5,7 @@
 //! The proofs already cover this. The test covers what they do not: the
 //! erased build, and that the model's crash states are the ones exercised.
 
-use firn_core::disk::{Crashed, Disk, IoError};
+use firn_core::disk::{Crashed, Disk, Done, IoError, Pending};
 use firn_core::model::{Ino, Link, Meta, Op, BLOCK, ROOT};
 use firn_core::store::{Store, StoreError};
 use firn_core::stored::StoredOp;
@@ -41,6 +41,8 @@ struct Sim {
     body: Vec<u8>,
     stable: Vec<u8>,
     dirty: Vec<bool>,
+    /// Offsets written since a flush began, while one is in progress.
+    late: Option<Vec<bool>>,
     /// Device calls left before every call fails.
     budget: usize,
 }
@@ -63,6 +65,7 @@ impl SimDisk {
             head,
             stable: body.clone(),
             dirty: vec![false; body.len()],
+            late: None,
             body,
             budget: usize::MAX,
         })))
@@ -119,6 +122,9 @@ impl Disk for SimDisk {
         let mut sim = self.0.borrow_mut();
         let range = off as usize..off as usize + data.len();
         sim.dirty[range.clone()].fill(true);
+        if let Some(late) = &mut sim.late {
+            late[range.clone()].fill(true);
+        }
         sim.spend()?;
         sim.body[range].copy_from_slice(data);
         Ok(())
@@ -143,7 +149,27 @@ impl Disk for SimDisk {
         sim.heads = vec![sim.head.clone()];
         sim.stable = sim.body.clone();
         sim.dirty.fill(false);
+        sim.late = None;
         Ok(())
+    }
+
+    #[verifier::external_body]
+    fn flush_begin(&mut self) -> Pending {
+        let mut sim = self.0.borrow_mut();
+        sim.late = Some(vec![false; sim.body.len()]);
+        let shared = self.0.clone();
+        Pending::new(move || shared.borrow_mut().spend())
+    }
+
+    #[verifier::external_body]
+    fn flush_end(&mut self, _done: Done) {
+        let sim = &mut *self.0.borrow_mut();
+        let late = sim.late.take().expect("a flush was begun");
+        for at in (0..late.len()).filter(|at| !late[*at]) {
+            sim.stable[at] = sim.body[at];
+            sim.dirty[at] = false;
+        }
+        sim.heads = vec![sim.head.clone()];
     }
 }
 
@@ -244,6 +270,46 @@ fn step(rng: &mut Rng, store: &mut Store<SimDisk>, next_ino: &mut Ino) -> Result
     }
 }
 
+/// Whether a failed commit may already have written its head. If so, a
+/// crash may recover the tree it was committing.
+struct HeadMoved(bool);
+
+fn io(e: StoreError) -> HeadMoved {
+    assert!(matches!(e, StoreError::Io), "{e:?}");
+    HeadMoved(true)
+}
+
+/// A few operations, as other requests would run while a flush is out.
+fn meanwhile(
+    rng: &mut Rng,
+    store: &mut Store<SimDisk>,
+    next_ino: &mut Ino,
+) -> Result<(), StoreError> {
+    (0..rng.below(4)).try_for_each(|_| step(rng, store, next_ino))
+}
+
+/// A commit in steps, with operations running during both flushes. Returns
+/// whether anything was committed.
+fn pipeline(
+    rng: &mut Rng,
+    store: &mut Store<SimDisk>,
+    next_ino: &mut Ino,
+) -> Result<bool, HeadMoved> {
+    let before_head = |e| {
+        io(e);
+        HeadMoved(false)
+    };
+    let Some(ticket) = store.seal().map_err(before_head)? else {
+        return Ok(false);
+    };
+    meanwhile(rng, store, next_ino).map_err(before_head)?;
+    let ticket = store.publish(ticket.wait()).map_err(io)?;
+    let ticket = ticket.expect("the batch is still in flight");
+    meanwhile(rng, store, next_ino).map_err(io)?;
+    store.settle(ticket.wait()).map_err(io)?;
+    Ok(true)
+}
+
 /// Runs a seeded workload on a device that fails after `budget` calls, then
 /// crashes it. Returns whether the device failed, the crashed device, and
 /// the trees recovery may legally produce.
@@ -262,16 +328,20 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
         }
         if rng.below(8) == 0 {
             let target = dump(&store);
-            let done = if rng.below(4) == 0 {
-                store.checkpoint()
-            } else {
-                store.commit()
+            let outcome = match rng.below(6) {
+                0 => match store.checkpoint() {
+                    Ok(()) => Ok(true),
+                    Err(StoreError::NoSpace) => Ok(false),
+                    Err(e) => Err(io(e)),
+                },
+                1 | 2 => store.commit().map(|()| true).map_err(io),
+                _ => pipeline(&mut rng, &mut store, &mut next_ino),
             };
-            match done {
-                Ok(()) => durable = target,
-                Err(StoreError::NoSpace) => {}
-                Err(StoreError::Io) => return (true, disk.crash(&mut rng), vec![durable, target]),
-                Err(e) => panic!("commit: {e:?}"),
+            match outcome {
+                Ok(true) => durable = target,
+                Ok(false) => {}
+                Err(HeadMoved(false)) => return (true, disk.crash(&mut rng), vec![durable]),
+                Err(HeadMoved(true)) => return (true, disk.crash(&mut rng), vec![durable, target]),
             }
         }
     }

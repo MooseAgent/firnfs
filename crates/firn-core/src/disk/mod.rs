@@ -14,6 +14,29 @@ mod file;
 
 pub use file::FileDisk;
 
+/// A flush that has begun. Waiting for it needs no access to the device,
+/// so other work can use the device meanwhile.
+pub struct Pending {
+    wait: Box<dyn FnOnce() -> Result<(), IoError>>,
+}
+
+/// Proof that a flush finished. Only `Pending::wait` makes one.
+pub struct Done {
+    _made_by_wait: (),
+}
+
+impl Pending {
+    pub fn new(wait: impl FnOnce() -> Result<(), IoError> + 'static) -> Pending {
+        Pending {
+            wait: Box::new(wait),
+        }
+    }
+
+    pub fn wait(self) -> Result<Done, IoError> {
+        (self.wait)().map(|()| Done { _made_by_wait: () })
+    }
+}
+
 verus! {
 
 pub ghost struct DiskView {
@@ -28,6 +51,9 @@ pub ghost struct DiskView {
     pub stable: Seq<u8>,
     /// Body offsets written since the last sync.
     pub dirty: Set<int>,
+    /// While a flush is in progress, the body offsets written since it
+    /// began. The flush does not cover those.
+    pub late: Option<Set<int>>,
 }
 
 /// What is on the device after a crash.
@@ -50,6 +76,7 @@ impl DiskView {
         &&& self.heads == set![self.head]
         &&& self.dirty == Set::<int>::empty()
         &&& self.stable == self.body
+        &&& self.late is None
     }
 
     pub open spec fn write(self, off: int, data: Seq<u8>) -> DiskView {
@@ -59,6 +86,10 @@ impl DiskView {
                 self.body.len() as int,
             ),
             dirty: self.dirty.union(set_int_range(off, off + data.len())),
+            late: match self.late {
+                Some(late) => Some(late.union(set_int_range(off, off + data.len()))),
+                None => None,
+            },
             ..self
         }
     }
@@ -67,8 +98,34 @@ impl DiskView {
         DiskView { head, heads: self.heads.insert(head), ..self }
     }
 
+    /// A flush with nothing written while it ran.
     pub open spec fn sync(self) -> DiskView {
-        DiskView { heads: set![self.head], stable: self.body, dirty: Set::empty(), ..self }
+        DiskView { heads: set![self.head], stable: self.body, dirty: Set::empty(), late: None, ..self }
+    }
+
+    pub open spec fn flush_begin(self) -> DiskView {
+        DiskView { late: Some(Set::empty()), ..self }
+    }
+
+    /// The flush made durable what was written before it began. Offsets
+    /// written since then stay as they were: possibly torn.
+    pub open spec fn flush_end(self) -> DiskView {
+        let late = self.late.unwrap();
+        DiskView {
+            heads: set![self.head],
+            stable: Seq::new(
+                self.stable.len(),
+                |i: int|
+                    if late.contains(i) {
+                        self.stable[i]
+                    } else {
+                        self.body[i]
+                    },
+            ),
+            dirty: self.dirty.intersect(late),
+            late: None,
+            ..self
+        }
     }
 
     /// `bytes` sit at `at`, on stable storage, with no write over them in
@@ -135,6 +192,35 @@ impl DiskView {
     {
     }
 
+    pub proof fn flushed_bytes_are_held(self, at: int, len: int)
+        requires
+            0 <= at,
+            0 <= len,
+            at + len <= self.body.len() == self.stable.len(),
+            self.late matches Some(late) && late.disjoint(set_int_range(at, at + len)),
+        ensures
+            self.flush_end().holds(at, self.body.subrange(at, at + len)),
+    {
+        range_set_properties::<int>(at, at + len);
+        assert(self.flush_end().stable.subrange(at, at + len) =~= self.body.subrange(at, at + len));
+    }
+
+    pub proof fn held_bytes_survive_flush(self, at: int, bytes: Seq<u8>)
+        requires
+            self.holds(at, bytes),
+            self.late is Some,
+        ensures
+            self.flush_end().holds(at, bytes),
+    {
+        let end = at + bytes.len();
+        assert forall|j: int| 0 <= j < bytes.len() implies self.flush_end().stable.subrange(at, end)[j]
+            == bytes[j] by {
+            assert(self.stable.subrange(at, end)[j] == self.stable[at + j]);
+            assert(self.body.subrange(at, end)[j] == self.body[at + j]);
+        }
+        assert(self.flush_end().stable.subrange(at, end) =~= bytes);
+    }
+
     pub proof fn synced_bytes_are_held(self, at: int, len: int)
         requires
             0 <= at,
@@ -147,6 +233,18 @@ impl DiskView {
 }
 
 pub struct IoError;
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[allow(dead_code)]
+pub struct ExPending(Pending);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[allow(dead_code)]
+pub struct ExDone(Done);
+
+pub assume_specification[ Pending::wait ](pending: Pending) -> Result<Done, IoError>;
 
 /// Addresses below `n`, as a predicate value.
 pub open spec fn below(n: nat) -> spec_fn(int) -> bool {
@@ -209,6 +307,7 @@ pub trait Disk: Sized {
         Result<(), IoError>)
         requires
             head.len() == HEAD_LEN,
+            old(self).model().late is None,
             forall|c: Crashed|
                 old(self).model().write_head(head@).may_crash_to(c) ==> #[trigger] allowed(c),
         ensures
@@ -218,6 +317,22 @@ pub trait Disk: Sized {
     fn sync(&mut self) -> (done: Result<(), IoError>)
         ensures
             done is Ok ==> final(self).model() == old(self).model().sync(),
+    ;
+
+    /// Starts a flush of everything written so far. Trusted: the `Done`
+    /// later given to `flush_end` comes from waiting on this `Pending`.
+    fn flush_begin(&mut self) -> (pending: Pending)
+        requires
+            old(self).model().late is None,
+        ensures
+            final(self).model() == old(self).model().flush_begin(),
+    ;
+
+    fn flush_end(&mut self, done: Done)
+        requires
+            old(self).model().late is Some,
+        ensures
+            final(self).model() == old(self).model().flush_end(),
     ;
 }
 

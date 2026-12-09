@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/firn-core"]
+members = ["crates/firn-core", "crates/firnfs"]
 
 [workspace.package]
 edition = "2021"

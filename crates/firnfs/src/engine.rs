@@ -1,0 +1,126 @@
+//! One lock around the store, plus what FUSE needs and the model does not
+//! have: inode allocation and kernel reference counts.
+
+use firn_core::disk::FileDisk;
+use firn_core::model::{Ino, Link, Op, ROOT};
+use firn_core::store::{Store, StoreError};
+use firn_core::tree::Node;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+/// When `fsync` returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    /// After everything before the call is on the device.
+    Strict,
+    /// At once. A crash may lose up to one commit interval of acknowledged
+    /// work; ordering still holds.
+    Relaxed,
+}
+
+pub struct Engine {
+    state: Mutex<State>,
+    durability: Durability,
+}
+
+pub struct State {
+    store: Store<FileDisk>,
+    next_ino: Ino,
+    /// Lookups the kernel holds per inode. An orphan is reaped when its
+    /// count reaches zero.
+    lookups: HashMap<Ino, u64>,
+}
+
+impl Engine {
+    pub fn open(disk: FileDisk, durability: Durability) -> Result<Arc<Engine>, StoreError> {
+        let store = Store::recover(disk)?;
+        let next_ino = store.fs().nodes().keys().next_back().map_or(ROOT, |last| *last) + 1;
+        let mut state = State { store, next_ino, lookups: HashMap::new() };
+        state.reap_orphans()?;
+        state.store.commit()?;
+        Ok(Arc::new(Engine { state: Mutex::new(state), durability }))
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn fsync(&self) -> Result<(), StoreError> {
+        match self.durability {
+            Durability::Strict => self.lock().store.commit(),
+            Durability::Relaxed => Ok(()),
+        }
+    }
+
+    pub fn commit(&self) -> Result<(), StoreError> {
+        self.lock().store.commit()
+    }
+
+    /// Commits on a timer until the engine is dropped or the store fails.
+    pub fn spawn_committer(self: &Arc<Self>, every: Duration) {
+        let engine = Arc::downgrade(self);
+        thread::spawn(move || loop {
+            thread::sleep(every);
+            let Some(engine) = engine.upgrade() else { return };
+            if engine.commit().is_err() {
+                return;
+            }
+        });
+    }
+}
+
+impl State {
+    pub fn store(&self) -> &Store<FileDisk> {
+        &self.store
+    }
+
+    pub fn node(&self, ino: Ino) -> Option<&Node> {
+        self.store.fs().nodes().get(&ino)
+    }
+
+    pub fn mutate(&mut self, op: Op<Vec<u8>>) -> Result<(), StoreError> {
+        self.store.mutate(&op)
+    }
+
+    pub fn alloc_ino(&mut self) -> Ino {
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        ino
+    }
+
+    pub fn remember(&mut self, ino: Ino) {
+        *self.lookups.entry(ino).or_insert(0) += 1;
+    }
+
+    pub fn forget(&mut self, ino: Ino, count: u64) {
+        let Some(held) = self.lookups.get_mut(&ino) else { return };
+        *held = held.saturating_sub(count);
+        if *held == 0 {
+            self.lookups.remove(&ino);
+            self.reap_if_unreferenced(ino);
+        }
+    }
+
+    /// Call after an operation that may have orphaned `ino`.
+    pub fn reap_if_unreferenced(&mut self, ino: Ino) {
+        let orphan = ino != ROOT && self.node(ino).is_some_and(|node| node.link.is_none());
+        if orphan && !self.lookups.contains_key(&ino) {
+            // Failure leaves the orphan for the next mount to reap.
+            let _ = self.store.mutate(&Op::Reap { ino });
+        }
+    }
+
+    fn reap_orphans(&mut self) -> Result<(), StoreError> {
+        let orphans: Vec<Ino> = (self.store.fs().nodes().iter())
+            .filter(|(ino, node)| **ino != ROOT && node.link.is_none())
+            .map(|(ino, _)| *ino)
+            .collect();
+        orphans.into_iter().try_for_each(|ino| self.store.mutate(&Op::Reap { ino }))
+    }
+}
+
+pub fn link(dir: Ino, name: &[u8]) -> Link<Vec<u8>> {
+    Link { dir, name: name.to_vec() }
+}

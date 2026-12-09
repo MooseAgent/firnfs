@@ -10,7 +10,7 @@ Early. It mounts on Linux through FUSE, keeps file data on the device, survives 
 
 After a crash, the filesystem recovers to a state it actually passed through. Recent work may be lost. The surviving state is never a mix of old and new operations that did not exist at any one time.
 
-Stated against the model: the durable state is always a prefix of the operation history, cut at a commit.
+Stated against the model: the durable state is always a prefix of the operation history, cut at a commit. A crash during a commit keeps all of its batch or none.
 
 ## What is proved
 
@@ -22,7 +22,7 @@ Stated against the model: the durable state is always a prefix of the operation 
 - Decoding a log inverts encoding it (`wire/`).
 - The directory map is a hash table proved against a plain map (`tree/names.rs`).
 - A data write never changes the durable tree or the current one. It only touches blocks the allocator had free, and no file refers to a free block (`store/marks.rs`, `store/image.rs`).
-- Commit is atomic under crashes. Every device write in `Store::commit_within` carries a proof that each state a crash could leave recovers to the old history or the new one, file bytes included (`store/store.rs`).
+- Commit is atomic under crashes, and operations may run while it flushes. A commit goes in steps (`seal`, `publish`, `settle` in `store/store.rs`), and the store is free between them. Every device write, by the commit or by an operation running beside it, carries a proof that each state a crash could leave recovers to the durable history, alone or with the whole batch in flight.
 - Checkpoint is atomic under crashes and keeps the tree. Each state a crash could leave recovers to the old history or to a history whose replay is the current tree (`Store::checkpoint_within`).
 - Recovery returns exactly the history the device holds, and only if the head and the log match their checksums. The tree it builds is the replay of that history.
 - `lookup` and `read` return what the model says, with `read` fetching the bytes from the device (`model/query.rs`, `tree/fs.rs`, `store/store.rs`).
@@ -31,7 +31,7 @@ Stated against the model: the durable state is always a prefix of the operation 
 
 - Verus, Z3, and rustc.
 - The model in `model/`. It is the definition of correct, so it has to be read.
-- The device model in `disk/mod.rs`: a 40-byte head write is atomic, an unsynced body write may leave any bytes in its range, and sync makes earlier writes durable. `disk/file.rs` implements it over a file with no proof.
+- The device model in `disk/mod.rs`: a 40-byte head write is atomic, an unsynced body write may leave any bytes in its range, and a flush makes durable everything written before it began. Bytes written while a flush runs are not covered by it. The store is told a flush finished by a token that only waiting on that flush produces. `disk/file.rs` implements the model over a file with no proof.
 - The specifications vstd assumes of the Rust standard library.
 - All of `crates/firn-fuse`, which speaks the FUSE protocol to the kernel, and all of `crates/firnfs`: the FUSE adapter, the lock, inode allocation, the translation of nodes into attributes and directory listings, and the widening of a write to block edges.
 
@@ -58,7 +58,8 @@ log half 0 | log half 1 | data blocks (4096 bytes each)
 - A write first puts its bytes into free blocks, then updates the in-memory block map and queues a small record that names the extent. The record carries no data.
 - Nothing is overwritten in place. Overwriting a block allocates a new one. Blocks are freed only at a checkpoint, so every block the durable history refers to stays intact until the head has moved past that history.
 - Each successful operation is appended, encoded, to a pending buffer.
-- A commit appends the pending buffer to the log and syncs, which also makes the data durable. Then it moves a head that records the committed length and its checksum, and syncs again. A crash before the head moves leaves the old history. A crash after leaves the new one.
+- A commit appends the pending buffer to the log and flushes, which also makes the data durable. Then it moves a head that records the committed length and its checksum, and flushes again. A crash before the head moves leaves the old history. A crash after leaves the new one.
+- Both flushes run outside the store. Operations go on meanwhile and collect in the next batch. Their data lands only in free blocks, so it cannot disturb the batch being flushed.
 - Recovery reads the head, checks the checksums, and replays the committed log. It reads no file data.
 - A checkpoint keeps the log short and frees blocks. The head says which log half is live. A checkpoint writes a fresh log that rebuilds the current tree into the idle half, switches the head, and then treats every block the new log does not name as free. It runs at mount, when the log has doubled since the last checkpoint, and when the log or the data region is full.
 
@@ -83,7 +84,7 @@ Operations: `Create`, `Unlink`, `Rename`, `Write`, `Truncate`, `SetMeta`, `Reap`
 
 `Rename` refuses to move a directory into itself or anything below it.
 
-The store keeps two histories, `durable` and `pending`. The tree is always `replay(durable + pending)`. `commit` moves `pending` to `durable`. `checkpoint` replaces both with one durable history that replays to the same tree. A crash drops `pending`. A stored operation names an extent where the model operation has bytes, and it is resolved against the device before it is replayed.
+The store keeps three histories: `durable`, `flushing` and `pending`. The tree is always `replay(durable + flushing + pending)`. A commit moves `pending` to `flushing` when it writes the log, and `flushing` to `durable` once the new head is on stable storage. `checkpoint` first finishes any batch in flight, then replaces everything with one durable history that replays to the same tree. A crash drops `pending`, and keeps `flushing` whole or not at all. A stored operation names an extent where the model operation has bytes, and it is resolved against the device before it is replayed.
 
 ## Layout
 
@@ -155,16 +156,16 @@ Through the mount, against ext4 on the same disk, two runs for each transport:
 
 | Workload | `/dev/fuse` | io_uring | ext4 |
 | --- | --- | --- | --- |
-| Write 1 GiB sequentially, then `fsync` | 600 to 620 MiB/s | 590 to 690 MiB/s | 1,965 MiB/s |
+| Write 1 GiB sequentially, then `fsync` | 350 to 690 MiB/s | 810 to 930 MiB/s | 1,965 MiB/s |
 | Read it back from the page cache | 5,500 to 6,700 MiB/s | 5,300 to 5,600 MiB/s | 7,300 MiB/s |
-| Overwrite random 4 KiB blocks | 21,000 to 22,000 /s | 29,000 to 30,000 /s | 48,000 /s |
-| Create a 4 KiB file | 7,000 to 7,200 /s | 15,500 to 16,700 /s | 74,800 /s |
+| Overwrite random 4 KiB blocks | 21,000 to 22,000 /s | 40,000 to 47,000 /s | 48,000 /s |
+| Create a 4 KiB file | 7,000 to 7,200 /s | 17,800 to 20,000 /s | 74,800 /s |
 | Open and read a 4 KiB file | 370,000 to 404,000 /s | 309,000 to 465,000 /s | 375,000 /s |
-| Append 512 bytes, then `fsync` | 5,000 to 5,700 /s | 6,500 to 7,000 /s | 9,100 /s |
-| Unlink | 15,300 to 15,600 /s | 40,500 /s | 202,000 /s |
+| Append 512 bytes, then `fsync` | 5,600 to 5,700 /s | 3,900 to 6,500 /s | 9,100 /s |
+| Unlink | 16,200 to 17,900 /s | 43,900 to 48,700 /s | 202,000 /s |
 | `stat` of a missing name (one round trip) | 32,000 /s | 217,000 /s | 638,000 /s |
 
-Cached reads match ext4, because the kernel serves them without calling the server. Everything that has to reach the server is slower: with io_uring, about 5 times for create and unlink, 3 times for sequential writes, and less than 2 times for small overwrites and `fsync`. The store is not the limit there: it does an order of magnitude more operations per second than the mount delivers. The limit is the number of requests an operation takes and the cost of each.
+Cached reads match ext4, because the kernel serves them without calling the server. Everything that has to reach the server is slower: with io_uring, about 4 times for create and unlink, 2 times for sequential writes, and less for small overwrites and `fsync`. The ext4 column is ext4 directly on the disk, while firnfs writes into an image file on that ext4. On a loop-mounted image file ext4 itself wrote sequentially at 904 MiB/s and did 1,600 appends with `fsync` per second. The store is not the limit: it does an order of magnitude more operations per second than the mount delivers. The limit is the number of requests an operation takes and the cost of each.
 
 Over `/dev/fuse` a round trip costs about 28 microseconds on this VM when the server wakes on another core, and about 3 on the same core. Over io_uring the server always answers on the caller's core. The cross-core cost is probably higher in a VM than on bare metal, so expect a smaller gain there.
 
@@ -173,6 +174,8 @@ Requests that only read share the lock. Two parallel cold reads of 768 MiB files
 The kernel's writeback cache is off by default. With `--writeback-cache` the kernel batches small writes, and random 4 KiB overwrites rose to between 66,000 and 91,000 per second over io_uring. The kernel then also owns file times and sends them in requests of their own: create fell by about 20%, unlink by 35%, and append with `fsync` by 40%. firnfs already acknowledges a write without waiting for the device, so the second cache buys little elsewhere.
 
 The commit numbers flatter the design on this VM, where `fdatasync` costs about 0.1 ms. On a device that really flushes, the commit rate is the flush rate.
+
+A sequential write now costs about 1.2 seconds of CPU per GiB in copies, against 0.25 for a plain file, and the device takes the same gigabyte in 0.24 seconds. So the copies, not the device or the commit, are what is left.
 
 This is not yet competitive with a mature in-kernel filesystem for metadata-heavy or write-heavy work. Closing the gap further needs fewer requests per operation, direct I/O to the device so data is not copied through the page cache twice, and an engine that does not serialize every request behind one lock.
 
@@ -194,7 +197,7 @@ Stronger than typical Linux filesystems:
 ## Limits
 
 - Metadata lives in memory: the tree, one extent per run of file blocks, and one byte per device block for the allocator (256 MiB per TiB).
-- Operations wait while a commit or a checkpoint is in progress. With the default 50 ms interval that cost 10 to 20% of throughput in the create and overwrite runs, and it shows up as tail latency.
+- Operations wait while a checkpoint is in progress. They no longer wait for a commit's flushes, only for its three short steps.
 - Changes run one at a time. Reads run in parallel with each other, not with a change.
 - A checkpoint rewrites the whole metadata log, and mount replays it. Both grow with the number of files and extents, not with the amount of data.
 - Space freed by an overwrite, a truncate or an unlink comes back at the next checkpoint. A full device triggers one.
@@ -210,8 +213,8 @@ Stronger than typical Linux filesystems:
 
 In priority order:
 
-1. Commit without stalling operations, by handing the pending buffer to a committer. The invariant then has three histories: durable, in flight, and pending.
-2. Shorten the exclusive section. Requests that only read already run in parallel; a write still holds the lock while its data is copied to the device.
+1. One flush per commit in place of two. The head already carries the log's checksum, so a second head slot lets recovery pick the newest head whose log matches.
+2. Fewer copies per written byte. Today there are three: into the kernel's cache, into the server, and into the image's cache. Direct I/O to the device removes the last one. A write also still holds the lock while its data is copied.
 3. Direct I/O for data blocks, then the kernel's extent-mapped I/O for FUSE once it is merged, so file data stops passing through the server.
 4. Incremental checkpoints, so the cost follows what changed and not the size of the tree.
 5. Prove the shell's widening of unaligned writes, or move it into the store.

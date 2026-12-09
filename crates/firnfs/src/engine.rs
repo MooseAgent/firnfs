@@ -28,6 +28,9 @@ pub struct Engine {
     /// count reaches zero. Taken only while `state` is held, so a count
     /// cannot rise between an unlink and the reap that follows it.
     lookups: Mutex<HashMap<Ino, u64>>,
+    /// Held for a whole commit, so that one batch is in flight at a time.
+    /// `state` is taken only for the short steps between flushes.
+    committing: Mutex<()>,
     durability: Durability,
 }
 
@@ -61,6 +64,7 @@ impl Engine {
         Ok(Arc::new(Engine {
             state: RwLock::new(state),
             lookups: Mutex::default(),
+            committing: Mutex::default(),
             durability,
         }))
     }
@@ -112,17 +116,34 @@ impl Engine {
 
     pub fn fsync(&self) -> Result<(), StoreError> {
         match self.durability {
-            Durability::Strict => self.lock().store.commit(),
+            Durability::Strict => self.commit(),
             Durability::Relaxed => Ok(()),
         }
     }
 
-    /// Commits, and compacts the log once it has doubled since the last
+    /// Makes everything applied before the call durable. Both flushes run
+    /// without `state`, so other requests go on meanwhile. A request that
+    /// needs the batch out of the way finishes it itself; the steps here
+    /// then find nothing left to do.
+    ///
+    /// Afterwards compacts the log once it has doubled since the last
     /// checkpoint. That keeps the log within a constant factor of the tree
     /// at amortized constant cost per byte logged.
     pub fn commit(&self) -> Result<(), StoreError> {
+        let _turn = self
+            .committing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sealed = self.lock().store.seal()?;
+        if let Some(ticket) = sealed {
+            let flushed = ticket.wait();
+            let published = self.lock().store.publish(flushed)?;
+            if let Some(ticket) = published {
+                let flushed = ticket.wait();
+                self.lock().store.settle(flushed)?;
+            }
+        }
         let mut state = self.lock();
-        state.store.commit()?;
         if state.store.committed() > 2 * state.compact + SMALL_LOG {
             state.checkpoint()?;
         }

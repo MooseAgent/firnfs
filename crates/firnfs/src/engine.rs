@@ -31,15 +31,20 @@ pub struct State {
     /// Lookups the kernel holds per inode. An orphan is reaped when its
     /// count reaches zero.
     lookups: HashMap<Ino, u64>,
+    /// Log size right after the last checkpoint.
+    compact: u64,
 }
+
+/// A log below this size is not worth compacting.
+const SMALL_LOG: u64 = 1 << 20;
 
 impl Engine {
     pub fn open(disk: FileDisk, durability: Durability) -> Result<Arc<Engine>, StoreError> {
         let store = Store::recover(disk)?;
         let next_ino = store.fs().nodes().keys().next_back().map_or(ROOT, |last| *last) + 1;
-        let mut state = State { store, next_ino, lookups: HashMap::new() };
+        let mut state = State { store, next_ino, lookups: HashMap::new(), compact: 0 };
         state.reap_orphans()?;
-        state.store.commit()?;
+        state.checkpoint()?;
         Ok(Arc::new(Engine { state: Mutex::new(state), durability }))
     }
 
@@ -54,8 +59,16 @@ impl Engine {
         }
     }
 
+    /// Commits, and compacts the log once it has doubled since the last
+    /// checkpoint. That keeps the log within a constant factor of the tree
+    /// at amortized constant cost per byte logged.
     pub fn commit(&self) -> Result<(), StoreError> {
-        self.lock().store.commit()
+        let mut state = self.lock();
+        state.store.commit()?;
+        if state.store.committed() > 2 * state.compact + SMALL_LOG {
+            state.checkpoint()?;
+        }
+        Ok(())
     }
 
     /// Commits on a timer until the engine is dropped or the store fails.
@@ -80,8 +93,26 @@ impl State {
         self.store.fs().nodes().get(&ino)
     }
 
+    /// A full log may be mostly garbage, so compact once before giving up.
     pub fn mutate(&mut self, op: Op<Vec<u8>>) -> Result<(), StoreError> {
-        self.store.mutate(&op)
+        match self.store.mutate(&op) {
+            Err(StoreError::NoSpace) => {
+                self.checkpoint()?;
+                self.store.mutate(&op)
+            }
+            done => done,
+        }
+    }
+
+    /// A checkpoint that finds no room changes nothing and is not an error:
+    /// the log stays as it is.
+    fn checkpoint(&mut self) -> Result<(), StoreError> {
+        match self.store.checkpoint() {
+            Ok(()) | Err(StoreError::NoSpace) => {}
+            Err(e) => return Err(e),
+        }
+        self.compact = self.store.committed();
+        self.store.commit()
     }
 
     pub fn alloc_ino(&mut self) -> Ino {

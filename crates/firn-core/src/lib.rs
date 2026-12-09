@@ -5,6 +5,7 @@
 
 use vstd::prelude::*;
 
+pub mod disk;
 pub mod model;
 pub mod tree;
 pub mod wire;

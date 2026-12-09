@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 use vstd::prelude::*;
 
 /// Where the body starts. The head sits alone in the first block so that a
@@ -20,7 +21,7 @@ verus! {
 /// durable.
 #[verifier::external_body]
 pub struct FileDisk {
-    file: File,
+    file: Arc<File>,
     cap: u64,
 }
 
@@ -65,8 +66,8 @@ impl Disk for FileDisk {
 
     #[verifier::external_body]
     fn flush_begin(&mut self) -> Pending {
-        let file = self.file.try_clone();
-        Pending::new(move || file.and_then(|file| file.sync_data()).map_err(|_| IoError))
+        let file = self.file.clone();
+        Pending::new(move || file.sync_data().map_err(|_| IoError))
     }
 
     #[verifier::external_body]
@@ -90,7 +91,10 @@ impl FileDisk {
                 "image smaller than its head block",
             )
         })?;
-        Ok(FileDisk { file, cap })
+        Ok(FileDisk {
+            file: Arc::new(file),
+            cap,
+        })
     }
 
     /// Creates an image of `size` bytes. Unless `sparse`, every byte is

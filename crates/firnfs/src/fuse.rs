@@ -5,7 +5,7 @@ use crate::engine::{link, Engine, State};
 use firn_core::model::{Ino, Meta, Op, BLOCK, NAME_MAX, ROOT};
 use firn_core::tree::Body;
 use fuser::{
-    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
+    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags,
     KernelConfig, LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
     ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
     WriteFlags,
@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime};
 /// This process is the only writer, so the kernel may cache for as long as
 /// it likes.
 const TTL: Duration = Duration::from_secs(3600);
+const MAX_WRITE: u32 = 1 << 20;
 
 const GENERATION: Generation = Generation(0);
 
@@ -162,7 +163,18 @@ fn reply_empty(reply: ReplyEmpty, result: Result<(), Errno>) {
 }
 
 impl Filesystem for Mount {
-    fn init(&mut self, _req: &Request, _config: &mut KernelConfig) -> io::Result<()> {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        // Every change goes through this mount, so the kernel may cache
+        // freely. Capabilities an old kernel lacks are skipped.
+        for wanted in [
+            InitFlags::FUSE_WRITEBACK_CACHE,
+            InitFlags::FUSE_PARALLEL_DIROPS,
+            InitFlags::FUSE_CACHE_SYMLINKS,
+        ] {
+            let _ = config.add_capabilities(wanted);
+        }
+        let _ = config.set_max_write(MAX_WRITE);
+        let _ = config.set_max_readahead(MAX_WRITE);
         Ok(())
     }
 
@@ -336,6 +348,8 @@ impl Filesystem for Mount {
         reply_empty(reply, result);
     }
 
+    /// The kernel stops sending open and release once open is refused
+    /// this way, and keeps its page cache across opens.
     fn open(
         &self,
         _req: &Request,
@@ -344,7 +358,7 @@ impl Filesystem for Mount {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE);
+        reply.error(Errno::ENOSYS);
     }
 
     fn read(
@@ -381,17 +395,6 @@ impl Filesystem for Mount {
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => reply.error(errno(e)),
         }
-    }
-
-    fn flush(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
-        _lock_owner: LockOwner,
-        reply: ReplyEmpty,
-    ) {
-        reply.ok();
     }
 
     fn fsync(

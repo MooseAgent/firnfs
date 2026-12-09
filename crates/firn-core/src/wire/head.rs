@@ -7,13 +7,13 @@ use vstd::slice::slice_subrange;
 
 verus! {
 
-/// "firnfs", NUL, format version 3.
-pub const MAGIC: u64 = 0x0300_7366_6e72_6966;
+/// "firnfs", NUL, format version 4.
+pub const MAGIC: u64 = 0x0400_7366_6e72_6966;
 
 /// Bytes before the seal.
-pub const NAMED_LEN: usize = 104;
+pub const NAMED_LEN: usize = 120;
 
-pub const HEAD_LEN: usize = 136;
+pub const HEAD_LEN: usize = 152;
 
 /// A head names one committed state. The device has two slots for heads;
 /// each commit writes the one that does not hold the newest.
@@ -28,6 +28,12 @@ pub struct Head {
     /// The log up to here was durable, data included, before this head was
     /// written. Past it is the batch this head commits.
     pub safe: u64,
+    /// Size of the body the filesystem was made for. The layout follows
+    /// from it, so a body of another size is another layout.
+    pub size: u64,
+    /// One bit per format feature a reader must know to read this
+    /// filesystem. None is defined yet.
+    pub flags: u64,
     /// Digest of the committed log.
     pub log: Digest,
     /// Digest of the data the batch's writes refer to, in log order.
@@ -35,9 +41,8 @@ pub struct Head {
 }
 
 pub open spec fn enc_named(h: Head) -> Seq<u8> {
-    le64(MAGIC) + le64(h.seq) + le64(h.half) + le64(h.len) + le64(h.safe) + enc_digest(h.log) + enc_digest(
-        h.data,
-    )
+    le64(MAGIC) + le64(h.seq) + le64(h.half) + le64(h.len) + le64(h.safe) + le64(h.size) + le64(h.flags)
+        + enc_digest(h.log) + enc_digest(h.data)
 }
 
 /// The named fields, then their digest. A slot torn by a crash does not
@@ -54,8 +59,10 @@ pub open spec fn dec_head(b: Seq<u8>) -> Option<Head> {
                 half: u64_at(b, 16),
                 len: u64_at(b, 24),
                 safe: u64_at(b, 32),
-                log: dec_digest(b.subrange(40, 72)),
-                data: dec_digest(b.subrange(72, 104)),
+                size: u64_at(b, 40),
+                flags: u64_at(b, 48),
+                log: dec_digest(b.subrange(56, 88)),
+                data: dec_digest(b.subrange(88, 120)),
             },
         )
     } else {
@@ -81,8 +88,10 @@ pub proof fn dec_head_inverts_enc(h: Head)
     assert(b.subrange(16, 24) =~= le64(h.half));
     assert(b.subrange(24, 32) =~= le64(h.len));
     assert(b.subrange(32, 40) =~= le64(h.safe));
-    assert(b.subrange(40, 72) =~= enc_digest(h.log));
-    assert(b.subrange(72, 104) =~= enc_digest(h.data));
+    assert(b.subrange(40, 48) =~= le64(h.size));
+    assert(b.subrange(48, 56) =~= le64(h.flags));
+    assert(b.subrange(56, 88) =~= enc_digest(h.log));
+    assert(b.subrange(88, 120) =~= enc_digest(h.data));
 }
 
 pub fn put_head(h: &Head) -> (out: Vec<u8>)
@@ -95,6 +104,8 @@ pub fn put_head(h: &Head) -> (out: Vec<u8>)
     put_u64(&mut out, h.half);
     put_u64(&mut out, h.len);
     put_u64(&mut out, h.safe);
+    put_u64(&mut out, h.size);
+    put_u64(&mut out, h.flags);
     h.log.put(&mut out);
     h.data.put(&mut out);
     assert(out@ =~= enc_named(*h));
@@ -125,8 +136,10 @@ pub fn get_head(buf: &[u8]) -> (head: Option<Head>)
             half: get_u64(buf, 0, 16),
             len: get_u64(buf, 0, 24),
             safe: get_u64(buf, 0, 32),
-            log: Digest::get(buf, 0, 40),
-            data: Digest::get(buf, 0, 72),
+            size: get_u64(buf, 0, 40),
+            flags: get_u64(buf, 0, 48),
+            log: Digest::get(buf, 0, 56),
+            data: Digest::get(buf, 0, 88),
         },
     )
 }

@@ -62,8 +62,8 @@ pub open spec fn fit(ops: Seq<SpecStoredOp>, size: nat) -> bool {
 /// head commits. The log before the batch was durable when the head was
 /// written, so its data is not hashed again.
 pub open spec fn accepted(h: Head, body: Seq<u8>) -> Option<Seq<SpecOp>> {
-    if h.half <= 1 && h.safe <= h.len <= Layout::of(body.len()).room && blake3(log_in(body, h.half, h.len))
-        == h.log {
+    if h.size == body.len() && h.flags == 0 && h.half <= 1 && h.safe <= h.len <= Layout::of(body.len()).room
+        && blake3(log_in(body, h.half, h.len)) == h.log {
         match (dec_log(log_in(body, h.half, h.safe)), dec_log(tail_in(body, h.half, h.safe, h.len))) {
             (Some(old), Some(new)) => if fit(new, body.len()) && blake3(batch_data(new, body)) == h.data {
                 Some(resolve_all(old + new, body))
@@ -115,6 +115,8 @@ spec fn settled(d: DiskView, slot: u64, head: Head, base: Seq<SpecStoredOp>, las
     let layout = Layout::of(d.body.len());
     &&& d.wf()
     &&& slot <= 1
+    &&& head.size == d.body.len()
+    &&& head.flags == 0
     &&& head.half <= 1
     &&& head.safe <= head.len <= layout.room
     &&& dec_head(d.head[slot as int]) == Some(head)
@@ -140,6 +142,8 @@ spec fn proposed(
 ) -> bool {
     let layout = Layout::of(d.body.len());
     &&& next.seq > head.seq
+    &&& next.size == d.body.len()
+    &&& next.flags == 0
     &&& next.half <= 1
     &&& next.safe <= next.len <= layout.room
     &&& layout.log_at(next.half) + next.len <= d.body.len()
@@ -754,8 +758,9 @@ impl<D: Disk> Store<D> {
         let empty = log.digest();
         // Both slots name the empty log. The older one is what a torn
         // first commit falls back to.
-        let before = Head { seq: 1, half: 0, len: 0, safe: 0, log: empty, data: empty };
-        let head = Head { seq: 2, half: 0, len: 0, safe: 0, log: empty, data: empty };
+        let size = disk.capacity();
+        let before = Head { seq: 1, half: 0, len: 0, safe: 0, size, flags: 0, log: empty, data: empty };
+        let head = Head { seq: 2, ..before };
         proof {
             dec_head_inverts_enc(before);
             dec_head_inverts_enc(head);
@@ -829,6 +834,8 @@ impl<D: Disk> Store<D> {
                 Ok(Some((ops, old, new, log))) => {
                     let body = disk.model().body;
                     &&& accepted(*h, body) == Some(resolve_all(old@ + new@, body))
+                    &&& h.size == body.len()
+                    &&& h.flags == 0
                     &&& h.half <= 1
                     &&& h.safe <= h.len <= layout.room
                     &&& h.log == blake3(log_in(body, h.half, h.len))
@@ -844,7 +851,7 @@ impl<D: Disk> Store<D> {
             },
     {
         let ghost body = disk.model().body;
-        if h.half > 1 || h.safe > h.len || h.len > layout.room {
+        if h.size != disk.capacity() || h.flags != 0 || h.half > 1 || h.safe > h.len || h.len > layout.room {
             return Ok(None);
         }
         let at = if h.half == 0 {
@@ -943,6 +950,8 @@ impl<D: Disk> Store<D> {
                 &&& slot <= 1
                 &&& dec_head(d.head[slot as int]) == Some(head)
                 &&& stale == !older(d.head[1 - slot], head)
+                &&& head.size == body.len()
+                &&& head.flags == 0
                 &&& head.half <= 1
                 &&& head.safe <= head.len <= layout.room
                 &&& head.log == blake3(log_in(body, head.half, head.len))
@@ -967,6 +976,12 @@ impl<D: Disk> Store<D> {
             (None, Some(y)) => (y, 1u64, None),
             (None, None) => return Err(StoreError::Corrupt),
         };
+        if first.flags != 0 {
+            return Err(StoreError::Unsupported);
+        }
+        if first.size != disk.capacity() {
+            return Err(StoreError::Resized);
+        }
         if let Some((ops, old, new, log)) = Self::accept(disk, layout, &first)? {
             let stale = match second {
                 Some(other) => other.seq >= first.seq,
@@ -1476,7 +1491,7 @@ impl<D: Disk> Store<D> {
 
     /// Writes a batch's log and its head. The batch is the operations in
     /// `held`, and with `whole` those in `pend` too.
-    #[verifier::rlimit(30)]
+    #[verifier::rlimit(50)]
     fn stage(&mut self, whole: bool, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<
         (),
         StoreError,
@@ -1568,6 +1583,7 @@ impl<D: Disk> Store<D> {
             safe,
             log: next_log.digest(),
             data,
+            ..self.head
         };
         let bytes = put_head(&next);
         let ghost body = written.body;
@@ -1642,6 +1658,8 @@ impl<D: Disk> Store<D> {
             new == self.pending@.skip(self.sure@ as int) || new == Seq::<SpecStoredOp>::empty(),
             next.seq == self.head.seq + 1,
             next.half == self.head.half,
+            next.size == self.head.size,
+            next.flags == self.head.flags,
             next.safe == self.head.len + enc_log(mid).len(),
             next.len == next.safe + enc_log(new).len(),
             next.len <= self.layout.room,
@@ -2243,12 +2261,7 @@ impl<D: Disk> Store<D> {
             assert(log_in(body, other, log@.len() as u64) =~= log@);
             written.synced_bytes_are_held(self.layout.log_at(self.head.half), self.head.len as int);
             Self::sync_holds_all(written, self.image, self.all());
-            self.sync_holds(written);
-            assert(synced.stable_head =~= written.stable_head);
-            assert(self.flushing@.take(self.cut@ as int) =~= Seq::<SpecStoredOp>::empty());
-            assert(self.pending@.take(self.sure@ as int) =~= self.pending@.take(self.mark@ as int));
-            assert(held(synced, Seq::<SpecStoredOp>::empty()));
-            self.same_bytes_keep(written, synced);
+            self.sync_keeps(written);
         }
         Ok(())
     }
@@ -2301,6 +2314,7 @@ impl<D: Disk> Store<D> {
             safe: len,
             log: log.digest(),
             data: Hasher::new().digest(),
+            ..self.head
         };
         let bytes = put_head(&next);
         let ghost quiet = self.disk.model();
@@ -2896,6 +2910,24 @@ impl<D: Disk> Store<D> {
                 assert(first[i] == covered[flushing.len() + i - sure]);
             }
         }
+    }
+
+    /// With nothing in flight, a sync leaves the invariant standing.
+    proof fn sync_keeps(&self, d: DiskView)
+        requires
+            self.inv_on(d),
+            !self.flying,
+            !self.waiting,
+        ensures
+            self.inv_on(d.sync()),
+    {
+        let synced = d.sync();
+        self.sync_holds(d);
+        assert(synced.stable_head =~= d.stable_head);
+        assert(self.flushing@.take(self.cut@ as int) =~= Seq::<SpecStoredOp>::empty());
+        assert(self.pending@.take(self.sure@ as int) =~= self.pending@.take(self.mark@ as int));
+        assert(held(synced, Seq::<SpecStoredOp>::empty()));
+        self.same_bytes_keep(d, synced);
     }
 
     /// What `finish` needs of the device after a sync from state `d`.

@@ -472,7 +472,7 @@ fn a_flipped_bit_rolls_back_the_newest_commit_or_is_reported() {
         assert_eq!(dump(&Store::recover(rotten).unwrap()), first);
     }
     let newest = |sim: &Sim| (sim.head[0] < sim.head[1]) as usize;
-    for at in [8, 16, 24, 40, 72, 135] {
+    for at in [8, 16, 24, 56, 88, 151] {
         let rotten = disk.crash(&mut rng);
         rotten.rot(|sim| {
             let slot = newest(sim);
@@ -485,4 +485,24 @@ fn a_flipped_bit_rolls_back_the_newest_commit_or_is_reported() {
         });
         assert!(matches!(Store::recover(rotten), Err(StoreError::Corrupt)));
     }
+}
+
+/// The layout follows from the size of the device, so the same bytes on a
+/// device of another size are not the same filesystem.
+#[test]
+fn a_device_of_another_size_is_refused() {
+    let mut rng = Rng(11);
+    let disk = SimDisk::new(1 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let mut next_ino = ROOT;
+    for _ in 0..20 {
+        step(&mut rng, &mut store, &mut next_ino).unwrap();
+    }
+    store.commit().unwrap();
+    drop(store);
+    let sim = disk.0.borrow();
+    let mut grown = sim.body.clone();
+    grown.resize(2 << 20, 0);
+    let moved = SimDisk::quiet(sim.head.clone(), grown);
+    assert!(matches!(Store::recover(moved), Err(StoreError::Resized)));
 }

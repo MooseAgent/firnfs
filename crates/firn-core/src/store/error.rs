@@ -9,6 +9,10 @@ pub enum StoreError {
     NoSpace,
     Io,
     Corrupt,
+    /// The device is not the size the filesystem was made for.
+    Resized,
+    /// The filesystem uses a format feature this code does not know.
+    Unsupported,
     /// The checkpoint planner produced a history that does not rebuild the
     /// tree. Nothing was changed.
     BadPlan,

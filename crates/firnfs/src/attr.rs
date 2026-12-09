@@ -72,6 +72,10 @@ pub fn errno(error: StoreError) -> Errno {
         StoreError::Fs(Error::Invalid) => libc::EINVAL,
         StoreError::Fs(Error::TooBig) => libc::EFBIG,
         StoreError::NoSpace => libc::ENOSPC,
-        StoreError::Io | StoreError::Corrupt | StoreError::BadPlan => libc::EIO,
+        StoreError::Io
+        | StoreError::Corrupt
+        | StoreError::Resized
+        | StoreError::Unsupported
+        | StoreError::BadPlan => libc::EIO,
     }
 }

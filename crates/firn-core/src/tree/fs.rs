@@ -7,7 +7,9 @@ use crate::disk::{Disk, Extent};
 #[cfg(verus_keep_ghost)]
 use crate::model::Tree;
 #[cfg(verus_keep_ghost)]
-use crate::model::{self, apply_preserves_wf, init, init_wf, wf};
+use crate::model::{
+    self, acyclic, apply_preserves_acyclic, apply_preserves_wf, init, init_acyclic, init_wf, wf,
+};
 use crate::model::{Error, Ino, Link, Meta, Op, BLOCK, FILE_MAX, NAME_MAX, ROOT};
 use crate::stored::StoredOp;
 #[cfg(verus_keep_ghost)]
@@ -55,7 +57,7 @@ impl Fs {
     }
 
     pub closed spec fn inv(&self, body: Seq<u8>) -> bool {
-        self.sound() && wf(self.tree(body))
+        self.sound() && wf(self.tree(body)) && acyclic(self.tree(body))
     }
 
     /// Every stored byte of every file lies at an address `allowed` accepts.
@@ -123,6 +125,7 @@ impl Fs {
         let fs = Fs { nodes };
         proof {
             init_wf();
+            init_acyclic();
             assert forall|body: Seq<u8>| #[trigger] fs.inv(body) && fs.tree(body) == init() by {
                 assert(fs.tree(body) =~= init());
             }
@@ -368,29 +371,32 @@ impl Fs {
         requires
             self.inv(body),
         ensures
-            yes == model::under(self.tree(body), top, ino, self.tree(body).dom().len()),
+            yes == model::descends(self.tree(body), top, ino),
     {
         let ghost tree = self.tree(body);
+        let ghost rank = choose|rank: spec_fn(Ino) -> nat| model::ranked(tree, rank);
         let mut at = ino;
-        let mut fuel = self.len(Ghost(body));
         loop
             invariant
                 self.sound(),
                 tree == self.tree(body),
-                model::under(tree, top, ino, tree.dom().len()) == model::under(tree, top, at, fuel as nat),
-            decreases fuel,
+                model::ranked(tree, rank),
+                model::descends(tree, top, ino) == model::descends(tree, top, at),
+            decreases rank(at),
         {
             if at == top {
+                assert(model::under(tree, top, at, 0));
                 return true;
             }
-            if fuel == 0 {
-                return false;
-            }
             let Some(Node { link: Some(link), .. }) = self.peek(Ghost(body), at) else {
+                assert(model::parent(tree, at) is None);
+                assert(forall|fuel: nat| !model::under(tree, top, at, fuel));
                 return false;
             };
+            proof {
+                model::descends_steps(tree, top, at);
+            }
             at = link.dir;
-            fuel -= 1;
         }
     }
 
@@ -694,6 +700,7 @@ impl Fs {
         };
         proof {
             apply_preserves_wf(old(self).tree(body), resolve(op@, body));
+            apply_preserves_acyclic(old(self).tree(body), resolve(op@, body));
         }
         done
     }

@@ -165,12 +165,12 @@ pub open spec fn unlink(t: Tree, at: Entry) -> Result<Tree, Error> {
 pub open spec fn under(t: Tree, top: Ino, ino: Ino, fuel: nat) -> bool
     decreases fuel,
 {
-    ino == top || (fuel > 0 && t.contains_key(ino) && t[ino].link is Some && under(
-        t,
-        top,
-        t[ino].link.unwrap().dir,
-        (fuel - 1) as nat,
-    ))
+    ino == top || (fuel > 0 && parent(t, ino) is Some && under(t, top, parent(t, ino).unwrap(), (fuel - 1) as nat))
+}
+
+/// Whether `ino` is `top` or lies anywhere below it.
+pub open spec fn descends(t: Tree, top: Ino, ino: Ino) -> bool {
+    exists|fuel: nat| under(t, top, ino, fuel)
 }
 
 pub open spec fn rename(t: Tree, from: Entry, to: Entry) -> Result<Tree, Error> {
@@ -186,7 +186,7 @@ pub open spec fn rename(t: Tree, from: Entry, to: Entry) -> Result<Tree, Error> 
         Ok(t)
     } else {
         let moved = target(t, from);
-        if t[moved].body is Dir && under(t, moved, to.dir, t.dom().len()) {
+        if t[moved].body is Dir && descends(t, moved, to.dir) {
             Err(Error::Invalid)
         } else if has_entry(t, to) && t[target(t, to)].body is Dir != t[moved].body is Dir {
             Err(

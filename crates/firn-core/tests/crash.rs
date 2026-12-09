@@ -1,6 +1,7 @@
 //! Runs the store against a device that fails at a chosen call and then
-//! crashes the way the model allows: the head is any head written since the
-//! last sync, and every unsynced body byte is garbage.
+//! crashes the way the model allows: a head slot written since the last
+//! flush keeps its old head, takes the new one or is torn between them, and
+//! every unflushed sector of the body holds its new bytes or garbage.
 //!
 //! The proofs already cover this. The test covers what they do not: the
 //! erased build, and that the model's crash states are the ones exercised.
@@ -13,6 +14,8 @@ use firn_core::tree::Body;
 use std::cell::RefCell;
 use std::rc::Rc;
 use vstd::prelude::*;
+
+const SECTOR: usize = 512;
 
 struct Rng(u64);
 
@@ -36,8 +39,8 @@ struct SimDisk(Rc<RefCell<Sim>>);
 
 #[derive(Clone)]
 struct Sim {
-    head: Vec<u8>,
-    heads: Vec<Vec<u8>>,
+    head: [Vec<u8>; 2],
+    stable_head: [Vec<u8>; 2],
     body: Vec<u8>,
     stable: Vec<u8>,
     dirty: Vec<bool>,
@@ -56,12 +59,12 @@ impl Sim {
 
 impl SimDisk {
     fn new(size: usize) -> SimDisk {
-        SimDisk::quiet(Vec::new(), vec![0; size])
+        SimDisk::quiet([Vec::new(), Vec::new()], vec![0; size])
     }
 
-    fn quiet(head: Vec<u8>, body: Vec<u8>) -> SimDisk {
+    fn quiet(head: [Vec<u8>; 2], body: Vec<u8>) -> SimDisk {
         SimDisk(Rc::new(RefCell::new(Sim {
-            heads: vec![head.clone()],
+            stable_head: head.clone(),
             head,
             stable: body.clone(),
             dirty: vec![false; body.len()],
@@ -82,13 +85,27 @@ impl SimDisk {
 
     fn crash(&self, rng: &mut Rng) -> SimDisk {
         let sim = self.0.borrow();
-        let head = sim.heads[rng.below(sim.heads.len() as u64) as usize].clone();
-        let torn = |(i, &stable): (usize, &u8)| {
-            if sim.dirty[i] {
-                rng.next() as u8
-            } else {
-                stable
+        let mut slot = |k: usize| {
+            let (old, new) = (&sim.stable_head[k], &sim.head[k]);
+            match rng.below(3) {
+                0 => old.clone(),
+                1 => new.clone(),
+                _ if old.len() != new.len() => old.clone(),
+                _ => (0..new.len())
+                    .map(|i| if rng.below(2) == 0 { old[i] } else { new[i] })
+                    .collect(),
             }
+        };
+        let head = [slot(0), slot(1)];
+        // Each sector written since the last flush made it whole or not at
+        // all, so a crash can keep a batch's log and lose its data.
+        let made_it: Vec<bool> = (0..=sim.body.len() / SECTOR)
+            .map(|_| rng.below(2) == 0)
+            .collect();
+        let torn = |(i, &stable): (usize, &u8)| match sim.dirty[i] {
+            false => stable,
+            true if made_it[i / SECTOR] => sim.body[i],
+            true => rng.next() as u8,
         };
         SimDisk::quiet(head, sim.stable.iter().enumerate().map(torn).collect())
     }
@@ -105,8 +122,8 @@ impl Disk for SimDisk {
     }
 
     #[verifier::external_body]
-    fn read_head(&self) -> Result<Vec<u8>, IoError> {
-        Ok(self.0.borrow().head.clone())
+    fn read_head(&self, slot: u64) -> Result<Vec<u8>, IoError> {
+        Ok(self.0.borrow().head[slot as usize].clone())
     }
 
     #[verifier::external_body]
@@ -131,22 +148,22 @@ impl Disk for SimDisk {
     }
 
     #[verifier::external_body]
-    fn write_head(&mut self, head: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> Result<
+    fn write_head(&mut self, slot: u64, head: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> Result<
         (),
         IoError,
     > {
         let mut sim = self.0.borrow_mut();
-        sim.heads.push(head.to_vec());
-        sim.spend()?;
-        sim.head = head.to_vec();
-        Ok(())
+        assert!(sim.late.is_none() && sim.head[slot as usize] == sim.stable_head[slot as usize]);
+        // A failed write may still reach the device.
+        sim.head[slot as usize] = head.to_vec();
+        sim.spend()
     }
 
     #[verifier::external_body]
     fn sync(&mut self) -> Result<(), IoError> {
         let mut sim = self.0.borrow_mut();
         sim.spend()?;
-        sim.heads = vec![sim.head.clone()];
+        sim.stable_head = sim.head.clone();
         sim.stable = sim.body.clone();
         sim.dirty.fill(false);
         sim.late = None;
@@ -169,7 +186,7 @@ impl Disk for SimDisk {
             sim.stable[at] = sim.body[at];
             sim.dirty[at] = false;
         }
-        sim.heads = vec![sim.head.clone()];
+        sim.stable_head = sim.head.clone();
     }
 }
 
@@ -270,42 +287,21 @@ fn step(rng: &mut Rng, store: &mut Store<SimDisk>, next_ino: &mut Ino) -> Result
     }
 }
 
-/// Whether a failed commit may already have written its head. If so, a
-/// crash may recover the tree it was committing.
-struct HeadMoved(bool);
-
-fn io(e: StoreError) -> HeadMoved {
+/// A failed commit may already have written its head, so a crash may
+/// recover the tree it was committing.
+fn io(e: StoreError) {
     assert!(matches!(e, StoreError::Io), "{e:?}");
-    HeadMoved(true)
 }
 
-/// A few operations, as other requests would run while a flush is out.
-fn meanwhile(
-    rng: &mut Rng,
-    store: &mut Store<SimDisk>,
-    next_ino: &mut Ino,
-) -> Result<(), StoreError> {
-    (0..rng.below(4)).try_for_each(|_| step(rng, store, next_ino))
-}
-
-/// A commit in steps, with operations running during both flushes. Returns
+/// A commit in steps, with operations running during the flush. Returns
 /// whether anything was committed.
-fn pipeline(
-    rng: &mut Rng,
-    store: &mut Store<SimDisk>,
-    next_ino: &mut Ino,
-) -> Result<bool, HeadMoved> {
-    let before_head = |e| {
-        io(e);
-        HeadMoved(false)
-    };
-    let Some(ticket) = store.seal().map_err(before_head)? else {
+fn pipeline(rng: &mut Rng, store: &mut Store<SimDisk>, next_ino: &mut Ino) -> Result<bool, ()> {
+    let Some(ticket) = store.seal().map_err(io)? else {
         return Ok(false);
     };
-    meanwhile(rng, store, next_ino).map_err(before_head)?;
-    let ticket = store.publish(ticket.wait()).map_err(io)?;
-    let ticket = ticket.expect("the batch is still in flight");
-    meanwhile(rng, store, next_ino).map_err(io)?;
+    (0..rng.below(4))
+        .try_for_each(|_| step(rng, store, next_ino))
+        .map_err(io)?;
     store.settle(ticket.wait()).map_err(io)?;
     Ok(true)
 }
@@ -340,8 +336,7 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
             match outcome {
                 Ok(true) => durable = target,
                 Ok(false) => {}
-                Err(HeadMoved(false)) => return (true, disk.crash(&mut rng), vec![durable]),
-                Err(HeadMoved(true)) => return (true, disk.crash(&mut rng), vec![durable, target]),
+                Err(()) => return (true, disk.crash(&mut rng), vec![durable, target]),
             }
         }
     }
@@ -429,27 +424,49 @@ fn checkpoint_keeps_the_tree_and_shortens_the_log() {
     assert_eq!(dump(&recovered), before);
 }
 
+/// Damage to the newest batch or its head looks like a crash that tore
+/// them, so recovery falls back to the commit before. Damage to anything
+/// older is reported.
 #[test]
-fn a_flipped_bit_in_the_log_or_head_is_reported() {
+fn a_flipped_bit_rolls_back_the_newest_commit_or_is_reported() {
     let mut rng = Rng(3);
     let disk = SimDisk::new(1 << 20);
     let mut store = Store::format(disk.clone()).unwrap();
     let mut next_ino = ROOT;
-    for _ in 0..50 {
-        step(&mut rng, &mut store, &mut next_ino).unwrap();
-    }
-    store.commit().unwrap();
-    let committed = store.committed() as usize;
-    assert!(committed > 0);
+    let mut commit = |store: &mut Store<SimDisk>| {
+        for _ in 0..50 {
+            step(&mut rng, store, &mut next_ino).unwrap();
+        }
+        store.commit().unwrap();
+        (dump(store), store.committed() as usize)
+    };
+    let (first, old) = commit(&mut store);
+    let (_, new) = commit(&mut store);
+    assert!(0 < old && old < new);
     drop(store);
-    for at in [0, committed / 2, committed - 1] {
+    let mut rng = Rng(5);
+    for at in [0, old / 2, old - 1] {
         let rotten = disk.crash(&mut rng);
         rotten.rot(|sim| &mut sim.body[at]);
         assert!(matches!(Store::recover(rotten), Err(StoreError::Corrupt)));
     }
-    for at in [8, 16, 24, 39] {
+    for at in [old, (old + new) / 2, new - 1] {
         let rotten = disk.crash(&mut rng);
-        rotten.rot(|sim| &mut sim.head[at]);
+        rotten.rot(|sim| &mut sim.body[at]);
+        assert_eq!(dump(&Store::recover(rotten).unwrap()), first);
+    }
+    let newest = |sim: &Sim| (sim.head[0] < sim.head[1]) as usize;
+    for at in [8, 16, 24, 40, 72, 135] {
+        let rotten = disk.crash(&mut rng);
+        rotten.rot(|sim| {
+            let slot = newest(sim);
+            &mut sim.head[slot][at]
+        });
+        assert_eq!(dump(&Store::recover(rotten.clone()).unwrap()), first);
+        rotten.rot(|sim| {
+            let slot = 1 - newest(sim);
+            &mut sim.head[slot][at]
+        });
         assert!(matches!(Store::recover(rotten), Err(StoreError::Corrupt)));
     }
 }

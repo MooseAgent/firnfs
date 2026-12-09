@@ -121,7 +121,7 @@ impl Engine {
         }
     }
 
-    /// Makes everything applied before the call durable. Both flushes run
+    /// Makes everything applied before the call durable. The flush runs
     /// without `state`, so other requests go on meanwhile. A request that
     /// needs the batch out of the way finishes it itself; the steps here
     /// then find nothing left to do.
@@ -137,11 +137,7 @@ impl Engine {
         let sealed = self.lock().store.seal()?;
         if let Some(ticket) = sealed {
             let flushed = ticket.wait();
-            let published = self.lock().store.publish(flushed)?;
-            if let Some(ticket) = published {
-                let flushed = ticket.wait();
-                self.lock().store.settle(flushed)?;
-            }
+            self.lock().store.settle(flushed)?;
         }
         let mut state = self.lock();
         if state.store.committed() > 2 * state.compact + SMALL_LOG {

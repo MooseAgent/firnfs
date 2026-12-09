@@ -8,17 +8,18 @@ use std::path::Path;
 use std::sync::Arc;
 use vstd::prelude::*;
 
-/// Where the body starts. The head sits alone in the first block so that a
-/// head write never shares a sector with body bytes.
-const BODY_AT: u64 = 4096;
+/// Each head slot has a block to itself, so writing one cannot tear the
+/// other or the body.
+const SLOT: u64 = 4096;
+
+const BODY_AT: u64 = 2 * SLOT;
 
 verus! {
 
 /// A file or block device as a `Disk`.
 ///
-/// Trusted: nothing here is proved. It assumes a write of `HEAD_LEN` bytes
-/// at offset zero is atomic, and that `sync_data` makes every earlier write
-/// durable.
+/// Trusted: nothing here is proved. It assumes `sync_data` makes every
+/// earlier write durable.
 #[verifier::external_body]
 pub struct FileDisk {
     file: Arc<File>,
@@ -34,8 +35,8 @@ impl Disk for FileDisk {
     }
 
     #[verifier::external_body]
-    fn read_head(&self) -> Result<Vec<u8>, IoError> {
-        self.read_at(0, crate::wire::HEAD_LEN)
+    fn read_head(&self, slot: u64) -> Result<Vec<u8>, IoError> {
+        self.read_at(slot * SLOT, crate::wire::HEAD_LEN)
     }
 
     #[verifier::external_body]
@@ -52,11 +53,11 @@ impl Disk for FileDisk {
     }
 
     #[verifier::external_body]
-    fn write_head(&mut self, head: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> Result<
+    fn write_head(&mut self, slot: u64, head: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> Result<
         (),
         IoError,
     > {
-        self.file.write_all_at(head, 0).map_err(|_| IoError)
+        self.file.write_all_at(head, slot * SLOT).map_err(|_| IoError)
     }
 
     #[verifier::external_body]
@@ -88,7 +89,7 @@ impl FileDisk {
         let cap = file.metadata()?.len().checked_sub(BODY_AT).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "image smaller than its head block",
+                "image smaller than its head blocks",
             )
         })?;
         Ok(FileDisk {

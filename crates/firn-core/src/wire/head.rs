@@ -1,66 +1,111 @@
 use super::int::*;
 #[cfg(verus_keep_ghost)]
-use crate::digest::digest;
-use crate::digest::{mix_more, START};
+use crate::hash::{blake3, dec_digest, dec_digest_inverts_enc, enc_digest, sealed};
+use crate::hash::{Digest, Hasher};
 use vstd::prelude::*;
 use vstd::slice::slice_subrange;
 
 verus! {
 
-/// "firnfs", NUL, format version 2.
-pub const MAGIC: u64 = 0x0200_7366_6e72_6966;
+/// "firnfs", NUL, format version 3.
+pub const MAGIC: u64 = 0x0300_7366_6e72_6966;
 
-pub const HEAD_LEN: usize = 40;
+/// Bytes before the seal.
+pub const NAMED_LEN: usize = 104;
 
-pub const SUMMED: usize = 32;
+pub const HEAD_LEN: usize = 136;
 
-/// The head names the live log: which half of the body holds it, how much
-/// of it is committed, and the digest of that much. Its last word is the
-/// digest of the words before it.
-pub open spec fn enc_head(half: u64, len: u64, sum: u64) -> Seq<u8> {
-    let named = le64(MAGIC) + le64(half) + le64(len) + le64(sum);
-    named + le64(digest(named))
+/// A head names one committed state. The device has two slots for heads;
+/// each commit writes the one that does not hold the newest.
+#[derive(Clone, Copy)]
+pub struct Head {
+    /// Counts commits. The head with the larger one is newer.
+    pub seq: u64,
+    /// Which half of the body holds the log.
+    pub half: u64,
+    /// How much of the log is committed.
+    pub len: u64,
+    /// The log up to here was durable, data included, before this head was
+    /// written. Past it is the batch this head commits.
+    pub safe: u64,
+    /// Digest of the committed log.
+    pub log: Digest,
+    /// Digest of the data the batch's writes refer to, in log order.
+    pub data: Digest,
 }
 
-pub open spec fn dec_head(b: Seq<u8>) -> Option<(u64, u64, u64)> {
-    if b.len() == HEAD_LEN && u64_at(b, 0) == MAGIC && u64_at(b, 32) == digest(b.subrange(0, SUMMED as int)) {
-        Some((u64_at(b, 8), u64_at(b, 16), u64_at(b, 24)))
+pub open spec fn enc_named(h: Head) -> Seq<u8> {
+    le64(MAGIC) + le64(h.seq) + le64(h.half) + le64(h.len) + le64(h.safe) + enc_digest(h.log) + enc_digest(
+        h.data,
+    )
+}
+
+/// The named fields, then their digest. A slot torn by a crash does not
+/// carry a matching digest, so it does not decode.
+pub open spec fn enc_head(h: Head) -> Seq<u8> {
+    enc_named(h) + enc_digest(blake3(enc_named(h)))
+}
+
+pub open spec fn dec_head(b: Seq<u8>) -> Option<Head> {
+    if b.len() == HEAD_LEN && sealed(b) && u64_at(b, 0) == MAGIC {
+        Some(
+            Head {
+                seq: u64_at(b, 8),
+                half: u64_at(b, 16),
+                len: u64_at(b, 24),
+                safe: u64_at(b, 32),
+                log: dec_digest(b.subrange(40, 72)),
+                data: dec_digest(b.subrange(72, 104)),
+            },
+        )
     } else {
         None
     }
 }
 
-pub proof fn dec_head_inverts_enc(half: u64, len: u64, sum: u64)
+pub proof fn dec_head_inverts_enc(h: Head)
     ensures
-        dec_head(enc_head(half, len, sum)) == Some((half, len, sum)),
-        enc_head(half, len, sum).len() == HEAD_LEN,
+        dec_head(enc_head(h)) == Some(h),
+        enc_head(h).len() == HEAD_LEN,
+        sealed(enc_head(h)),
 {
     le_inverts();
-    let named = le64(MAGIC) + le64(half) + le64(len) + le64(sum);
-    let b = enc_head(half, len, sum);
-    assert(b.subrange(0, 32) =~= named);
+    dec_digest_inverts_enc(h.log);
+    dec_digest_inverts_enc(h.data);
+    dec_digest_inverts_enc(blake3(enc_named(h)));
+    let b = enc_head(h);
+    assert(b.subrange(0, NAMED_LEN as int) =~= enc_named(h));
+    assert(b.subrange(NAMED_LEN as int, HEAD_LEN as int) =~= enc_digest(blake3(enc_named(h))));
     assert(b.subrange(0, 8) =~= le64(MAGIC));
-    assert(b.subrange(8, 16) =~= le64(half));
-    assert(b.subrange(16, 24) =~= le64(len));
-    assert(b.subrange(24, 32) =~= le64(sum));
-    assert(b.subrange(32, 40) =~= le64(digest(named)));
+    assert(b.subrange(8, 16) =~= le64(h.seq));
+    assert(b.subrange(16, 24) =~= le64(h.half));
+    assert(b.subrange(24, 32) =~= le64(h.len));
+    assert(b.subrange(32, 40) =~= le64(h.safe));
+    assert(b.subrange(40, 72) =~= enc_digest(h.log));
+    assert(b.subrange(72, 104) =~= enc_digest(h.data));
 }
 
-pub fn put_head(half: u64, len: u64, sum: u64) -> (out: Vec<u8>)
+pub fn put_head(h: &Head) -> (out: Vec<u8>)
     ensures
-        out@ == enc_head(half, len, sum),
+        out@ == enc_head(*h),
 {
     let mut out = Vec::with_capacity(HEAD_LEN);
     put_u64(&mut out, MAGIC);
-    put_u64(&mut out, half);
-    put_u64(&mut out, len);
-    put_u64(&mut out, sum);
-    let check = mix_more(START, out.as_slice());
-    put_u64(&mut out, check);
+    put_u64(&mut out, h.seq);
+    put_u64(&mut out, h.half);
+    put_u64(&mut out, h.len);
+    put_u64(&mut out, h.safe);
+    h.log.put(&mut out);
+    h.data.put(&mut out);
+    assert(out@ =~= enc_named(*h));
+    let mut hasher = Hasher::new();
+    hasher.feed(out.as_slice());
+    assert(hasher.fed() =~= out@);
+    hasher.digest().put(&mut out);
     out
 }
 
-pub fn get_head(buf: &[u8]) -> (head: Option<(u64, u64, u64)>)
+pub fn get_head(buf: &[u8]) -> (head: Option<Head>)
     ensures
         head == dec_head(buf@),
 {
@@ -68,11 +113,22 @@ pub fn get_head(buf: &[u8]) -> (head: Option<(u64, u64, u64)>)
         return None;
     }
     assert(buf@.skip(0) =~= buf@);
-    let named = slice_subrange(buf, 0, SUMMED);
-    if get_u64(buf, 0, 0) != MAGIC || get_u64(buf, 0, 32) != mix_more(START, named) {
+    let mut hasher = Hasher::new();
+    hasher.feed(slice_subrange(buf, 0, NAMED_LEN));
+    assert(hasher.fed() =~= buf@.subrange(0, NAMED_LEN as int));
+    if !Digest::get(buf, 0, NAMED_LEN).same(&hasher.digest()) || get_u64(buf, 0, 0) != MAGIC {
         return None;
     }
-    Some((get_u64(buf, 0, 8), get_u64(buf, 0, 16), get_u64(buf, 0, 24)))
+    Some(
+        Head {
+            seq: get_u64(buf, 0, 8),
+            half: get_u64(buf, 0, 16),
+            len: get_u64(buf, 0, 24),
+            safe: get_u64(buf, 0, 32),
+            log: Digest::get(buf, 0, 40),
+            data: Digest::get(buf, 0, 72),
+        },
+    )
 }
 
 } // verus!

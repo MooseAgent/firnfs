@@ -1,12 +1,10 @@
 use super::error::StoreError;
 use super::image::Image;
 use super::layout::Layout;
+use crate::disk::{Crashed, Disk, DiskView, Done, Extent, IoError, Pending};
+use crate::hash::Hasher;
 #[cfg(verus_keep_ghost)]
-use crate::digest::{digest, mix_nothing, mix_resumes};
-use crate::digest::{mix_more, START};
-#[cfg(verus_keep_ghost)]
-use crate::disk::DiskView;
-use crate::disk::{Crashed, Disk, Done, Extent, IoError, Pending};
+use crate::hash::{blake3, no_collision};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
     apply, apply_adds_only_created, created, init, lookup, read, replay, replay_wf,
@@ -19,10 +17,12 @@ use crate::stored::{covered, extent, resolve, resolve_all};
 use crate::stored::{SpecStoredOp, StoredOp};
 use crate::tree::{plan, Fs, ReadError};
 #[cfg(verus_keep_ghost)]
-use crate::wire::{all_encodable, dec_head, dec_head_inverts_enc, dec_log, enc_log};
+use crate::wire::{
+    all_encodable, dec_head, dec_head_inverts_enc, dec_log, dec_op, enc_head, enc_log,
+};
 #[cfg(verus_keep_ghost)]
 use crate::wire::{dec_inverts_enc_op, dec_log_concat, dec_log_inverts_enc};
-use crate::wire::{get_head, get_op, op_len, put_head, put_op, WRITE_LEN};
+use crate::wire::{get_head, get_op, op_len, put_head, put_op, Head, WRITE_LEN};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::set_lib::{range_set_properties, set_int_range};
@@ -30,74 +30,393 @@ use vstd::slice::slice_subrange;
 
 verus! {
 
-/// The committed log in a body, given what the head says.
+/// The first `len` bytes of the log in `half`.
 pub open spec fn log_in(body: Seq<u8>, half: u64, len: u64) -> Seq<u8> {
     let at = Layout::of(body.len()).log_at(half);
     body.subrange(at, at + len)
 }
 
-/// The history recovery reads from a crashed device.
-pub open spec fn recovered(c: Crashed) -> Option<Seq<SpecOp>> {
-    match dec_head(c.head) {
-        Some((half, len, sum)) if half <= 1 && len <= Layout::of(c.body.len()).room && sum == digest(
-            log_in(c.body, half, len),
-        ) => match dec_log(
-            log_in(c.body, half, len),
-        ) {
-            Some(stored) => Some(resolve_all(stored, c.body)),
-            None => None,
-        },
-        _ => None,
+/// The log in `half` between two lengths.
+pub open spec fn tail_in(body: Seq<u8>, half: u64, from: u64, to: u64) -> Seq<u8> {
+    let at = Layout::of(body.len()).log_at(half);
+    body.subrange(at + from, at + to)
+}
+
+/// The data a run of operations refers to, end to end in log order.
+pub open spec fn batch_data(ops: Seq<SpecStoredOp>, body: Seq<u8>) -> Seq<u8>
+    decreases ops.len(),
+{
+    if ops.len() == 0 {
+        Seq::empty()
+    } else {
+        batch_data(ops.drop_last(), body) + extent(ops.last()).of(body)
     }
 }
 
-/// A device that holds a log and the data its operations refer to recovers
-/// that history after any crash.
-proof fn held_history_recovers(
+pub open spec fn fit(ops: Seq<SpecStoredOp>, size: nat) -> bool {
+    forall|i: int| 0 <= i < ops.len() ==> extent(#[trigger] ops[i]).within(size)
+}
+
+/// The history a head stands for, if the device bears it out: the log
+/// hashes to what the head says, and so does the data of the batch the
+/// head commits. The log before the batch was durable when the head was
+/// written, so its data is not hashed again.
+pub open spec fn accepted(h: Head, body: Seq<u8>) -> Option<Seq<SpecOp>> {
+    if h.half <= 1 && h.safe <= h.len <= Layout::of(body.len()).room && blake3(log_in(body, h.half, h.len))
+        == h.log {
+        match (dec_log(log_in(body, h.half, h.safe)), dec_log(tail_in(body, h.half, h.safe, h.len))) {
+            (Some(old), Some(new)) => if fit(new, body.len()) && blake3(batch_data(new, body)) == h.data {
+                Some(resolve_all(old + new, body))
+            } else {
+                None
+            },
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// The history recovery reads from a crashed device: that of the newer
+/// head if the device bears it out, else that of the older one.
+pub open spec fn recovered(c: Crashed) -> Option<Seq<SpecOp>> {
+    match (dec_head(c.head[0]), dec_head(c.head[1])) {
+        (Some(x), Some(y)) => {
+            let (newer, older) = if x.seq >= y.seq {
+                (x, y)
+            } else {
+                (y, x)
+            };
+            match accepted(newer, c.body) {
+                Some(history) => Some(history),
+                None => accepted(older, c.body),
+            }
+        },
+        (Some(x), None) => accepted(x, c.body),
+        (None, Some(y)) => accepted(y, c.body),
+        (None, None) => None,
+    }
+}
+
+/// Every extent `stored` refers to is on stable storage.
+spec fn held(d: DiskView, stored: Seq<SpecStoredOp>) -> bool {
+    forall|i: int|
+        0 <= i < stored.len() ==> extent(#[trigger] stored[i]).within(d.body.len()) && (extent(stored[i]).len > 0
+            ==> d.holds(extent(stored[i]).addr as int, extent(stored[i]).of(d.body)))
+}
+
+spec fn older(found: Seq<u8>, head: Head) -> bool {
+    dec_head(found) matches Some(other) ==> other.seq < head.seq
+}
+
+/// `head` sits intact in `slot`, and all it names is on stable storage:
+/// its log, and the data of `base`, then of `last`, the batch it committed.
+spec fn settled(d: DiskView, slot: u64, head: Head, base: Seq<SpecStoredOp>, last: Seq<SpecStoredOp>) -> bool {
+    let layout = Layout::of(d.body.len());
+    &&& d.wf()
+    &&& slot <= 1
+    &&& head.half <= 1
+    &&& head.safe <= head.len <= layout.room
+    &&& dec_head(d.head[slot as int]) == Some(head)
+    &&& d.stable_head[slot as int] == d.head[slot as int]
+    &&& d.holds(layout.log_at(head.half), log_in(d.body, head.half, head.len))
+    &&& head.log == blake3(log_in(d.body, head.half, head.len))
+    &&& dec_log(log_in(d.body, head.half, head.safe)) == Some(base)
+    &&& dec_log(tail_in(d.body, head.half, head.safe, head.len)) == Some(last)
+    &&& head.data == blake3(batch_data(last, d.body))
+    &&& held(d, base + last)
+}
+
+/// `next` is written to the other slot. If a crash leaves it and the
+/// device bears it out, it stands for `old`, whose data is on stable
+/// storage, then `new`.
+spec fn proposed(
     d: DiskView,
-    c: Crashed,
-    body: Seq<u8>,
-    half: u64,
-    len: u64,
-    stored: Seq<SpecStoredOp>,
-)
+    slot: u64,
+    head: Head,
+    next: Head,
+    old: Seq<SpecStoredOp>,
+    new: Seq<SpecStoredOp>,
+) -> bool {
+    let layout = Layout::of(d.body.len());
+    &&& next.seq > head.seq
+    &&& next.half <= 1
+    &&& next.safe <= next.len <= layout.room
+    &&& layout.log_at(next.half) + next.len <= d.body.len()
+    &&& d.head[1 - slot] == enc_head(next)
+    &&& older(d.stable_head[1 - slot], head)
+    &&& next.log == blake3(log_in(d.body, next.half, next.len))
+    &&& dec_log(log_in(d.body, next.half, next.safe)) == Some(old)
+    &&& dec_log(tail_in(d.body, next.half, next.safe, next.len)) == Some(new)
+    &&& fit(new, d.body.len())
+    &&& next.data == blake3(batch_data(new, d.body))
+    &&& held(d, old)
+}
+
+proof fn batch_len(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     requires
-        d.may_crash_to(c),
-        body.len() == d.stable.len(),
-        half <= 1,
-        len <= Layout::of(body.len()).room,
-        dec_head(c.head) == Some((half, len, digest(log_in(body, half, len)))),
-        d.holds(Layout::of(body.len()).log_at(half), log_in(body, half, len)),
-        dec_log(log_in(body, half, len)) == Some(stored),
-        forall|i: int|
-            0 <= i < stored.len() ==> extent(#[trigger] stored[i]).within(body.len()) && (extent(stored[i]).len > 0
-                ==> d.holds(extent(stored[i]).addr as int, extent(stored[i]).of(body))),
+        a.len() == b.len(),
+        fit(ops, a.len()),
     ensures
-        recovered(c) == Some(resolve_all(stored, body)),
+        batch_data(ops, a).len() == batch_data(ops, b).len(),
+    decreases ops.len(),
 {
-    d.held_bytes_survive_crash(c, Layout::of(body.len()).log_at(half), log_in(body, half, len));
-    assert(log_in(c.body, half, len) == log_in(body, half, len));
-    assert forall|i: int| 0 <= i < stored.len() implies resolve(stored[i], c.body) == resolve(
-        stored[i],
-        body,
-    ) by {
-        let e = extent(stored[i]);
+    if ops.len() > 0 {
+        assert(extent(ops.last()) == extent(ops[ops.len() - 1]));
+        assert forall|i: int| 0 <= i < ops.drop_last().len() implies extent(#[trigger] ops.drop_last()[i]).within(
+            a.len(),
+        ) by {
+            assert(ops.drop_last()[i] == ops[i]);
+        }
+        batch_len(ops.drop_last(), a, b);
+    }
+}
+
+/// Two bodies that agree on every extent of `ops` give the same batch
+/// data and the same model operations.
+proof fn same_extents_same_batch(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
+    requires
+        forall|i: int| 0 <= i < ops.len() ==> extent(#[trigger] ops[i]).of(a) == extent(ops[i]).of(b),
+    ensures
+        batch_data(ops, a) == batch_data(ops, b),
+        resolve_all(ops, a) == resolve_all(ops, b),
+    decreases ops.len(),
+{
+    assert(resolve_all(ops, a) =~= resolve_all(ops, b));
+    if ops.len() > 0 {
+        assert(ops.last() == ops[ops.len() - 1]);
+        assert forall|i: int| 0 <= i < ops.drop_last().len() implies extent(#[trigger] ops.drop_last()[i]).of(a)
+            == extent(ops.drop_last()[i]).of(b) by {
+            assert(ops.drop_last()[i] == ops[i]);
+        }
+        same_extents_same_batch(ops.drop_last(), a, b);
+    }
+}
+
+/// The converse: the extents have known lengths, so equal batch data
+/// splits into equal extents.
+proof fn same_batch_same_extents(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
+    requires
+        a.len() == b.len(),
+        fit(ops, a.len()),
+        batch_data(ops, a) == batch_data(ops, b),
+    ensures
+        forall|i: int| 0 <= i < ops.len() ==> extent(#[trigger] ops[i]).of(a) == extent(ops[i]).of(b),
+    decreases ops.len(),
+{
+    if ops.len() > 0 {
+        let front = ops.drop_last();
+        let e = extent(ops.last());
+        assert(ops.last() == ops[ops.len() - 1]);
+        assert forall|i: int| 0 <= i < front.len() implies extent(#[trigger] front[i]).within(a.len()) by {
+            assert(front[i] == ops[i]);
+        }
+        batch_len(front, a, b);
+        let (x, y) = (batch_data(front, a), batch_data(front, b));
+        assert(x =~= (x + e.of(a)).subrange(0, x.len() as int));
+        assert(y =~= (y + e.of(b)).subrange(0, y.len() as int));
+        assert(e.of(a) =~= (x + e.of(a)).subrange(x.len() as int, (x + e.of(a)).len() as int));
+        assert(e.of(b) =~= (y + e.of(b)).subrange(y.len() as int, (y + e.of(b)).len() as int));
+        same_batch_same_extents(front, a, b);
+        assert forall|i: int| 0 <= i < ops.len() implies extent(#[trigger] ops[i]).of(a) == extent(ops[i]).of(b) by {
+            if i < front.len() {
+                assert(front[i] == ops[i]);
+            }
+        }
+    }
+}
+
+/// A head whose log and data are on stable storage is accepted after any
+/// crash, as the history it stands for.
+proof fn held_head_accepted(d: DiskView, c: Crashed, slot: u64, head: Head, base: Seq<SpecStoredOp>, last: Seq<SpecStoredOp>)
+    requires
+        settled(d, slot, head, base, last),
+        d.may_crash_to(c),
+    ensures
+        accepted(head, c.body) == Some(resolve_all(base + last, d.body)),
+        dec_head(c.head[slot as int]) == Some(head),
+{
+    let body = d.body;
+    let at = Layout::of(body.len()).log_at(head.half);
+    let log = log_in(body, head.half, head.len);
+    let ops = base + last;
+    dec_head_inverts_enc(head);
+    d.held_bytes_survive_crash(c, at, log);
+    assert(log_in(c.body, head.half, head.len) == log);
+    assert(log_in(c.body, head.half, head.safe) =~= log.subrange(0, head.safe as int));
+    assert(log_in(body, head.half, head.safe) =~= log.subrange(0, head.safe as int));
+    assert(tail_in(c.body, head.half, head.safe, head.len) =~= log.subrange(head.safe as int, head.len as int));
+    assert(tail_in(body, head.half, head.safe, head.len) =~= log.subrange(head.safe as int, head.len as int));
+    assert forall|i: int| 0 <= i < ops.len() implies extent(#[trigger] ops[i]).of(c.body) == extent(ops[i]).of(body) by {
+        let e = extent(ops[i]);
         if e.len > 0 {
             d.held_bytes_survive_crash(c, e.addr as int, e.of(body));
         }
         assert(e.of(c.body) =~= e.of(body));
     }
-    assert(resolve_all(stored, c.body) =~= resolve_all(stored, body));
+    assert forall|i: int| 0 <= i < last.len() implies extent(#[trigger] last[i]).of(c.body) == extent(last[i]).of(body)
+        && extent(last[i]).within(c.body.len()) by {
+        assert(last[i] == ops[base.len() + i]);
+    }
+    same_extents_same_batch(last, c.body, body);
+    same_extents_same_batch(ops, c.body, body);
 }
 
-/// Where the batch in flight is on its way to the device.
-pub enum Stage {
-    /// Nothing in flight.
-    Idle,
-    /// Its log is written. The head still names the log before it.
-    Log,
-    /// The head names it. The head may not be durable yet.
-    Head,
+/// If a proposed head is accepted after a crash, it is accepted as the
+/// history it was written for. The digests say the log and the batch's
+/// data are the bytes that were hashed, and nothing else has those digests.
+proof fn accepted_is_intended(
+    d: DiskView,
+    c: Crashed,
+    slot: u64,
+    head: Head,
+    next: Head,
+    old: Seq<SpecStoredOp>,
+    new: Seq<SpecStoredOp>,
+)
+    requires
+        d.wf(),
+        proposed(d, slot, head, next, old, new),
+        d.may_crash_to(c),
+        accepted(next, c.body) is Some,
+    ensures
+        accepted(next, c.body) == Some(resolve_all(old + new, d.body)),
+{
+    let body = d.body;
+    let log = log_in(body, next.half, next.len);
+    let ops = old + new;
+    no_collision(log_in(c.body, next.half, next.len), log);
+    assert(log_in(c.body, next.half, next.safe) =~= log.subrange(0, next.safe as int));
+    assert(log_in(body, next.half, next.safe) =~= log.subrange(0, next.safe as int));
+    assert(tail_in(c.body, next.half, next.safe, next.len) =~= log.subrange(next.safe as int, next.len as int));
+    assert(tail_in(body, next.half, next.safe, next.len) =~= log.subrange(next.safe as int, next.len as int));
+    no_collision(batch_data(new, c.body), batch_data(new, body));
+    same_batch_same_extents(new, c.body, body);
+    assert forall|i: int| 0 <= i < ops.len() implies extent(#[trigger] ops[i]).of(c.body) == extent(ops[i]).of(body) by {
+        let e = extent(ops[i]);
+        if i < old.len() {
+            assert(ops[i] == old[i]);
+            if e.len > 0 {
+                d.held_bytes_survive_crash(c, e.addr as int, e.of(body));
+            }
+            assert(e.of(c.body) =~= e.of(body));
+        } else {
+            assert(ops[i] == new[i - old.len()]);
+        }
+    }
+    same_extents_same_batch(ops, c.body, body);
+}
+
+/// Recovery takes the head in `slot` when the other slot holds no head,
+/// an older one, or one the device does not bear out.
+proof fn recovered_is(c: Crashed, slot: u64, head: Head, history: Seq<SpecOp>)
+    requires
+        slot <= 1,
+        c.head.len() == 2,
+        dec_head(c.head[slot as int]) == Some(head),
+        accepted(head, c.body) == Some(history),
+        dec_head(c.head[1 - slot]) matches Some(other) ==> other.seq < head.seq || accepted(other, c.body) is None,
+    ensures
+        recovered(c) == Some(history),
+{
+}
+
+/// After any crash, recovery returns the settled history, or the proposed
+/// one if a head for it was written.
+proof fn crash_keeps_or_takes(
+    d: DiskView,
+    c: Crashed,
+    slot: u64,
+    head: Head,
+    base: Seq<SpecStoredOp>,
+    last: Seq<SpecStoredOp>,
+    flight: Option<(Head, Seq<SpecStoredOp>, Seq<SpecStoredOp>)>,
+)
+    requires
+        settled(d, slot, head, base, last),
+        d.may_crash_to(c),
+        match flight {
+            None => d.head[1 - slot] == d.stable_head[1 - slot] && older(d.head[1 - slot], head),
+            Some((next, old, new)) => proposed(d, slot, head, next, old, new),
+        },
+    ensures
+        recovered(c) == Some(resolve_all(base + last, d.body)) || (flight matches Some((_, old, new)) && recovered(c)
+            == Some(resolve_all(old + new, d.body))),
+{
+    held_head_accepted(d, c, slot, head, base, last);
+    let kept = resolve_all(base + last, d.body);
+    let found = c.head[1 - slot];
+    assert(d.slot_may(0, c.head[0]) && d.slot_may(1, c.head[1]));
+    match flight {
+        None => {
+            recovered_is(c, slot, head, kept);
+        },
+        Some((next, old, new)) => {
+            dec_head_inverts_enc(next);
+            if found == enc_head(next) {
+                if accepted(next, c.body) is Some {
+                    accepted_is_intended(d, c, slot, head, next, old, new);
+                    assert(recovered(c) == accepted(next, c.body));
+                } else {
+                    recovered_is(c, slot, head, kept);
+                }
+            } else {
+                recovered_is(c, slot, head, kept);
+            }
+        },
+    }
+}
+
+/// Decodes a whole log.
+fn decode(buf: &[u8]) -> (out: Option<(Vec<StoredOp>, Ghost<Seq<SpecStoredOp>>)>)
+    ensures
+        match out {
+            Some((ops, shown)) => {
+                &&& dec_log(buf@) == Some(shown@)
+                &&& ops@.len() == shown@.len()
+                &&& forall|i: int| 0 <= i < ops@.len() ==> (#[trigger] ops@[i])@ == shown@[i]
+            },
+            None => dec_log(buf@) is None,
+        },
+{
+    let mut ops: Vec<StoredOp> = Vec::new();
+    let ghost mut shown = Seq::<SpecStoredOp>::empty();
+    let mut pos: usize = 0;
+    proof {
+        assert(buf@.skip(0) =~= buf@);
+        if let Some(rest) = dec_log(buf@) {
+            assert(shown + rest =~= rest);
+        }
+    }
+    while pos < buf.len()
+        invariant
+            pos <= buf.len(),
+            ops@.len() == shown.len(),
+            forall|i: int| 0 <= i < ops@.len() ==> (#[trigger] ops@[i])@ == shown[i],
+            dec_log(buf@) == match dec_log(buf@.skip(pos as int)) {
+                Some(rest) => Some(shown + rest),
+                None => None,
+            },
+        decreases buf.len() - pos,
+    {
+        let Some((op, next)) = get_op(buf, pos) else {
+            return None;
+        };
+        proof {
+            let rest = buf@.skip(pos as int);
+            assert(rest.skip(next - pos) =~= buf@.skip(next as int));
+            if let Some(tail) = dec_log(buf@.skip(next as int)) {
+                assert(shown + (seq![op@] + tail) =~= shown.push(op@) + tail);
+            }
+            shown = shown.push(op@);
+        }
+        ops.push(op);
+        pos = next;
+    }
+    proof {
+        assert(shown + Seq::<SpecStoredOp>::empty() =~= shown);
+    }
+    Some((ops, Ghost(shown)))
 }
 
 /// A flush the store has begun. Wait for it without holding the store.
@@ -122,27 +441,31 @@ pub struct Store<D: Disk> {
     disk: D,
     image: Image,
     layout: Layout,
-    /// Which log half is live: 0 or 1.
-    half: u64,
-    /// Committed length of the live log.
-    len: u64,
-    /// Digest of the committed log.
-    sum: u64,
-    /// Log bytes of the batch in flight, written right after the committed
-    /// log, and the digest of the log with them.
-    flen: u64,
-    fsum: u64,
-    stage: Stage,
+    /// The newest durable head, and the slot it is in.
+    head: Head,
+    slot: u64,
+    /// Has been fed the committed log.
+    log: Hasher,
+    /// Whether a batch is in flight. If so, `next` is its head, written to
+    /// the other slot, and `next_log` has been fed the log with the batch.
+    flying: bool,
+    next: Head,
+    next_log: Hasher,
     /// Whether a ticket is out, and its serial. A ticket with another
     /// serial is stale: the store finished that flush some other way.
     waiting: bool,
     serial: u64,
-    /// Encoded pending operations.
+    /// Encoded pending operations, and a hasher fed the data they wrote.
     pend: Vec<u8>,
+    data: Hasher,
     /// Set by the first I/O error. Nothing touches the device afterwards.
     failed: bool,
+    /// The durable history is `base`, then `last`, the batch `head`
+    /// committed.
     #[allow(dead_code)]
-    durable: Ghost<Seq<SpecStoredOp>>,
+    base: Ghost<Seq<SpecStoredOp>>,
+    #[allow(dead_code)]
+    last: Ghost<Seq<SpecStoredOp>>,
     #[allow(dead_code)]
     flushing: Ghost<Seq<SpecStoredOp>>,
     #[allow(dead_code)]
@@ -160,7 +483,7 @@ impl<D: Disk> View for Store<D> {
 impl<D: Disk> Store<D> {
     /// Operations a crash cannot lose.
     pub closed spec fn durable(&self) -> Seq<SpecOp> {
-        resolve_all(self.durable@, self.disk.model().body)
+        resolve_all(self.base@ + self.last@, self.disk.model().body)
     }
 
     /// Operations on their way to the device. A crash keeps all of them or
@@ -179,32 +502,28 @@ impl<D: Disk> Store<D> {
     }
 
     pub closed spec fn idle(&self) -> bool {
-        self.stage is Idle
+        !self.flying
     }
 
     pub closed spec fn device(&self) -> DiskView {
         self.disk.model()
     }
 
+    spec fn kept(&self) -> Seq<SpecStoredOp> {
+        self.base@ + self.last@
+    }
+
     spec fn all(&self) -> Seq<SpecStoredOp> {
-        self.durable@ + self.flushing@ + self.pending@
+        self.kept() + self.flushing@ + self.pending@
     }
 
     /// End of the log once the batch in flight is counted.
     spec fn reach(&self) -> u64 {
-        (self.len + self.flen) as u64
-    }
-
-    /// Every extent `stored` refers to is on stable storage.
-    spec fn held(d: DiskView, stored: Seq<SpecStoredOp>) -> bool {
-        forall|i: int|
-            0 <= i < stored.len() ==> extent(#[trigger] stored[i]).within(d.body.len()) && (extent(stored[i]).len
-                > 0 ==> d.holds(extent(stored[i]).addr as int, extent(stored[i]).of(d.body)))
-    }
-
-    /// The first `reach` bytes of the live log decode to `ops`.
-    spec fn sealed(body: Seq<u8>, half: u64, reach: u64, fsum: u64, ops: Seq<SpecStoredOp>) -> bool {
-        dec_log(log_in(body, half, reach)) == Some(ops) && fsum == digest(log_in(body, half, reach))
+        if self.flying {
+            self.next.len
+        } else {
+            self.head.len
+        }
     }
 
     /// Nothing written since the flush began touches the log or the data
@@ -226,46 +545,51 @@ impl<D: Disk> Store<D> {
 
     /// The invariant, were the device in state `d`.
     spec fn inv_on(&self, d: DiskView) -> bool {
-        {
-            let at = self.layout.log_at(self.half);
-            let named = Some((self.half, self.len, self.sum));
-            let both = self.durable@ + self.flushing@;
-            &&& self.layout == Layout::of(d.body.len())
-            &&& self.image.layout() == self.layout
-            &&& self.layout.data_at == 2 * self.layout.room
-            &&& self.image.inv(self.all(), d.body)
-            &&& self.half <= 1
-            &&& self.len + self.flen + self.pend@.len() <= self.layout.room
-            &&& d.holds(at, log_in(d.body, self.half, self.len))
-            &&& dec_log(log_in(d.body, self.half, self.len)) == Some(self.durable@)
-            &&& self.sum == digest(log_in(d.body, self.half, self.len))
-            &&& Self::held(d, self.durable@)
-            &&& self.pend@ == enc_log(self.pending@)
-            &&& all_encodable(self.pending@)
-            &&& self.waiting == d.late is Some
-            &&& match self.stage {
-                Stage::Idle => {
-                    &&& !self.waiting
-                    &&& self.flushing@.len() == 0
-                    &&& self.flen == 0
-                    &&& d.heads == set![d.head]
-                    &&& dec_head(d.head) == named
-                },
-                Stage::Log => {
-                    &&& d.heads == set![d.head]
-                    &&& dec_head(d.head) == named
-                    &&& Self::sealed(d.body, self.half, self.reach(), self.fsum, both)
-                    &&& d.late matches Some(late) ==> Self::clear(late, self.layout, self.flushing@)
-                },
-                Stage::Head => {
-                    &&& dec_head(d.head) == Some((self.half, self.reach(), self.fsum))
-                    &&& forall|h: Seq<u8>| #[trigger] d.heads.contains(h) ==> h == d.head || dec_head(h) == named
-                    &&& Self::sealed(d.body, self.half, self.reach(), self.fsum, both)
-                    &&& d.holds(at, log_in(d.body, self.half, self.reach()))
-                    &&& Self::held(d, both)
-                },
-            }
+        &&& self.layout == Layout::of(d.body.len())
+        &&& self.image.layout() == self.layout
+        &&& self.layout.data_at == 2 * self.layout.room
+        &&& self.image.inv(self.all(), d.body)
+        &&& settled(d, self.slot, self.head, self.base@, self.last@)
+        &&& self.head.seq < u64::MAX
+        &&& self.log.fed() == log_in(d.body, self.head.half, self.head.len)
+        &&& dec_log(log_in(d.body, self.head.half, self.head.len)) == Some(self.kept())
+        &&& self.reach() + self.pend@.len() <= self.layout.room
+        &&& self.pend@ == enc_log(self.pending@)
+        &&& all_encodable(self.pending@)
+        &&& self.data.fed() == batch_data(self.pending@, d.body)
+        &&& self.waiting == d.late is Some
+        &&& if self.flying {
+            &&& proposed(d, self.slot, self.head, self.next, self.kept(), self.flushing@)
+            &&& self.next.seq == self.head.seq + 1
+            &&& self.next.seq < u64::MAX
+            &&& self.next.half == self.head.half
+            &&& self.next.safe == self.head.len
+            &&& self.next_log.fed() == log_in(d.body, self.head.half, self.next.len)
+            &&& d.late matches Some(late) ==> Self::clear(late, self.layout, self.flushing@)
+        } else {
+            &&& !self.waiting
+            &&& self.flushing@.len() == 0
+            &&& d.head[1 - self.slot] == d.stable_head[1 - self.slot]
+            &&& older(d.head[1 - self.slot], self.head)
         }
+    }
+
+    /// What a crash from device state `d` recovers, given `inv_on(d)`.
+    proof fn crash_on(&self, d: DiskView, c: Crashed)
+        requires
+            self.inv_on(d),
+            d.may_crash_to(c),
+        ensures
+            recovered(c) == Some(resolve_all(self.kept(), d.body)) || recovered(c) == Some(
+                resolve_all(self.kept() + self.flushing@, d.body),
+            ),
+    {
+        let flight = if self.flying {
+            Some((self.next, self.kept(), self.flushing@))
+        } else {
+            None
+        };
+        crash_keeps_or_takes(d, c, self.slot, self.head, self.base@, self.last@, flight);
     }
 
     /// Between calls, every crash recovers the durable history, alone or
@@ -279,13 +603,8 @@ impl<D: Disk> Store<D> {
             recovered(c) == Some(self.durable()) || recovered(c) == Some(self.durable() + self.flushing()),
     {
         let d = self.disk.model();
-        let both = self.durable@ + self.flushing@;
-        if self.stage is Head && c.head == d.head {
-            held_history_recovers(d, c, d.body, self.half, self.reach(), both);
-            assert(resolve_all(both, d.body) =~= self.durable() + self.flushing());
-        } else {
-            held_history_recovers(d, c, d.body, self.half, self.len, self.durable@);
-        }
+        self.crash_on(d, c);
+        assert(resolve_all(self.kept() + self.flushing@, d.body) =~= self.durable() + self.flushing());
     }
 
     pub proof fn view_is_replay(&self)
@@ -313,6 +632,7 @@ impl<D: Disk> Store<D> {
                 &&& store.inv()
                 &&& !store.failed()
                 &&& store.durable() == Seq::<SpecOp>::empty()
+                &&& store.flushing() == Seq::<SpecOp>::empty()
                 &&& store.pending() == Seq::<SpecOp>::empty()
                 &&& store@ == init()
             },
@@ -320,155 +640,409 @@ impl<D: Disk> Store<D> {
         if disk.sync().is_err() {
             return Err(StoreError::Io);
         }
-        let head = put_head(0, 0, START);
+        let layout = Layout::new(disk.capacity());
+        let log = Hasher::new();
+        let empty = log.digest();
+        // Both slots name the empty log. The older one is what a torn
+        // first commit falls back to.
+        let before = Head { seq: 1, half: 0, len: 0, safe: 0, log: empty, data: empty };
+        let head = Head { seq: 2, half: 0, len: 0, safe: 0, log: empty, data: empty };
         proof {
-            dec_head_inverts_enc(0, 0, START);
-            mix_nothing(START);
+            dec_head_inverts_enc(before);
+            dec_head_inverts_enc(head);
         }
-        if disk.write_head(head.as_slice(), Ghost(allowed)).is_err() {
+        if disk.write_head(1, put_head(&before).as_slice(), Ghost(allowed)).is_err() {
+            return Err(StoreError::Io);
+        }
+        if disk.write_head(0, put_head(&head).as_slice(), Ghost(allowed)).is_err() {
             return Err(StoreError::Io);
         }
         if disk.sync().is_err() {
             return Err(StoreError::Io);
         }
-        let layout = Layout::new(disk.capacity());
         let ghost body = disk.model().body;
         let store = Store {
             image: Image::new(layout, Ghost(body)),
             disk,
             layout,
-            half: 0,
-            len: 0,
-            sum: START,
-            flen: 0,
-            fsum: START,
-            stage: Stage::Idle,
+            head,
+            slot: 0,
+            log,
+            flying: false,
+            next: head,
+            next_log: Hasher::new(),
             waiting: false,
             serial: 0,
             pend: Vec::new(),
+            data: Hasher::new(),
             failed: false,
-            durable: Ghost(Seq::empty()),
+            base: Ghost(Seq::empty()),
+            last: Ghost(Seq::empty()),
             flushing: Ghost(Seq::empty()),
             pending: Ghost(Seq::empty()),
         };
         proof {
-            assert(store.all() =~= Seq::<SpecStoredOp>::empty());
+            let d = store.disk.model();
+            let none = Seq::<SpecStoredOp>::empty();
+            assert(store.kept() =~= none);
+            assert(store.all() =~= none);
             assert(log_in(body, 0, 0) =~= Seq::<u8>::empty());
+            assert(tail_in(body, 0, 0, 0) =~= Seq::<u8>::empty());
+            d.quiet_bytes_are_held(layout.log_at(0), 0);
             assert(store.durable() =~= Seq::<SpecOp>::empty());
+            assert(store.flushing() =~= Seq::<SpecOp>::empty());
             assert(store.pending() =~= Seq::<SpecOp>::empty());
         }
         Ok(store)
     }
 
-    /// Rebuilds the tree by replaying the committed log. Syncs first: a
-    /// killed process leaves its writes unsynced in the page cache.
-    pub fn recover(mut disk: D) -> (store: Result<Store<D>, StoreError>)
+    /// Reads a head's history off the device if the device bears the head
+    /// out. `Ok(None)` is a head to pass over: one a crash tore the batch
+    /// of, or one that damage made unreadable.
+    fn accept(disk: &D, layout: Layout, h: &Head) -> (out: Result<
+        Option<(Vec<StoredOp>, Ghost<Seq<SpecStoredOp>>, Ghost<Seq<SpecStoredOp>>, Hasher)>,
+        StoreError,
+    >)
+        requires
+            layout == Layout::of(disk.model().body.len()),
+            layout.data_at == 2 * layout.room,
+            layout.data_at <= disk.model().body.len(),
+        ensures
+            match out {
+                Ok(Some((ops, old, new, log))) => {
+                    let body = disk.model().body;
+                    &&& accepted(*h, body) == Some(resolve_all(old@ + new@, body))
+                    &&& h.half <= 1
+                    &&& h.safe <= h.len <= layout.room
+                    &&& h.log == blake3(log_in(body, h.half, h.len))
+                    &&& dec_log(log_in(body, h.half, h.safe)) == Some(old@)
+                    &&& dec_log(tail_in(body, h.half, h.safe, h.len)) == Some(new@)
+                    &&& h.data == blake3(batch_data(new@, body))
+                    &&& log.fed() == log_in(body, h.half, h.len)
+                    &&& ops@.len() == (old@ + new@).len()
+                    &&& forall|i: int| 0 <= i < ops@.len() ==> (#[trigger] ops@[i])@ == (old@ + new@)[i]
+                },
+                Ok(None) => accepted(*h, disk.model().body) is None,
+                Err(_) => true,
+            },
+    {
+        let ghost body = disk.model().body;
+        if h.half > 1 || h.safe > h.len || h.len > layout.room {
+            return Ok(None);
+        }
+        let at = if h.half == 0 {
+            0
+        } else {
+            layout.room
+        };
+        let Ok(bytes) = disk.read(at, h.len as usize) else {
+            return Err(StoreError::Io);
+        };
+        let mut log = Hasher::new();
+        log.feed(bytes.as_slice());
+        assert(log.fed() =~= log_in(body, h.half, h.len));
+        if !log.digest().same(&h.log) {
+            return Ok(None);
+        }
+        let safe = h.safe as usize;
+        let ghost front = bytes@.subrange(0, safe as int);
+        let ghost back = bytes@.subrange(safe as int, bytes@.len() as int);
+        assert(front =~= log_in(body, h.half, h.safe));
+        assert(back =~= tail_in(body, h.half, h.safe, h.len));
+        let Some((mut ops, Ghost(old))) = decode(slice_subrange(bytes.as_slice(), 0, safe)) else {
+            return Ok(None);
+        };
+        let Some((mut batch, Ghost(new))) = decode(slice_subrange(bytes.as_slice(), safe, bytes.len())) else {
+            return Ok(None);
+        };
+        let cap = disk.capacity();
+        let mut data = Hasher::new();
+        let mut k: usize = 0;
+        while k < batch.len()
+            invariant
+                k <= batch.len(),
+                cap == body.len(),
+                accepted(*h, body) is Some ==> fit(new, body.len()),
+                batch@.len() == new.len(),
+                forall|i: int| 0 <= i < batch@.len() ==> (#[trigger] batch@[i])@ == new[i],
+                data.fed() == batch_data(new.take(k as int), body),
+                fit(new.take(k as int), body.len()),
+                body == disk.model().body,
+            decreases batch.len() - k,
+        {
+            proof {
+                assert(new.take(k + 1).drop_last() =~= new.take(k as int));
+                assert(new.take(k + 1).last() == new[k as int]);
+            }
+            if let Op::Write { data: at, .. } = &batch[k] {
+                assert(extent(new[k as int]) == *at);
+                if at.addr > cap || at.len > cap - at.addr {
+                    assert(!extent(new[k as int]).within(body.len()));
+                    return Ok(None);
+                }
+                let Ok(chunk) = disk.read(at.addr, at.len as usize) else {
+                    return Err(StoreError::Io);
+                };
+                data.feed(chunk.as_slice());
+            } else {
+                assert(extent(new[k as int]).of(body) =~= Seq::<u8>::empty());
+                assert(data.fed() + Seq::<u8>::empty() =~= data.fed());
+            }
+            proof {
+                assert forall|i: int| 0 <= i < new.take(k + 1).len() implies extent(
+                    #[trigger] new.take(k + 1)[i],
+                ).within(body.len()) by {
+                    if i < k {
+                        assert(new.take(k as int)[i] == new[i]);
+                    }
+                }
+            }
+            k += 1;
+        }
+        assert(new.take(k as int) =~= new);
+        if !data.digest().same(&h.data) {
+            return Ok(None);
+        }
+        ops.append(&mut batch);
+        Ok(Some((ops, Ghost(old), Ghost(new), log)))
+    }
+
+    /// Picks the newest head the device bears out and reads its history.
+    /// Also says whether the other slot holds a head that is not older.
+    fn pick(disk: &D, layout: Layout) -> (out: Result<
+        (Head, u64, Vec<StoredOp>, Ghost<Seq<SpecStoredOp>>, Ghost<Seq<SpecStoredOp>>, Hasher, bool),
+        StoreError,
+    >)
+        requires
+            disk.model().wf(),
+            layout == Layout::of(disk.model().body.len()),
+            layout.data_at == 2 * layout.room,
+            layout.data_at <= disk.model().body.len(),
+        ensures
+            out matches Ok((head, slot, ops, old, new, log, stale)) ==> {
+                let d = disk.model();
+                let body = d.body;
+                &&& recovered(Crashed { head: d.head, body }) == Some(resolve_all(old@ + new@, body))
+                &&& slot <= 1
+                &&& dec_head(d.head[slot as int]) == Some(head)
+                &&& stale == !older(d.head[1 - slot], head)
+                &&& head.half <= 1
+                &&& head.safe <= head.len <= layout.room
+                &&& head.log == blake3(log_in(body, head.half, head.len))
+                &&& dec_log(log_in(body, head.half, head.safe)) == Some(old@)
+                &&& dec_log(tail_in(body, head.half, head.safe, head.len)) == Some(new@)
+                &&& head.data == blake3(batch_data(new@, body))
+                &&& log.fed() == log_in(body, head.half, head.len)
+                &&& ops@.len() == (old@ + new@).len()
+                &&& forall|i: int| 0 <= i < ops@.len() ==> (#[trigger] ops@[i])@ == (old@ + new@)[i]
+            },
+    {
+        let (Ok(zero), Ok(one)) = (disk.read_head(0), disk.read_head(1)) else {
+            return Err(StoreError::Io);
+        };
+        let (first, slot, second) = match (get_head(zero.as_slice()), get_head(one.as_slice())) {
+            (Some(x), Some(y)) => if x.seq >= y.seq {
+                (x, 0u64, Some(y))
+            } else {
+                (y, 1u64, Some(x))
+            },
+            (Some(x), None) => (x, 0u64, None),
+            (None, Some(y)) => (y, 1u64, None),
+            (None, None) => return Err(StoreError::Corrupt),
+        };
+        if let Some((ops, old, new, log)) = Self::accept(disk, layout, &first)? {
+            let stale = match second {
+                Some(other) => other.seq >= first.seq,
+                None => false,
+            };
+            return Ok((first, slot, ops, old, new, log, stale));
+        }
+        let Some(second) = second else {
+            return Err(StoreError::Corrupt);
+        };
+        let Some((ops, old, new, log)) = Self::accept(disk, layout, &second)? else {
+            return Err(StoreError::Corrupt);
+        };
+        Ok((second, 1 - slot, ops, old, new, log, true))
+    }
+
+    /// Replays a history read off the device into a fresh image.
+    fn replayed(ops: &Vec<StoredOp>, layout: Layout, Ghost(kept): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (image:
+        Result<Image, StoreError>)
+        requires
+            layout.data_at + layout.blocks * BLOCK <= body.len() <= u64::MAX,
+            ops@.len() == kept.len(),
+            forall|i: int| 0 <= i < ops@.len() ==> (#[trigger] ops@[i])@ == kept[i],
+        ensures
+            image matches Ok(image) ==> image.inv(kept, body) && image.layout() == layout,
+    {
+        let mut image = Image::new(layout, Ghost(body));
+        let mut k: usize = 0;
+        assert(kept.take(0) =~= Seq::<SpecStoredOp>::empty());
+        while k < ops.len()
+            invariant
+                k <= ops.len(),
+                ops@.len() == kept.len(),
+                forall|i: int| 0 <= i < ops@.len() ==> (#[trigger] ops@[i])@ == kept[i],
+                image.inv(kept.take(k as int), body),
+                image.layout() == layout,
+            decreases ops.len() - k,
+        {
+            if image.absorb(&ops[k], Ghost(kept.take(k as int)), Ghost(body)).is_err() {
+                return Err(StoreError::Corrupt);
+            }
+            assert(kept.take(k as int).push(kept[k as int]) =~= kept.take(k + 1));
+            k += 1;
+        }
+        assert(kept.take(k as int) =~= kept);
+        Ok(image)
+    }
+
+    /// Replaces the head in the other slot with an older copy of `head`.
+    fn demote(
+        disk: &mut D,
+        head: &Head,
+        slot: u64,
+        Ghost(layout): Ghost<Layout>,
+        Ghost(image): Ghost<Image>,
+        Ghost(base): Ghost<Seq<SpecStoredOp>>,
+        Ghost(last): Ghost<Seq<SpecStoredOp>>,
+        Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
+    ) -> (done: Result<(), StoreError>)
+        requires
+            old(disk).model().quiet(),
+            layout == Layout::of(old(disk).model().body.len()),
+            settled(old(disk).model(), slot, *head, base, last),
+            image.inv(base + last, old(disk).model().body),
+            head.seq > 0,
+            recovered(Crashed { head: old(disk).model().head, body: old(disk).model().body }) == Some(
+                resolve_all(base + last, old(disk).model().body),
+            ),
+            forall|c: Crashed|
+                recovered(c) == Some(resolve_all(base + last, old(disk).model().body)) ==> #[trigger] allowed(c),
+        ensures
+            done is Ok ==> {
+                let d = final(disk).model();
+                &&& d.quiet()
+                &&& d.body == old(disk).model().body
+                &&& settled(d, slot, *head, base, last)
+                &&& older(d.head[1 - slot], *head)
+            },
+    {
+        let ghost quiet = disk.model();
+        let below = Head { seq: head.seq - 1, ..*head };
+        let bytes = put_head(&below);
+        let ghost moved = quiet.write_head(1 - slot, bytes@);
+        proof {
+            dec_head_inverts_enc(below);
+            assert(settled(moved, slot, *head, base, last));
+            assert forall|c: Crashed| moved.may_crash_to(c) implies #[trigger] allowed(c) by {
+                held_head_accepted(moved, c, slot, *head, base, last);
+                assert(moved.slot_may(0, c.head[0]) && moved.slot_may(1, c.head[1]));
+                assert(c.body =~= quiet.body);
+                if c.head[1 - slot] == quiet.head[1 - slot] {
+                    assert(c.head =~= quiet.head);
+                } else {
+                    recovered_is(c, slot, *head, resolve_all(base + last, quiet.body));
+                }
+            }
+        }
+        if disk.write_head(1 - slot, bytes.as_slice(), Ghost(allowed)).is_err() {
+            return Err(StoreError::Io);
+        }
+        if disk.sync().is_err() {
+            return Err(StoreError::Io);
+        }
+        proof {
+            moved.synced_bytes_are_held(layout.log_at(head.half), head.len as int);
+            Self::sync_holds_all(moved, image, base + last);
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the tree from the newest head the device bears out. If
+    /// the other slot holds a head that is not older, a crash tore that
+    /// head's batch, and the head is replaced so that nothing written
+    /// later can make it pass.
+    pub fn recover_within(mut disk: D, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (store: Result<
+        Store<D>,
+        StoreError,
+    >)
+        requires
+            forall|c: Crashed|
+                recovered(c) == recovered(Crashed { head: disk.model().head, body: disk.model().body })
+                    ==> #[trigger] allowed(c),
         ensures
             store matches Ok(store) ==> {
                 &&& store.inv()
                 &&& !store.failed()
-                &&& store.device() == disk.model().sync()
                 &&& recovered(Crashed { head: disk.model().head, body: disk.model().body }) == Some(
                     store.durable(),
                 )
+                &&& store.flushing() == Seq::<SpecOp>::empty()
                 &&& store.pending() == Seq::<SpecOp>::empty()
             },
     {
         if disk.sync().is_err() {
             return Err(StoreError::Io);
         }
-        let Ok(head) = disk.read_head() else {
-            return Err(StoreError::Io);
-        };
-        let Some((half, len, sum)) = get_head(head.as_slice()) else {
-            return Err(StoreError::Corrupt);
-        };
         let layout = Layout::new(disk.capacity());
-        if half > 1 || len > layout.room {
+        let ghost quiet = disk.model();
+        let ghost body = quiet.body;
+        let (head, slot, ops, Ghost(old), Ghost(new), log, stale) = Self::pick(&disk, layout)?;
+        if head.seq == 0 || head.seq == u64::MAX {
             return Err(StoreError::Corrupt);
         }
-        let at = if half == 0 {
-            0
-        } else {
-            layout.room
-        };
-        let Ok(log) = disk.read(at, len as usize) else {
-            return Err(StoreError::Io);
-        };
-        if mix_more(START, log.as_slice()) != sum {
-            return Err(StoreError::Corrupt);
-        }
-        let ghost body = disk.model().body;
-        let mut image = Image::new(layout, Ghost(body));
-        let mut pos: usize = 0;
-        let ghost mut ops = Seq::<SpecStoredOp>::empty();
+        let ghost kept = old + new;
+        let image = Self::replayed(&ops, layout, Ghost(kept), Ghost(body))?;
         proof {
-            assert(log@.skip(0) =~= log@);
-            if let Some(rest) = dec_log(log@) {
-                assert(ops + rest =~= rest);
+            image.tree_is_replay(kept, body);
+            quiet.quiet_bytes_are_held(layout.log_at(head.half), head.len as int);
+            assert forall|i: int| 0 <= i < kept.len() && extent(#[trigger] kept[i]).len > 0 implies quiet.holds(
+                extent(kept[i]).addr as int,
+                extent(kept[i]).of(body),
+            ) by {
+                quiet.quiet_bytes_are_held(extent(kept[i]).addr as int, extent(kept[i]).len as int);
             }
+            assert(log_in(body, head.half, head.len) =~= log_in(body, head.half, head.safe) + tail_in(
+                body,
+                head.half,
+                head.safe,
+                head.len,
+            ));
+            dec_log_concat(log_in(body, head.half, head.safe), tail_in(body, head.half, head.safe, head.len));
+            assert(settled(quiet, slot, head, old, new));
         }
-        while pos < log.len()
-            invariant
-                pos <= log.len(),
-                image.inv(ops, body),
-                image.layout() == layout,
-                dec_log(log@) == match dec_log(log@.skip(pos as int)) {
-                    Some(rest) => Some(ops + rest),
-                    None => None,
-                },
-            decreases log.len() - pos,
-        {
-            let Some((op, next)) = get_op(log.as_slice(), pos) else {
-                return Err(StoreError::Corrupt);
-            };
-            if image.absorb(&op, Ghost(ops), Ghost(body)).is_err() {
-                return Err(StoreError::Corrupt);
-            }
-            proof {
-                let rest = log@.skip(pos as int);
-                assert(rest.skip(next - pos) =~= log@.skip(next as int));
-                if let Some(tail) = dec_log(log@.skip(next as int)) {
-                    assert(ops + (seq![op@] + tail) =~= ops.push(op@) + tail);
-                }
-                ops = ops.push(op@);
-            }
-            pos = next;
-        }
-        proof {
-            assert(ops + Seq::<SpecStoredOp>::empty() =~= ops);
+        if stale {
+            Self::demote(&mut disk, &head, slot, Ghost(layout), Ghost(image), Ghost(old), Ghost(new), Ghost(allowed))?;
         }
         let store = Store {
             disk,
             image,
             layout,
-            half,
-            len,
-            sum,
-            flen: 0,
-            fsum: sum,
-            stage: Stage::Idle,
+            head,
+            slot,
+            log,
+            flying: false,
+            next: head,
+            next_log: Hasher::new(),
             waiting: false,
             serial: 0,
             pend: Vec::new(),
+            data: Hasher::new(),
             failed: false,
-            durable: Ghost(ops),
+            base: Ghost(old),
+            last: Ghost(new),
             flushing: Ghost(Seq::empty()),
             pending: Ghost(Seq::empty()),
         };
         proof {
-            let d = store.disk.model();
-            assert(store.all() =~= ops);
-            store.image.tree_is_replay(ops, body);
-            d.quiet_bytes_are_held(layout.log_at(half), len as int);
-            assert forall|i: int| 0 <= i < ops.len() implies d.holds(
-                extent(#[trigger] ops[i]).addr as int,
-                extent(ops[i]).of(body),
-            ) by {
-                d.quiet_bytes_are_held(extent(ops[i]).addr as int, extent(ops[i]).len as int);
-            }
-            assert(Self::held(d, ops));
+            let none = Seq::<SpecStoredOp>::empty();
+            assert(store.all() =~= kept);
+            assert(store.flushing() =~= Seq::<SpecOp>::empty());
             assert(store.pending() =~= Seq::<SpecOp>::empty());
+            assert(batch_data(none, body) =~= Seq::<u8>::empty());
+            assert(enc_log(none) =~= Seq::<u8>::empty());
         }
         Ok(store)
     }
@@ -507,7 +1081,12 @@ impl<D: Disk> Store<D> {
         if let Op::Write { .. } = op {
             return Err(StoreError::Fs(Error::Invalid));
         }
-        let free = self.layout.room - self.len - self.flen - self.pend.len() as u64;
+        let reach = if self.flying {
+            self.next.len
+        } else {
+            self.head.len
+        };
+        let free = self.layout.room - reach - self.pend.len() as u64;
         match op_len(op) {
             Some(len) if len as u64 <= free => {},
             _ => return Err(StoreError::NoSpace),
@@ -520,8 +1099,10 @@ impl<D: Disk> Store<D> {
         proof {
             let pending = self.pending@;
             assert(pending.push(op@).drop_last() =~= pending);
-            assert(self.durable@ + self.flushing@ + pending.push(op@) =~= ops.push(op@));
+            assert(self.kept() + self.flushing@ + pending.push(op@) =~= ops.push(op@));
             assert(resolve_all(pending.push(op@), body) =~= resolve_all(pending, body).push(resolve(op@, body)));
+            assert(extent(op@).of(body) =~= Seq::<u8>::empty());
+            assert(batch_data(pending.push(op@), body) =~= batch_data(pending, body));
             self.pending@ = pending.push(op@);
         }
         Ok(())
@@ -530,7 +1111,8 @@ impl<D: Disk> Store<D> {
     /// Writes the start of `data` at `off` into one run of free blocks and
     /// queues the operation. Returns how many bytes it took; the caller
     /// repeats for the rest. Only free blocks are written, so a crash
-    /// recovers the durable history whatever happens here.
+    /// recovers the durable history, alone or with the batch in flight,
+    /// whatever happens here.
     pub fn write_run_within(
         &mut self,
         ino: Ino,
@@ -569,7 +1151,12 @@ impl<D: Disk> Store<D> {
         if data.len() as u64 > FILE_MAX {
             return Err(StoreError::Fs(Error::TooBig));
         }
-        let free = self.layout.room - self.len - self.flen - self.pend.len() as u64;
+        let reach = if self.flying {
+            self.next.len
+        } else {
+            self.head.len
+        };
+        let free = self.layout.room - reach - self.pend.len() as u64;
         if free < WRITE_LEN as u64 {
             return Err(StoreError::NoSpace);
         }
@@ -591,9 +1178,7 @@ impl<D: Disk> Store<D> {
             self.image.tree_is_replay(ops, idle.body);
             assert(self.image.marked(run.addr as int));
             self.data_write_keeps_flight(before, run.addr as int, chunk@);
-            assert forall|c: Crashed| written.may_crash_to(c) implies #[trigger] allowed(c) by {
-                assert(resolve_all(self.durable@ + self.flushing@, idle.body) =~= self.durable() + self.flushing());
-            }
+            assert(resolve_all(self.kept() + self.flushing@, idle.body) =~= self.durable() + self.flushing());
         }
         if self.disk.write(run.addr, chunk, Ghost(allowed)).is_err() {
             self.failed = true;
@@ -607,19 +1192,21 @@ impl<D: Disk> Store<D> {
         }
         self.image.absorb(&op, Ghost(ops), Ghost(body))?;
         put_op(&mut self.pend, &op);
+        self.data.feed(chunk);
         proof {
             let pending = self.pending@;
             assert(pending.push(op@).drop_last() =~= pending);
-            assert(self.durable@ + self.flushing@ + pending.push(op@) =~= ops.push(op@));
+            assert(self.kept() + self.flushing@ + pending.push(op@) =~= ops.push(op@));
             assert(resolve_all(pending.push(op@), body) =~= resolve_all(pending, body).push(resolve(op@, body)));
             self.pending@ = pending.push(op@);
         }
         Ok(n)
     }
 
-    /// Writes the pending operations to the log and starts flushing them.
-    /// They become the batch in flight. Returns the flush to wait for, or
-    /// `None` if a batch is already in flight or nothing is pending.
+    /// Hands pending work to the device: its log, then a head that names
+    /// it, then one flush for the data, the log and the head together.
+    /// The batch is durable once the ticket's flush is settled. `None` if
+    /// a batch is already in flight or nothing is pending.
     pub fn seal_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (ticket: Result<
         Option<Ticket>,
         StoreError,
@@ -629,7 +1216,8 @@ impl<D: Disk> Store<D> {
             forall|c: Crashed|
                 (recovered(c) == Some(old(self).durable()) || recovered(c) == Some(
                     old(self).durable() + old(self).flushing(),
-                )) ==> #[trigger] allowed(c),
+                ) || recovered(c) == Some(old(self).durable() + old(self).flushing() + old(self).pending()))
+                    ==> #[trigger] allowed(c),
         ensures
             final(self).inv(),
             match ticket {
@@ -657,13 +1245,12 @@ impl<D: Disk> Store<D> {
             return Err(StoreError::Io);
         }
         let ghost idle = self.disk.model();
-        let ghost (durable, pending) = (self.durable@, self.pending@);
+        let ghost (kept, pending) = (self.kept(), self.pending@);
         proof {
             dec_log_inverts_enc(pending);
         }
-        match self.stage {
-            Stage::Idle => {},
-            _ => return Ok(None),
+        if self.flying {
+            return Ok(None);
         }
         if self.pend.is_empty() {
             proof {
@@ -675,247 +1262,154 @@ impl<D: Disk> Store<D> {
             }
             return Ok(None);
         }
-        let at = self.log_at(self.half);
-        let flen = self.pend.len() as u64;
-        let ghost old_log = log_in(idle.body, self.half, self.len);
-        let ghost written = idle.write(at + self.len, self.pend@);
-        proof {
-            assert(self.all() =~= durable + pending);
-            Self::log_write_keeps(idle, self.image, durable, pending, self.layout, at + self.len, self.pend@);
-            idle.held_bytes_survive_write(at as int, old_log, at + self.len, self.pend@);
-            assert forall|c: Crashed| written.may_crash_to(c) implies #[trigger] allowed(c) by {
-                held_history_recovers(written, c, idle.body, self.half, self.len, durable);
-            }
-        }
-        if self.disk.write(at + self.len, self.pend.as_slice(), Ghost(allowed)).is_err() {
+        if self.head.seq >= u64::MAX - 1 {
             self.failed = true;
             return Err(StoreError::Io);
         }
-        let fsum = mix_more(self.sum, self.pend.as_slice());
+        let half = self.head.half;
+        let len = self.head.len;
+        let at = self.log_at(half);
+        let ghost old_log = log_in(idle.body, half, len);
+        let ghost written = idle.write(at + len, self.pend@);
         proof {
-            let body = written.body;
-            let reach = (self.len + flen) as u64;
-            written.held_bytes_read_back(at as int, old_log);
-            assert(log_in(body, self.half, self.len) =~= old_log);
-            assert(log_in(body, self.half, reach) =~= old_log + self.pend@);
-            dec_log_concat(old_log, self.pend@);
-            mix_resumes(START, old_log, self.pend@);
-            assert forall|i: int| 0 <= i < durable.len() && extent(#[trigger] durable[i]).len > 0 implies written.holds(
-                extent(durable[i]).addr as int,
-                extent(durable[i]).of(body),
-            ) by {
-                let e = extent(durable[i]);
-                written.held_bytes_read_back(e.addr as int, e.of(idle.body));
+            assert(self.flushing() =~= Seq::<SpecOp>::empty());
+            assert(self.durable() + self.flushing() =~= self.durable());
+            self.log_write_keeps_inv(at + len, self.pend@);
+            assert forall|c: Crashed| written.may_crash_to(c) implies #[trigger] allowed(c) by {
+                self.crash_on(written, c);
+                assert(kept + self.flushing@ =~= kept);
             }
-            assert(Self::held(written, durable));
         }
-        self.flen = flen;
-        self.fsum = fsum;
-        self.stage = Stage::Log;
+        if self.disk.write(at + len, self.pend.as_slice(), Ghost(allowed)).is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        let mut next_log = self.log.fork();
+        next_log.feed(self.pend.as_slice());
+        let next = Head {
+            seq: self.head.seq + 1,
+            half,
+            len: len + self.pend.len() as u64,
+            safe: len,
+            log: next_log.digest(),
+            data: self.data.digest(),
+        };
+        let bytes = put_head(&next);
+        let ghost body = written.body;
+        let ghost moved = written.write_head(1 - self.slot, bytes@);
+        proof {
+            dec_head_inverts_enc(next);
+            written.held_bytes_read_back(at as int, old_log);
+            assert(log_in(body, half, next.len) =~= old_log + self.pend@);
+            assert(tail_in(body, half, len, next.len) =~= self.pend@);
+            assert(fit(pending, body.len())) by {
+                self.image.tree_is_replay(self.all(), body);
+                assert forall|i: int| 0 <= i < pending.len() implies extent(#[trigger] pending[i]).within(body.len()) by {
+                    assert(pending[i] == self.all()[kept.len() + i]);
+                }
+            }
+            assert(settled(moved, self.slot, self.head, self.base@, self.last@));
+            assert(proposed(moved, self.slot, self.head, next, kept, pending));
+            assert forall|c: Crashed| moved.may_crash_to(c) implies #[trigger] allowed(c) by {
+                crash_keeps_or_takes(
+                    moved,
+                    c,
+                    self.slot,
+                    self.head,
+                    self.base@,
+                    self.last@,
+                    Some((next, kept, pending)),
+                );
+                assert(resolve_all(kept + pending, body) =~= resolve_all(kept, body) + resolve_all(pending, body));
+            }
+        }
+        if self.disk.write_head(1 - self.slot, bytes.as_slice(), Ghost(allowed)).is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        let flush = self.disk.flush_begin();
+        self.flying = true;
+        self.next = next;
+        self.next_log = next_log;
+        self.waiting = true;
+        self.serial = self.serial.wrapping_add(1);
         self.pend.clear();
+        self.data = Hasher::new();
         proof {
             self.flushing@ = pending;
             self.pending@ = Seq::empty();
-            assert(self.all() =~= durable + pending);
+            assert(self.all() =~= kept + pending);
             assert(self.pending() =~= Seq::<SpecOp>::empty());
-        }
-        Ok(Some(self.begin()))
-    }
-
-    /// Starts a flush of everything written so far.
-    fn begin(&mut self) -> (ticket: Ticket)
-        requires
-            old(self).inv(),
-            !old(self).failed,
-            !old(self).waiting,
-            !(old(self).stage is Idle),
-        ensures
-            final(self).inv(),
-            !final(self).failed,
-            final(self)@ == old(self)@,
-            final(self).durable() == old(self).durable(),
-            final(self).flushing() == old(self).flushing(),
-            final(self).pending() == old(self).pending(),
-            final(self).idle() == old(self).idle(),
-    {
-        let ghost d = self.disk.model();
-        let pending = self.disk.flush_begin();
-        self.waiting = true;
-        self.serial = self.serial.wrapping_add(1);
-        proof {
             let late = Set::<int>::empty();
-            assert(Self::clear(late, self.layout, self.flushing@)) by {
-                assert forall|i: int| 0 <= i < self.flushing@.len() implies late.disjoint(
+            assert(Self::clear(late, self.layout, pending)) by {
+                assert forall|i: int| 0 <= i < pending.len() implies late.disjoint(
                     set_int_range(
-                        extent(#[trigger] self.flushing@[i]).addr as int,
-                        extent(self.flushing@[i]).addr + extent(self.flushing@[i]).len,
+                        extent(#[trigger] pending[i]).addr as int,
+                        extent(pending[i]).addr + extent(pending[i]).len,
                     ),
                 ) by {}
             }
         }
-        Ticket { serial: self.serial, pending }
+        Ok(Some(Ticket { serial: self.serial, pending: flush }))
     }
 
-    /// With the log of the batch in flight on stable storage, points the
-    /// head at it.
-    fn write_new_head(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<(), StoreError>)
+    /// Takes the batch in flight as durable. The device was in state
+    /// `before` until a flush finished that covered the batch.
+    fn land(&mut self, Ghost(before): Ghost<DiskView>)
         requires
-            old(self).inv(),
             !old(self).failed,
-            old(self).stage is Log,
-            !old(self).waiting,
-            old(self).disk.model().holds(
-                old(self).layout.log_at(old(self).half),
-                log_in(old(self).disk.model().body, old(self).half, old(self).reach()),
-            ),
-            Self::held(old(self).disk.model(), old(self).durable@ + old(self).flushing@),
-            forall|c: Crashed|
-                (recovered(c) == Some(old(self).durable()) || recovered(c) == Some(
-                    old(self).durable() + old(self).flushing(),
-                )) ==> #[trigger] allowed(c),
-        ensures
-            final(self).inv(),
-            match done {
-                Ok(()) => {
-                    &&& !final(self).failed
-                    &&& final(self).stage is Head
-                    &&& !final(self).waiting
-                    &&& final(self)@ == old(self)@
-                    &&& final(self).durable() == old(self).durable()
-                    &&& final(self).flushing() == old(self).flushing()
-                    &&& final(self).pending() == old(self).pending()
-                },
-                Err(_) => final(self).failed,
-            },
-    {
-        let ghost d = self.disk.model();
-        let ghost both = self.durable@ + self.flushing@;
-        let reach = self.len + self.flen;
-        let head = put_head(self.half, reach, self.fsum);
-        let ghost moved = d.write_head(head@);
-        proof {
-            dec_head_inverts_enc(self.half, reach, self.fsum);
-            assert(resolve_all(both, d.body) =~= self.durable() + self.flushing());
-            assert forall|c: Crashed| moved.may_crash_to(c) implies #[trigger] allowed(c) by {
-                if c.head == head@ {
-                    held_history_recovers(moved, c, d.body, self.half, reach, both);
-                } else {
-                    held_history_recovers(moved, c, d.body, self.half, self.len, self.durable@);
-                }
-            }
-        }
-        if self.disk.write_head(head.as_slice(), Ghost(allowed)).is_err() {
-            self.failed = true;
-            return Err(StoreError::Io);
-        }
-        self.stage = Stage::Head;
-        Ok(())
-    }
-
-    /// With the new head on stable storage, counts the batch in flight as
-    /// durable.
-    fn finish(&mut self)
-        requires
-            old(self).inv(),
-            !old(self).failed,
-            old(self).stage is Head,
-            !old(self).waiting,
-            old(self).disk.model().heads == set![old(self).disk.model().head],
+            old(self).flying,
+            old(self).inv_on(before),
+            ({
+                let d = old(self).disk.model();
+                let next = old(self).next;
+                &&& d.wf()
+                &&& d.body == before.body
+                &&& d.head == before.head
+                &&& d.stable_head == before.head
+                &&& d.late is None
+                &&& d.holds(old(self).layout.log_at(next.half), log_in(d.body, next.half, next.len))
+                &&& held(d, old(self).kept() + old(self).flushing@)
+            }),
         ensures
             final(self).inv(),
             !final(self).failed,
-            final(self).idle(),
+            !final(self).flying,
             final(self)@ == old(self)@,
-            final(self).durable() == old(self).durable() + old(self).flushing(),
-            final(self).flushing() == Seq::<SpecOp>::empty(),
-            final(self).pending() == old(self).pending(),
+            final(self).device() == old(self).device(),
+            final(self).base@ == old(self).kept(),
+            final(self).last@ == old(self).flushing@,
+            final(self).flushing@ == Seq::<SpecStoredOp>::empty(),
+            final(self).pending@ == old(self).pending@,
     {
-        let ghost body = self.disk.model().body;
-        let ghost both = self.durable@ + self.flushing@;
-        let ghost all = self.all();
-        self.len = self.len + self.flen;
-        self.sum = self.fsum;
-        self.flen = 0;
-        self.stage = Stage::Idle;
-        proof {
-            assert(resolve_all(both, body) =~= self.durable() + self.flushing());
-            self.durable@ = both;
-            self.flushing@ = Seq::empty();
-            assert(self.all() =~= all);
-            assert(self.flushing() =~= Seq::<SpecOp>::empty());
-        }
-    }
-
-    /// After the flush that `seal_within` began: points the head at the
-    /// batch and starts flushing the head. A stale `flushed` does nothing.
-    pub fn publish_within(&mut self, flushed: Flushed, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (ticket:
-        Result<Option<Ticket>, StoreError>)
-        requires
-            old(self).inv(),
-            forall|c: Crashed|
-                (recovered(c) == Some(old(self).durable()) || recovered(c) == Some(
-                    old(self).durable() + old(self).flushing(),
-                )) ==> #[trigger] allowed(c),
-        ensures
-            final(self).inv(),
-            match ticket {
-                Ok(_) => {
-                    &&& !final(self).failed()
-                    &&& final(self)@ == old(self)@
-                    &&& final(self).durable() == old(self).durable()
-                    &&& final(self).flushing() == old(self).flushing()
-                    &&& final(self).pending() == old(self).pending()
-                },
-                Err(_) => final(self).failed(),
-            },
-    {
-        if self.failed {
-            return Err(StoreError::Io);
-        }
-        match self.stage {
-            Stage::Log => {},
-            _ => return Ok(None),
-        }
-        if !self.waiting || flushed.serial != self.serial {
-            return Ok(None);
-        }
-        let Ok(done) = flushed.done else {
-            self.failed = true;
-            return Err(StoreError::Io);
-        };
         let ghost d = self.disk.model();
-        let ghost at = self.layout.log_at(self.half);
+        let ghost (kept, flushing) = (self.kept(), self.flushing@);
         proof {
-            self.image.tree_is_replay(self.all(), d.body);
-            self.flush_keeps_held();
-            let late = d.late.unwrap();
-            range_set_properties::<int>(at, at + self.reach());
-            assert(late.disjoint(set_int_range(at, at + self.reach())));
-            d.flushed_bytes_are_held(at, self.reach() as int);
-            assert forall|i: int|
-                0 <= i < self.flushing@.len() && extent(#[trigger] self.flushing@[i]).len > 0 implies d.flush_end().holds(
-                extent(self.flushing@[i]).addr as int,
-                extent(self.flushing@[i]).of(d.body),
-            ) by {
-                let e = extent(self.flushing@[i]);
-                assert(self.flushing@[i] == self.all()[self.durable@.len() + i]);
-                d.flushed_bytes_are_held(e.addr as int, e.len as int);
-            }
-            assert forall|i: int| 0 <= i < self.flushing@.len() implies extent(#[trigger] self.flushing@[i]).within(
-                d.body.len(),
-            ) by {
-                assert(self.flushing@[i] == self.all()[self.durable@.len() + i]);
-            }
+            dec_head_inverts_enc(self.next);
+            let half = self.next.half;
+            assert(log_in(d.body, half, self.next.len) =~= log_in(d.body, half, self.head.len) + tail_in(
+                d.body,
+                half,
+                self.head.len,
+                self.next.len,
+            ));
+            dec_log_concat(log_in(d.body, half, self.head.len), tail_in(d.body, half, self.head.len, self.next.len));
         }
-        self.disk.flush_end(done);
+        self.head = self.next;
+        self.slot = 1 - self.slot;
+        self.log = self.next_log.fork();
+        self.flying = false;
         self.waiting = false;
-        assert(Self::held(self.disk.model(), self.durable@ + self.flushing@));
-        self.write_new_head(Ghost(allowed))?;
-        Ok(Some(self.begin()))
+        proof {
+            self.base@ = kept;
+            self.last@ = flushing;
+            self.flushing@ = Seq::empty();
+            assert(self.all() =~= kept + flushing + self.pending@);
+        }
     }
 
-    /// After the flush that `publish_within` began: the batch in flight is
-    /// durable. A stale `flushed` does nothing.
+    /// Makes the batch in flight durable, given that its flush is done.
+    /// A stale ticket's result is ignored.
     pub fn settle(&mut self, flushed: Flushed) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),
@@ -934,11 +1428,7 @@ impl<D: Disk> Store<D> {
         if self.failed {
             return Err(StoreError::Io);
         }
-        match self.stage {
-            Stage::Head => {},
-            _ => return Ok(()),
-        }
-        if !self.waiting || flushed.serial != self.serial {
+        if !self.flying || !self.waiting || flushed.serial != self.serial {
             return Ok(());
         }
         let Ok(done) = flushed.done else {
@@ -946,41 +1436,47 @@ impl<D: Disk> Store<D> {
             return Err(StoreError::Io);
         };
         let ghost d = self.disk.model();
+        let ghost both = self.kept() + self.flushing@;
         proof {
-            self.flush_keeps_held();
-            d.held_bytes_survive_flush(
-                self.layout.log_at(self.half),
-                log_in(d.body, self.half, self.reach()),
-            );
-            assert forall|i: int|
-                0 <= i < (self.durable@ + self.flushing@).len() && extent(
-                    #[trigger] (self.durable@ + self.flushing@)[i],
-                ).len > 0 implies d.flush_end().holds(
-                extent((self.durable@ + self.flushing@)[i]).addr as int,
-                extent((self.durable@ + self.flushing@)[i]).of(d.body),
+            let late = d.late.unwrap();
+            let at = self.layout.log_at(self.next.half);
+            let len = self.next.len;
+            self.image.tree_is_replay(self.all(), d.body);
+            assert(late.disjoint(set_int_range(at, at + len))) by {
+                range_set_properties::<int>(at, at + len);
+            }
+            d.flushed_bytes_are_held(at, len as int);
+            assert forall|i: int| 0 <= i < both.len() && extent(#[trigger] both[i]).len > 0 implies d.flush_end().holds(
+                extent(both[i]).addr as int,
+                extent(both[i]).of(d.body),
             ) by {
-                let e = extent((self.durable@ + self.flushing@)[i]);
-                d.held_bytes_survive_flush(e.addr as int, e.of(d.body));
+                let e = extent(both[i]);
+                if i < self.kept().len() {
+                    assert(both[i] == self.kept()[i]);
+                    d.held_bytes_survive_flush(e.addr as int, e.of(d.body));
+                } else {
+                    assert(both[i] == self.flushing@[i - self.kept().len()]);
+                    d.flushed_bytes_are_held(e.addr as int, e.len as int);
+                }
+            }
+            assert forall|i: int| 0 <= i < both.len() implies extent(#[trigger] both[i]).within(d.body.len()) by {
+                assert(both[i] == self.all()[i]);
             }
         }
         self.disk.flush_end(done);
-        self.waiting = false;
-        self.finish();
+        self.land(Ghost(d));
         proof {
+            assert(resolve_all(both, d.body) =~= resolve_all(self.base@, d.body) + resolve_all(self.last@, d.body));
             assert(self.durable() + self.flushing() =~= self.durable());
         }
         Ok(())
     }
 
-    /// Finishes the batch in flight here and now, with flushes of its own.
-    /// Tickets still out become stale.
-    pub fn drain_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<(), StoreError>)
+    /// Finishes the batch in flight here and now, with a flush of its own.
+    /// A ticket still out becomes stale.
+    pub fn drain(&mut self) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),
-            forall|c: Crashed|
-                (recovered(c) == Some(old(self).durable()) || recovered(c) == Some(
-                    old(self).durable() + old(self).flushing(),
-                )) ==> #[trigger] allowed(c),
         ensures
             final(self).inv(),
             match done {
@@ -998,34 +1494,29 @@ impl<D: Disk> Store<D> {
         if self.failed {
             return Err(StoreError::Io);
         }
-        if let Stage::Log = self.stage {
-            let ghost d = self.disk.model();
-            if self.disk.sync().is_err() {
-                self.failed = true;
-                return Err(StoreError::Io);
-            }
-            proof {
-                self.sync_keeps_held(d);
-            }
-            self.waiting = false;
-            self.write_new_head(Ghost(allowed))?;
-        }
-        if let Stage::Head = self.stage {
-            let ghost d = self.disk.model();
-            if self.disk.sync().is_err() {
-                self.failed = true;
-                return Err(StoreError::Io);
-            }
-            proof {
-                self.sync_keeps_held(d);
-            }
-            self.waiting = false;
-            self.finish();
-        } else {
+        if !self.flying {
             proof {
                 assert(self.flushing() =~= Seq::<SpecOp>::empty());
                 assert(self.durable() + self.flushing() =~= self.durable());
             }
+            return Ok(());
+        }
+        let ghost d = self.disk.model();
+        let ghost both = self.kept() + self.flushing@;
+        if self.disk.sync().is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        proof {
+            self.image.tree_is_replay(self.all(), d.body);
+            d.synced_bytes_are_held(self.layout.log_at(self.next.half), self.next.len as int);
+            Self::sync_holds_all(d, self.image, self.all());
+            assert forall|i: int| 0 <= i < both.len() implies both[i] == self.all()[i] by {}
+        }
+        self.land(Ghost(d));
+        proof {
+            assert(resolve_all(both, d.body) =~= resolve_all(self.base@, d.body) + resolve_all(self.last@, d.body));
+            assert(self.flushing() =~= Seq::<SpecOp>::empty());
         }
         Ok(())
     }
@@ -1059,7 +1550,7 @@ impl<D: Disk> Store<D> {
                 Err(_) => final(self).failed(),
             },
     {
-        self.drain_within(Ghost(allowed))?;
+        self.drain()?;
         proof {
             assert(self.durable() + self.flushing() =~= self.durable());
         }
@@ -1068,7 +1559,7 @@ impl<D: Disk> Store<D> {
         proof {
             assert(self.durable() + self.flushing() + Seq::<SpecOp>::empty() =~= self.durable() + self.flushing());
         }
-        self.drain_within(Ghost(allowed))
+        self.drain()
     }
 
     /// Replays a planned history into a fresh image and checks that it
@@ -1078,7 +1569,7 @@ impl<D: Disk> Store<D> {
         requires
             self.inv(),
             !self.failed,
-            self.stage is Idle,
+            !self.flying,
         ensures
             match out {
                 Ok((image, log, ops)) => {
@@ -1094,7 +1585,7 @@ impl<D: Disk> Store<D> {
             },
     {
         let ghost body = self.disk.model().body;
-        let ghost mine = self.durable@ + self.pending@;
+        let ghost mine = self.kept() + self.pending@;
         proof {
             assert(self.all() =~= mine);
             self.image.tree_is_replay(mine, body);
@@ -1160,6 +1651,7 @@ impl<D: Disk> Store<D> {
         Ok((image, log, Ghost(ops)))
     }
 
+
     /// Replaces the log with a shorter one that rebuilds the same tree, and
     /// commits pending work with it. Blocks no longer referred to become
     /// free. `allowed` is the caller's crash contract: recovery must see
@@ -1198,18 +1690,20 @@ impl<D: Disk> Store<D> {
                 Err(_) => final(self).failed(),
             },
     {
-        if self.drain_within(Ghost(allowed)).is_err() {
+        if self.drain().is_err() {
             return Err(StoreError::Io);
         }
         self.switch(Ghost(allowed))
     }
 
-    /// The checkpoint proper, with nothing in flight.
+    /// The checkpoint proper, with nothing in flight. The new log goes to
+    /// the other half and is flushed before a head names it, so the head
+    /// commits no batch.
     fn switch(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),
             !old(self).failed,
-            old(self).stage is Idle,
+            !old(self).flying,
             forall|c: Crashed|
                 (recovered(c) == Some(old(self).durable()) || (recovered(c) matches Some(history)
                     && replay(history) == Some(old(self)@))) ==> #[trigger] allowed(c),
@@ -1235,20 +1729,65 @@ impl<D: Disk> Store<D> {
             },
     {
         let (image, log, Ghost(ops)) = self.rebuild()?;
-        let other = 1 - self.half;
+        if self.head.seq >= u64::MAX - 1 {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        if self.park(&log, Ghost(image), Ghost(ops), Ghost(allowed)).is_err() {
+            return Err(StoreError::Io);
+        }
+        let mut hasher = Hasher::new();
+        hasher.feed(log.as_slice());
+        if self.turn(image, log.len() as u64, hasher, Ghost(ops), Ghost(allowed)).is_err() {
+            return Err(StoreError::Io);
+        }
+        Ok(())
+    }
+
+    /// Writes a rebuilt log to the half not in use and flushes it.
+    fn park(
+        &mut self,
+        log: &Vec<u8>,
+        Ghost(image): Ghost<Image>,
+        Ghost(ops): Ghost<Seq<SpecStoredOp>>,
+        Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
+    ) -> (done: Result<(), StoreError>)
+        requires
+            old(self).inv(),
+            !old(self).failed,
+            !old(self).flying,
+            image.inv(ops, old(self).disk.model().body),
+            image.layout() == old(self).layout,
+            log@.len() <= old(self).layout.room,
+            forall|c: Crashed| recovered(c) == Some(old(self).durable()) ==> #[trigger] allowed(c),
+        ensures
+            final(self).inv(),
+            match done {
+                Ok(()) => {
+                    let (was, now) = (old(self).disk.model().body, final(self).disk.model().body);
+                    &&& !final(self).failed
+                    &&& !final(self).flying
+                    &&& final(self).disk.model().quiet()
+                    &&& final(self).head == old(self).head
+                    &&& final(self).layout == old(self).layout
+                    &&& final(self)@ == old(self)@
+                    &&& final(self).durable() == old(self).durable()
+                    &&& image.inv(ops, now)
+                    &&& image.tree(now) == image.tree(was)
+                    &&& log_in(now, (1 - old(self).head.half) as u64, log@.len() as u64) == log@
+                },
+                Err(_) => final(self).failed,
+            },
+    {
+        let other = 1 - self.head.half;
         let at = self.log_at(other);
-        let ghost live_at = self.layout.log_at(self.half);
         let ghost idle = self.disk.model();
-        let ghost (durable, pending) = (self.durable@, self.pending@);
-        let ghost live = log_in(idle.body, self.half, self.len);
-        assert(self.all() =~= durable + pending);
         let ghost written = idle.write(at as int, log@);
         proof {
-            dec_log_inverts_enc(ops);
-            Self::log_write_keeps(idle, self.image, durable, pending, self.layout, at as int, log@);
-            idle.held_bytes_survive_write(live_at, live, at as int, log@);
+            self.log_write_keeps_inv(at as int, log@);
+            assert(self.kept() + self.flushing@ =~= self.kept());
             assert forall|c: Crashed| written.may_crash_to(c) implies #[trigger] allowed(c) by {
-                held_history_recovers(written, c, idle.body, self.half, self.len, durable);
+                self.crash_on(written, c);
             }
         }
         if self.disk.write(at, log.as_slice(), Ghost(allowed)).is_err() {
@@ -1259,42 +1798,102 @@ impl<D: Disk> Store<D> {
             self.failed = true;
             return Err(StoreError::Io);
         }
-        let len = log.len() as u64;
-        let sum = mix_more(START, log.as_slice());
-        let head = put_head(other, len, sum);
-        let ghost body = written.body;
-        let ghost synced = written.sync();
-        let ghost moved = synced.write_head(head@);
         proof {
-            dec_head_inverts_enc(other, len, sum);
+            let body = written.body;
+            let synced = written.sync();
             image.tree_is_replay(ops, idle.body);
             assert forall|i: int| image.marked(i) implies idle.body[i] == body[i] by {
                 assert(image.layout().in_data(i));
             }
             image.ignores_unmarked(ops, idle.body, body);
-            written.held_bytes_read_back(live_at, live);
-            assert(log_in(body, self.half, self.len) =~= live);
-            assert(log_in(body, other, len) =~= log@);
-            written.synced_bytes_are_held(live_at, self.len as int);
-            written.synced_bytes_are_held(at as int, len as int);
-            Self::sync_holds_all(written, image, ops);
-            Self::sync_holds_all(written, self.image, durable + pending);
-            assert(Self::held(moved, ops));
-            assert(Self::held(moved, durable)) by {
-                assert forall|i: int| 0 <= i < durable.len() implies durable[i] == (durable + pending)[i] by {}
-            }
-            assert forall|c: Crashed| moved.may_crash_to(c) implies #[trigger] allowed(c) by {
-                if c.head == head@ {
-                    held_history_recovers(moved, c, body, other, len, ops);
-                    image.tree_is_replay(ops, body);
-                } else {
-                    held_history_recovers(moved, c, body, self.half, self.len, durable);
-                }
-            }
-            moved.synced_bytes_are_held(at as int, len as int);
-            Self::sync_holds_all(moved, image, ops);
+            assert(log_in(body, other, log@.len() as u64) =~= log@);
+            written.synced_bytes_are_held(self.layout.log_at(self.head.half), self.head.len as int);
+            Self::sync_holds_all(written, self.image, self.all());
+            assert forall|i: int| 0 <= i < self.kept().len() implies self.kept()[i] == self.all()[i] by {}
+            assert(synced.stable_head =~= written.stable_head);
+            self.same_bytes_keep(written, synced);
         }
-        if self.disk.write_head(head.as_slice(), Ghost(allowed)).is_err() {
+        Ok(())
+    }
+
+    /// Points a new head at a log that `park` wrote, and takes `image`,
+    /// the replay of that log, as the tree.
+    fn turn(
+        &mut self,
+        image: Image,
+        len: u64,
+        log: Hasher,
+        Ghost(ops): Ghost<Seq<SpecStoredOp>>,
+        Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
+    ) -> (done: Result<(), StoreError>)
+        requires
+            old(self).inv(),
+            !old(self).failed,
+            !old(self).flying,
+            old(self).disk.model().quiet(),
+            old(self).head.seq < u64::MAX - 1,
+            image.inv(ops, old(self).disk.model().body),
+            image.layout() == old(self).layout,
+            image.tree(old(self).disk.model().body) == old(self)@,
+            len <= old(self).layout.room,
+            log.fed() == log_in(old(self).disk.model().body, (1 - old(self).head.half) as u64, len),
+            log.fed() == enc_log(ops),
+            all_encodable(ops),
+            forall|c: Crashed|
+                (recovered(c) == Some(old(self).durable()) || (recovered(c) matches Some(history)
+                    && replay(history) == Some(old(self)@))) ==> #[trigger] allowed(c),
+        ensures
+            final(self).inv(),
+            match done {
+                Ok(()) => {
+                    &&& !final(self).failed()
+                    &&& final(self).idle()
+                    &&& final(self)@ == old(self)@
+                    &&& replay(final(self).durable()) == Some(final(self)@)
+                    &&& final(self).flushing() == Seq::<SpecOp>::empty()
+                    &&& final(self).pending() == Seq::<SpecOp>::empty()
+                },
+                Err(_) => final(self).failed(),
+            },
+    {
+        let other = 1 - self.head.half;
+        let next = Head {
+            seq: self.head.seq + 1,
+            half: other,
+            len,
+            safe: len,
+            log: log.digest(),
+            data: Hasher::new().digest(),
+        };
+        let bytes = put_head(&next);
+        let ghost quiet = self.disk.model();
+        let ghost body = quiet.body;
+        let ghost none = Seq::<SpecStoredOp>::empty();
+        let ghost moved = quiet.write_head(1 - self.slot, bytes@);
+        let ghost at = self.layout.log_at(other);
+        proof {
+            dec_head_inverts_enc(next);
+            dec_log_inverts_enc(ops);
+            dec_log_inverts_enc(none);
+            self.image.tree_is_replay(self.all(), body);
+            image.tree_is_replay(ops, body);
+            assert(tail_in(body, other, len, len) =~= enc_log(none));
+            assert(batch_data(none, body) =~= Seq::<u8>::empty());
+            assert(ops + none =~= ops);
+            quiet.quiet_bytes_are_held(at, len as int);
+            assert forall|i: int| 0 <= i < ops.len() && extent(#[trigger] ops[i]).len > 0 implies quiet.holds(
+                extent(ops[i]).addr as int,
+                extent(ops[i]).of(body),
+            ) by {
+                quiet.quiet_bytes_are_held(extent(ops[i]).addr as int, extent(ops[i]).len as int);
+            }
+            assert(settled(moved, self.slot, self.head, self.base@, self.last@));
+            assert(proposed(moved, self.slot, self.head, next, ops, none));
+            assert forall|c: Crashed| moved.may_crash_to(c) implies #[trigger] allowed(c) by {
+                crash_keeps_or_takes(moved, c, self.slot, self.head, self.base@, self.last@, Some((next, ops, none)));
+            }
+        }
+        if self.disk.write_head(1 - self.slot, bytes.as_slice(), Ghost(allowed)).is_err() {
             self.failed = true;
             return Err(StoreError::Io);
         }
@@ -1303,17 +1902,21 @@ impl<D: Disk> Store<D> {
             return Err(StoreError::Io);
         }
         self.image = image;
-        self.half = other;
-        self.len = len;
-        self.sum = sum;
+        self.head = next;
+        self.slot = 1 - self.slot;
+        self.log = log;
         self.pend.clear();
+        self.data = Hasher::new();
         proof {
-            self.durable@ = ops;
-            self.pending@ = Seq::empty();
+            self.base@ = ops;
+            self.last@ = none;
+            self.pending@ = none;
+            assert(self.kept() =~= ops);
             assert(self.all() =~= ops);
             assert(self.flushing() =~= Seq::<SpecOp>::empty());
             assert(self.pending() =~= Seq::<SpecOp>::empty());
-            self.image.tree_is_replay(ops, body);
+            assert(tail_in(body, other, len, len) =~= Seq::<u8>::empty());
+            assert(settled(self.disk.model(), self.slot, self.head, ops, none));
         }
         Ok(())
     }
@@ -1341,6 +1944,7 @@ impl<D: Disk> Store<D> {
         }
     }
 
+
     pub fn format(disk: D) -> (store: Result<Store<D>, StoreError>)
         ensures
             store matches Ok(store) ==> {
@@ -1352,6 +1956,22 @@ impl<D: Disk> Store<D> {
             },
     {
         Self::format_within(disk, Ghost(|c: Crashed| true))
+    }
+
+    /// `recover_within` under the tightest contract.
+    pub fn recover(disk: D) -> (store: Result<Store<D>, StoreError>)
+        ensures
+            store matches Ok(store) ==> {
+                &&& store.inv()
+                &&& !store.failed()
+                &&& recovered(Crashed { head: disk.model().head, body: disk.model().body }) == Some(
+                    store.durable(),
+                )
+                &&& store.pending() == Seq::<SpecOp>::empty()
+            },
+    {
+        let ghost found = recovered(Crashed { head: disk.model().head, body: disk.model().body });
+        Self::recover_within(disk, Ghost(|c: Crashed| recovered(c) == found))
     }
 
     /// `write_run_within` under the tightest contract.
@@ -1379,21 +1999,13 @@ impl<D: Disk> Store<D> {
         ensures
             final(self).inv(),
     {
-        let ghost (durable, flushing) = (self.durable(), self.flushing());
-        self.seal_within(Ghost(|c: Crashed| recovered(c) == Some(durable) || recovered(c) == Some(durable + flushing)))
-    }
-
-    /// `publish_within` under the tightest contract.
-    pub fn publish(&mut self, flushed: Flushed) -> (ticket: Result<Option<Ticket>, StoreError>)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-    {
-        let ghost (durable, flushing) = (self.durable(), self.flushing());
-        self.publish_within(
-            flushed,
-            Ghost(|c: Crashed| recovered(c) == Some(durable) || recovered(c) == Some(durable + flushing)),
+        let ghost (durable, flushing, pending) = (self.durable(), self.flushing(), self.pending());
+        self.seal_within(
+            Ghost(
+                |c: Crashed|
+                    recovered(c) == Some(durable) || recovered(c) == Some(durable + flushing) || recovered(c)
+                        == Some(durable + flushing + pending),
+            ),
         )
     }
 
@@ -1459,9 +2071,10 @@ impl<D: Disk> Store<D> {
         }
     }
 
+
     /// Bytes of log on the device.
     pub fn committed(&self) -> u64 {
-        self.len
+        self.head.len
     }
 
     pub fn data_blocks(&self) -> u64 {
@@ -1495,63 +2108,150 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// What is held before a flush ends is held after it.
-    proof fn flush_keeps_held(&self)
+
+    /// The invariant moves from device state `d` to `w` when everything it
+    /// reads off the device is the same in both.
+    proof fn same_bytes_keep(&self, d: DiskView, w: DiskView)
         requires
-            self.inv(),
-            !self.failed,
-            self.waiting,
+            self.inv_on(d),
+            w.wf(),
+            w.body.len() == d.body.len(),
+            w.head == d.head,
+            w.stable_head == d.stable_head,
+            self.image.inv(self.all(), w.body),
+            forall|i: int|
+                0 <= i < self.all().len() ==> extent(#[trigger] self.all()[i]).of(w.body) == extent(self.all()[i]).of(
+                    d.body,
+                ),
+            log_in(w.body, self.head.half, self.reach()) == log_in(d.body, self.head.half, self.reach()),
+            w.holds(self.layout.log_at(self.head.half), log_in(d.body, self.head.half, self.head.len)),
+            held(w, self.kept()),
+            self.waiting == w.late is Some,
+            self.flying ==> (w.late matches Some(late) ==> Self::clear(late, self.layout, self.flushing@)),
         ensures
-            ({
-                let d = self.disk.model();
-                let e = d.flush_end();
-                &&& e.body == d.body
-                &&& e.heads == set![d.head]
-                &&& e.holds(self.layout.log_at(self.half), log_in(d.body, self.half, self.len))
-                &&& Self::held(e, self.durable@)
-            }),
+            self.inv_on(w),
+            resolve_all(self.kept(), w.body) == resolve_all(self.kept(), d.body),
+            resolve_all(self.flushing@, w.body) == resolve_all(self.flushing@, d.body),
+            resolve_all(self.pending@, w.body) == resolve_all(self.pending@, d.body),
     {
-        let d = self.disk.model();
-        d.held_bytes_survive_flush(self.layout.log_at(self.half), log_in(d.body, self.half, self.len));
-        assert forall|i: int|
-            0 <= i < self.durable@.len() && extent(#[trigger] self.durable@[i]).len > 0 implies d.flush_end().holds(
-            extent(self.durable@[i]).addr as int,
-            extent(self.durable@[i]).of(d.body),
+        let all = self.all();
+        let (kept, last, flushing, pending) = (self.kept(), self.last@, self.flushing@, self.pending@);
+        let half = self.head.half;
+        let (safe, len, reach) = (self.head.safe, self.head.len, self.reach());
+        let (was, now) = (log_in(d.body, half, reach), log_in(w.body, half, reach));
+        assert forall|i: int| 0 <= i < kept.len() implies extent(#[trigger] kept[i]).of(w.body) == extent(kept[i]).of(
+            d.body,
         ) by {
-            d.held_bytes_survive_flush(extent(self.durable@[i]).addr as int, extent(self.durable@[i]).of(d.body));
+            assert(kept[i] == all[i]);
+        }
+        assert forall|i: int| 0 <= i < last.len() implies extent(#[trigger] last[i]).of(w.body) == extent(last[i]).of(
+            d.body,
+        ) by {
+            assert(last[i] == all[self.base@.len() + i]);
+        }
+        assert forall|i: int| 0 <= i < flushing.len() implies extent(#[trigger] flushing[i]).of(w.body) == extent(
+            flushing[i],
+        ).of(d.body) by {
+            assert(flushing[i] == all[kept.len() + i]);
+        }
+        assert forall|i: int| 0 <= i < pending.len() implies extent(#[trigger] pending[i]).of(w.body) == extent(
+            pending[i],
+        ).of(d.body) by {
+            assert(pending[i] == all[kept.len() + flushing.len() + i]);
+        }
+        same_extents_same_batch(kept, w.body, d.body);
+        same_extents_same_batch(last, w.body, d.body);
+        same_extents_same_batch(flushing, w.body, d.body);
+        same_extents_same_batch(pending, w.body, d.body);
+        assert(log_in(w.body, half, len) =~= now.subrange(0, len as int));
+        assert(log_in(d.body, half, len) =~= was.subrange(0, len as int));
+        assert(log_in(w.body, half, safe) =~= now.subrange(0, safe as int));
+        assert(log_in(d.body, half, safe) =~= was.subrange(0, safe as int));
+        assert(tail_in(w.body, half, safe, len) =~= now.subrange(safe as int, len as int));
+        assert(tail_in(d.body, half, safe, len) =~= was.subrange(safe as int, len as int));
+        assert(tail_in(w.body, half, len, reach) =~= now.subrange(len as int, reach as int));
+        assert(tail_in(d.body, half, len, reach) =~= was.subrange(len as int, reach as int));
+        assert(settled(w, self.slot, self.head, self.base@, self.last@));
+    }
+
+    /// Every extent of `ops` reads the same after a write that misses the
+    /// marked bytes.
+    proof fn write_misses(d: DiskView, image: Image, ops: Seq<SpecStoredOp>, at: int, data: Seq<u8>)
+        requires
+            image.inv(ops, d.body),
+            0 <= at,
+            at + data.len() <= d.body.len(),
+            forall|a: int| at <= a < at + data.len() ==> !image.marked(a),
+        ensures
+            forall|i: int|
+                0 <= i < ops.len() ==> extent(#[trigger] ops[i]).of(d.write(at, data).body) == extent(ops[i]).of(
+                    d.body,
+                ),
+    {
+        let w = d.write(at, data);
+        image.tree_is_replay(ops, d.body);
+        assert forall|i: int| 0 <= i < ops.len() implies extent(#[trigger] ops[i]).of(w.body) == extent(ops[i]).of(
+            d.body,
+        ) by {
+            let e = extent(ops[i]);
+            assert forall|a: int| e.addr <= a < e.addr + e.len implies w.body[a] == d.body[a] by {
+                assert(image.allowed()(a));
+            }
+            assert(e.of(w.body) =~= e.of(d.body));
         }
     }
 
-    /// After a sync from device state `d`, the log and every extent the
-    /// durable and in-flight histories refer to are held.
-    proof fn sync_keeps_held(&self, d: DiskView)
+    /// A write below the data region that misses the committed log leaves
+    /// the invariant standing and every history reading as before.
+    proof fn log_write_keeps_inv(&self, at: int, data: Seq<u8>)
         requires
             !self.failed,
-            self.inv_on(d),
+            self.inv(),
+            !self.flying,
+            0 <= at,
+            at + data.len() <= self.layout.data_at,
+            ({
+                let log = self.layout.log_at(self.head.half);
+                at + data.len() <= log || log + self.head.len <= at
+            }),
         ensures
             ({
-                let s = d.sync();
-                let at = self.layout.log_at(self.half);
-                &&& s.holds(at, log_in(d.body, self.half, self.len))
-                &&& s.holds(at, log_in(d.body, self.half, self.reach()))
-                &&& Self::held(s, self.durable@)
-                &&& Self::held(s, self.durable@ + self.flushing@)
+                let d = self.disk.model();
+                let w = d.write(at, data);
+                &&& self.inv_on(w)
+                &&& w.body.len() == d.body.len()
+                &&& self.image.tree(w.body) == self.image.tree(d.body)
+                &&& resolve_all(self.kept(), w.body) == resolve_all(self.kept(), d.body)
+                &&& resolve_all(self.flushing@, w.body) == resolve_all(self.flushing@, d.body)
+                &&& resolve_all(self.pending@, w.body) == resolve_all(self.pending@, d.body)
             }),
     {
-        let all = self.all();
-        let both = self.durable@ + self.flushing@;
-        self.image.tree_is_replay(all, d.body);
-        Self::sync_holds_all(d, self.image, all);
-        d.synced_bytes_are_held(self.layout.log_at(self.half), self.len as int);
-        d.synced_bytes_are_held(self.layout.log_at(self.half), self.reach() as int);
-        assert forall|i: int| 0 <= i < both.len() implies both[i] == all[i] by {}
-        assert forall|i: int| 0 <= i < self.durable@.len() implies self.durable@[i] == all[i] by {}
+        let d = self.disk.model();
+        let w = d.write(at, data);
+        let (kept, rest) = (self.kept(), self.flushing@ + self.pending@);
+        let log = log_in(d.body, self.head.half, self.head.len);
+        assert(self.all() =~= kept + rest);
+        self.image.tree_is_replay(self.all(), d.body);
+        Self::log_write_keeps(d, self.image, kept, rest, self.layout, at, data);
+        assert forall|a: int| at <= a < at + data.len() implies !self.image.marked(a) by {
+            if self.image.marked(a) {
+                assert(self.layout.in_data(a));
+            }
+        }
+        Self::write_misses(d, self.image, self.all(), at, data);
+        d.held_bytes_survive_write(self.layout.log_at(self.head.half), log, at, data);
+        w.held_bytes_read_back(self.layout.log_at(self.head.half), log);
+        assert forall|i: int| 0 <= i < kept.len() implies extent(#[trigger] kept[i]).of(w.body) == extent(kept[i]).of(
+            d.body,
+        ) by {
+            assert(kept[i] == self.all()[i]);
+        }
+        self.same_bytes_keep(d, w);
     }
 
     /// A data write to blocks that were free leaves the invariant standing
-    /// and every history reading as before. Any crash of the device after
-    /// it recovers the durable history, alone or with the batch in flight.
-    /// `before` is the image before the blocks were taken.
+    /// and every history reading as before. `before` is the image before
+    /// the blocks were taken.
     proof fn data_write_keeps_flight(&self, before: Image, at: int, data: Seq<u8>)
         requires
             !self.failed,
@@ -1570,73 +2270,49 @@ impl<D: Disk> Store<D> {
                 let w = d.write(at, data);
                 &&& self.inv_on(w)
                 &&& self.image.tree(w.body) == self.image.tree(d.body)
-                &&& resolve_all(self.durable@, w.body) == resolve_all(self.durable@, d.body)
+                &&& resolve_all(self.kept(), w.body) == resolve_all(self.kept(), d.body)
                 &&& resolve_all(self.flushing@, w.body) == resolve_all(self.flushing@, d.body)
                 &&& resolve_all(self.pending@, w.body) == resolve_all(self.pending@, d.body)
                 &&& forall|c: Crashed|
-                    w.may_crash_to(c) ==> recovered(c) == Some(resolve_all(self.durable@, d.body)) || #[trigger] recovered(c)
-                        == Some(resolve_all(self.durable@ + self.flushing@, d.body))
+                    w.may_crash_to(c) ==> recovered(c) == Some(resolve_all(self.kept(), d.body)) || #[trigger] recovered(c)
+                        == Some(resolve_all(self.kept() + self.flushing@, d.body))
             }),
     {
         let d = self.disk.model();
         let w = d.write(at, data);
-        let (durable, flushing, pending) = (self.durable@, self.flushing@, self.pending@);
-        let rest = flushing + pending;
-        let both = durable + flushing;
-        let log_at = self.layout.log_at(self.half);
-        let reach = self.reach();
-        assert(self.all() =~= durable + rest);
-        assert(self.all() =~= both + pending);
+        let (kept, flushing) = (self.kept(), self.flushing@);
+        let rest = flushing + self.pending@;
+        let half = self.head.half;
+        assert(self.all() =~= kept + rest);
         before.tree_is_replay(self.all(), d.body);
-        Self::data_write_keeps(d, before, self.image, durable, rest, self.layout, self.half, self.len, at, data);
-        assert(resolve_all(flushing, w.body) =~= resolve_all(flushing, d.body)) by {
-            assert(resolve_all(rest, w.body).subrange(0, flushing.len() as int) =~= resolve_all(flushing, w.body));
-            assert(resolve_all(rest, d.body).subrange(0, flushing.len() as int) =~= resolve_all(flushing, d.body));
-        }
-        assert(resolve_all(pending, w.body) =~= resolve_all(pending, d.body)) by {
-            assert(resolve_all(rest, w.body).skip(flushing.len() as int) =~= resolve_all(pending, w.body));
-            assert(resolve_all(rest, d.body).skip(flushing.len() as int) =~= resolve_all(pending, d.body));
-        }
-        assert(log_in(w.body, self.half, reach) =~= log_in(d.body, self.half, reach));
-        match self.stage {
-            Stage::Idle => {
-                assert forall|c: Crashed| w.may_crash_to(c) implies recovered(c) == Some(resolve_all(durable, d.body)) by {
-                    held_history_recovers(w, c, d.body, self.half, self.len, durable);
-                }
-            },
-            Stage::Log => {
-                assert forall|c: Crashed| w.may_crash_to(c) implies recovered(c) == Some(resolve_all(durable, d.body)) by {
-                    held_history_recovers(w, c, d.body, self.half, self.len, durable);
-                }
-                if let Some(late) = d.late {
-                    let run = set_int_range(at, at + data.len());
-                    range_set_properties::<int>(at, at + data.len());
-                    assert forall|i: int| 0 <= i < flushing.len() implies late.union(run).disjoint(
-                        set_int_range(
-                            extent(#[trigger] flushing[i]).addr as int,
-                            extent(flushing[i]).addr + extent(flushing[i]).len,
-                        ),
-                    ) by {
-                        let e = extent(flushing[i]);
-                        range_set_properties::<int>(e.addr as int, e.addr + e.len);
-                        assert(flushing[i] == self.all()[durable.len() + i]);
-                        assert forall|a: int| e.addr <= a < e.addr + e.len implies !run.contains(a) by {
-                            assert(before.allowed()(a));
-                        }
+        Self::data_write_keeps(d, before, self.image, kept, rest, self.layout, half, self.head.len, at, data);
+        Self::write_misses(d, before, self.all(), at, data);
+        assert(log_in(w.body, half, self.reach()) =~= log_in(d.body, half, self.reach()));
+        if let Some(late) = d.late {
+            if self.flying {
+                let run = set_int_range(at, at + data.len());
+                range_set_properties::<int>(at, at + data.len());
+                assert forall|i: int| 0 <= i < flushing.len() implies late.union(run).disjoint(
+                    set_int_range(
+                        extent(#[trigger] flushing[i]).addr as int,
+                        extent(flushing[i]).addr + extent(flushing[i]).len,
+                    ),
+                ) by {
+                    let e = extent(flushing[i]);
+                    range_set_properties::<int>(e.addr as int, e.addr + e.len);
+                    assert(flushing[i] == self.all()[kept.len() + i]);
+                    assert forall|a: int| e.addr <= a < e.addr + e.len implies !run.contains(a) by {
+                        assert(before.allowed()(a));
                     }
                 }
-            },
-            Stage::Head => {
-                Self::data_write_keeps(d, before, self.image, both, pending, self.layout, self.half, reach, at, data);
-                assert forall|c: Crashed| w.may_crash_to(c) implies recovered(c) == Some(resolve_all(durable, d.body))
-                    || #[trigger] recovered(c) == Some(resolve_all(both, d.body)) by {
-                    if c.head == d.head {
-                        held_history_recovers(w, c, d.body, self.half, reach, both);
-                    } else {
-                        held_history_recovers(w, c, d.body, self.half, self.len, durable);
-                    }
-                }
-            },
+            }
+        }
+        self.same_bytes_keep(d, w);
+        assert(resolve_all(kept + flushing, w.body) =~= resolve_all(kept, w.body) + resolve_all(flushing, w.body));
+        assert(resolve_all(kept + flushing, d.body) =~= resolve_all(kept, d.body) + resolve_all(flushing, d.body));
+        assert forall|c: Crashed| w.may_crash_to(c) implies recovered(c) == Some(resolve_all(kept, d.body))
+            || #[trigger] recovered(c) == Some(resolve_all(kept + flushing, d.body)) by {
+            self.crash_on(w, c);
         }
     }
 
@@ -1654,7 +2330,7 @@ impl<D: Disk> Store<D> {
         requires
             image.inv(durable + pending, d.body),
             image.layout() == layout,
-            Self::held(d, durable),
+            held(d, durable),
             0 <= at,
             at + data.len() <= layout.data_at,
         ensures
@@ -1704,7 +2380,7 @@ impl<D: Disk> Store<D> {
         requires
             image.inv(ops, d.body),
         ensures
-            Self::held(d.sync(), ops),
+            held(d.sync(), ops),
     {
         image.tree_is_replay(ops, d.body);
         assert forall|i: int| 0 <= i < ops.len() && extent(#[trigger] ops[i]).len > 0 implies d.sync().holds(
@@ -1740,7 +2416,7 @@ impl<D: Disk> Store<D> {
             half <= 1,
             len <= layout.room,
             d.holds(layout.log_at(half), log_in(d.body, half, len)),
-            Self::held(d, durable),
+            held(d, durable),
             0 <= at,
             at + data.len() <= d.body.len(),
             data.len() > 0,
@@ -1756,7 +2432,7 @@ impl<D: Disk> Store<D> {
                 &&& resolve_all(pending, w.body) == resolve_all(pending, d.body)
                 &&& log_in(w.body, half, len) == log_in(d.body, half, len)
                 &&& w.holds(layout.log_at(half), log_in(d.body, half, len))
-                &&& Self::held(w, durable)
+                &&& held(w, durable)
                 &&& forall|i: int|
                     0 <= i < durable.len() ==> extent(#[trigger] durable[i]).within(d.body.len()) && (extent(
                         durable[i],
@@ -1801,5 +2477,6 @@ impl<D: Disk> Store<D> {
         }
     }
 }
+
 
 } // verus!

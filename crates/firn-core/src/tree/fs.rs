@@ -5,7 +5,7 @@ use crate::model::{self, apply_preserves_wf, init, init_wf, wf};
 use crate::model::{Error, Ino, Link, Meta, Op, Tree, FILE_MAX, NAME_MAX, ROOT};
 use std::collections::BTreeMap;
 use vstd::prelude::*;
-use vstd::slice::slice_to_vec;
+use vstd::slice::{slice_subrange, slice_to_vec};
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::btree::btree_map_inv;
 
@@ -393,6 +393,57 @@ impl Fs {
         }
         self.take(ino);
         Ok(())
+    }
+
+    pub fn get(&self, ino: Ino) -> (node: Option<&Node>)
+        requires
+            self.inv(),
+        ensures
+            match node {
+                Some(node) => self@.contains_key(ino) && node@ == self@[ino],
+                None => !self@.contains_key(ino),
+            },
+    {
+        self.peek(ino)
+    }
+
+    pub fn lookup(&self, dir: Ino, name: &[u8]) -> (found: Result<Ino, Error>)
+        requires
+            self.inv(),
+        ensures
+            found == model::lookup(self@, Link { dir, name: name@ }),
+    {
+        self.dir_at(dir)?.get(name).ok_or(Error::NotFound)
+    }
+
+    pub fn read(&self, ino: Ino, off: u64, len: usize) -> (data: Result<&[u8], Error>)
+        requires
+            self.inv(),
+        ensures
+            match data {
+                Ok(data) => model::read(self@, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(data@),
+                Err(e) => model::read(self@, ino, off as nat, len as nat) == Err::<Seq<u8>, Error>(e),
+            },
+    {
+        match self.peek(ino) {
+            None => Err(Error::NotFound),
+            Some(node) => match &node.body {
+                Body::Dir(_) => Err(Error::IsDir),
+                Body::File(data) => {
+                    let start = if off < data.len() as u64 {
+                        off as usize
+                    } else {
+                        data.len()
+                    };
+                    let end = if len < data.len() - start {
+                        start + len
+                    } else {
+                        data.len()
+                    };
+                    Ok(slice_subrange(data.as_slice(), start, end))
+                },
+            },
+        }
     }
 
     pub fn len(&self) -> (len: usize)

@@ -6,3 +6,7 @@ members = ["crates/firn-core", "crates/firnfs"]
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/firnfs/firnfs"
+
+# The crash test replays each workload once per device call.
+[profile.test]
+opt-level = 3

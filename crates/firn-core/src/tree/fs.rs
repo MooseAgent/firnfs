@@ -1,5 +1,5 @@
 use super::names::Names;
-use super::node::{Body, Node};
+use super::node::{copy, same, Body, Node};
 use crate::model::{Error, Ino, Link, Meta, Op, Tree, FILE_MAX, NAME_MAX, ROOT};
 #[cfg(verus_keep_ghost)]
 use crate::model::{self, apply_preserves_wf, init, init_wf, wf};
@@ -39,22 +39,6 @@ fn valid_name(name: &Vec<u8>) -> (valid: bool)
         valid == model::valid_name(name@),
 {
     0 < name.len() && name.len() <= NAME_MAX
-}
-
-fn same(a: &Link<Vec<u8>>, b: &Link<Vec<u8>>) -> (eq: bool)
-    ensures
-        eq == (a@ == b@),
-{
-    let eq = a.dir == b.dir && a.name == b.name;
-    assert(eq ==> a@.name =~= b@.name);
-    eq
-}
-
-fn copy(link: &Link<Vec<u8>>) -> (out: Link<Vec<u8>>)
-    ensures
-        out@ == link@,
-{
-    Link { dir: link.dir, name: slice_to_vec(link.name.as_slice()) }
 }
 
 impl Fs {
@@ -403,6 +387,77 @@ impl Fs {
         }
         self.take(ino);
         Ok(())
+    }
+
+    pub fn len(&self) -> (len: usize)
+        requires
+            self.inv(),
+        ensures
+            len == self@.dom().len(),
+    {
+        assert(self@.dom() =~= self.nodes@.dom());
+        self.nodes.len()
+    }
+
+    /// Whether two trees are equal, given a superset of `other`'s inodes.
+    /// `false` may be a false negative only if `candidates` repeats nothing
+    /// and still misses; it is never a false positive.
+    pub fn equals(&self, other: &Fs, candidates: &Vec<Ino>) -> (eq: bool)
+        requires
+            self.inv(),
+            other.inv(),
+            forall|i: Ino| #[trigger] other@.contains_key(i) ==> i == ROOT || candidates@.contains(i),
+        ensures
+            eq ==> self@ == other@,
+    {
+        if self.len() != other.len() || !self.agrees_at(other, ROOT) {
+            return false;
+        }
+        let mut n = 0;
+        while n < candidates.len()
+            invariant
+                n <= candidates.len(),
+                self.sound(),
+                other.sound(),
+                forall|k: int| 0 <= k < n ==> Self::agree(self@, other@, #[trigger] candidates@[k]),
+            decreases candidates.len() - n,
+        {
+            if !self.agrees_at(other, candidates[n]) {
+                return false;
+            }
+            n += 1;
+        }
+        proof {
+            assert forall|i: Ino| other@.contains_key(i) implies Self::agree(self@, other@, i) by {
+                if i != ROOT {
+                    assert(candidates@.contains(i));
+                    let k = choose|k: int| 0 <= k < candidates@.len() && candidates@[k] == i;
+                    assert(Self::agree(self@, other@, candidates@[k]));
+                }
+            }
+            assert(other@.dom().subset_of(self@.dom()));
+            vstd::set_lib::lemma_subset_equality(other@.dom(), self@.dom());
+            assert(self@ =~= other@);
+        }
+        true
+    }
+
+    spec fn agree(a: Tree, b: Tree, ino: Ino) -> bool {
+        b.contains_key(ino) ==> a.contains_key(ino) && a[ino] == b[ino]
+    }
+
+    fn agrees_at(&self, other: &Fs, ino: Ino) -> (yes: bool)
+        requires
+            self.sound(),
+            other.sound(),
+        ensures
+            yes == Self::agree(self@, other@, ino),
+    {
+        match (self.peek(ino), other.peek(ino)) {
+            (_, None) => true,
+            (Some(mine), Some(theirs)) => mine.same(theirs),
+            (None, Some(_)) => false,
+        }
     }
 
     pub fn apply(&mut self, op: &Op<Vec<u8>>) -> (done: Result<(), Error>)

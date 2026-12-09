@@ -58,6 +58,14 @@ impl Names {
     }
 
     #[verifier::external_body]
+    pub fn same(&self, other: &Names) -> (eq: bool)
+        ensures
+            eq == (self@ == other@),
+    {
+        self.map == other.map
+    }
+
+    #[verifier::external_body]
     pub fn is_empty(&self) -> (empty: bool)
         ensures
             empty == self@.dom().is_empty(),

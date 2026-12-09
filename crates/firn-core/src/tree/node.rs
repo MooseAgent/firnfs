@@ -4,6 +4,7 @@ use crate::model::{self, Ino, Link, Meta};
 #[cfg(verus_keep_ghost)]
 use crate::model::{with_data, with_names};
 use vstd::prelude::*;
+use vstd::slice::slice_to_vec;
 
 verus! {
 
@@ -36,6 +37,22 @@ impl View for Node {
     }
 }
 
+pub fn same(a: &Link<Vec<u8>>, b: &Link<Vec<u8>>) -> (eq: bool)
+    ensures
+        eq == (a@ == b@),
+{
+    let eq = a.dir == b.dir && a.name == b.name;
+    assert(eq ==> a@.name =~= b@.name);
+    eq
+}
+
+pub fn copy(link: &Link<Vec<u8>>) -> (out: Link<Vec<u8>>)
+    ensures
+        out@ == link@,
+{
+    Link { dir: link.dir, name: slice_to_vec(link.name.as_slice()) }
+}
+
 impl Node {
     pub fn is_dir(&self) -> (dir: bool)
         ensures
@@ -45,6 +62,29 @@ impl Node {
             Body::Dir(_) => true,
             Body::File(_) => false,
         }
+    }
+
+    pub fn same(&self, other: &Node) -> (eq: bool)
+        ensures
+            eq == (self@ == other@),
+    {
+        let meta = self.meta.mode == other.meta.mode && self.meta.uid == other.meta.uid
+            && self.meta.gid == other.meta.gid && self.meta.mtime == other.meta.mtime;
+        let link = match (&self.link, &other.link) {
+            (Some(a), Some(b)) => same(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let body = match (&self.body, &other.body) {
+            (Body::File(a), Body::File(b)) => {
+                let eq = a == b;
+                assert(eq ==> a@ =~= b@);
+                eq
+            },
+            (Body::Dir(a), Body::Dir(b)) => a.same(b),
+            _ => false,
+        };
+        meta && link && body
     }
 
     pub fn has_no_names(&self) -> (none: bool)

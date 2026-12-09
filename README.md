@@ -24,7 +24,7 @@ Stated against the model: the durable state is always a prefix of the operation 
 - A data write never changes the durable tree or the current one. It only touches blocks the allocator had free, and no file refers to a free block (`store/marks.rs`, `store/image.rs`).
 - Commit is atomic under crashes, and operations may run while it flushes. A commit goes in two steps (`seal` and `settle` in `store/store.rs`), and the store is free between them. Every device write, by the commit or by an operation running beside it, carries a proof that each state a crash could leave recovers to the durable history, alone or with the whole batch in flight.
 - Checkpoint is atomic under crashes and keeps the tree. Each state a crash could leave recovers to the old history or to a history whose replay is the current tree (`Store::checkpoint_within`).
-- Recovery returns the history of the newest head the device bears out: the log has the digest the head names, and so does the data of the batch that head committed. After any crash that is the durable history, alone or with the whole batch in flight. The tree recovery builds is the replay of that history.
+- Recovery returns the history of the newest head the device bears out: the log has the digest the head names, and so does the data that head vouches for. Data a head does not vouch for was durable before the head was written. After any crash that is the durable history, alone or with the whole batch in flight. The tree recovery builds is the replay of that history.
 - `lookup` and `read` return what the model says, with `read` fetching the bytes from the device (`model/query.rs`, `tree/fs.rs`, `store/store.rs`).
 
 ## What is trusted
@@ -42,7 +42,7 @@ Stated against the model: the durable state is always a prefix of the operation 
 - Unaligned writes. The model accepts only block-aligned writes. The shell reads the edge blocks and writes whole blocks, and that step has no proof. The end-to-end test compares it with Linux.
 - Linearizability. One reader-writer lock orders everything: changes run alone, reads share. The lock and that split are trusted.
 - Progress and timing. The model lets any mutation fail with `ENOSPC`.
-- Detection of damage that is not a crash. The model has no bit rot. In practice the digests catch damage to a head, to the log, and to the data of the newest commit. Damage to the newest commit looks like a crash that tore it, so recovery falls back to the commit before it. Damage to anything older in the log is reported. Data blocks of older commits are not checked.
+- Detection of damage that is not a crash. The model has no bit rot. In practice the digests catch damage to a head, to the log, and to the hashed data of the newest commit. Damage to the newest commit looks like a crash that tore it, so recovery falls back to the commit before it. Damage to anything older in the log is reported. Data blocks of older commits are not checked.
 - The checkpoint planner (`tree/plan.rs`). It does not need a proof: the store replays its output and compares the result with the real tree, so a wrong plan fails the checkpoint and changes nothing.
 
 ## Design
@@ -59,7 +59,8 @@ log half 0 | log half 1 | data blocks (4096 bytes each)
 - Nothing is overwritten in place. Overwriting a block allocates a new one. Blocks are freed only at a checkpoint, so every block the durable history refers to stays intact until the head has moved past that history.
 - Each successful operation is appended, encoded, to a pending buffer.
 - A commit appends the pending buffer to the log, writes a head, and flushes once. The head names the log's length, the BLAKE3 digest of the log, and the digest of the data the batch wrote. There are two head slots, and a commit writes the one that does not hold the newest head.
-- A crash can leave the new head with only part of its batch. Recovery takes the newest head whose digests match the device and otherwise the other head, whose batch an earlier flush made durable. So one flush is enough: the digests tell a whole batch from a torn one.
+- A crash can leave the new head with only part of its batch. Recovery takes the newest head whose digests match the device and otherwise the other head, whose batch an earlier flush made durable. So one flush is enough: the digests tell a whole batch from a torn one. That is all a digest is used for. It makes nothing durable and it is not a defence against a failing medium.
+- A digest costs time per byte, and the alternative, waiting for a flush before writing the head, costs time per commit. So a batch hashes at most 128 KiB of data, about what one core hashes during a device round trip. A write beyond that is not hashed. It rides the next flush, and the commit after that flush takes it with no digest, because its data is already durable. A large write followed by `fsync` therefore takes two flushes and no hashing, and a small one takes one flush and a short hash.
 - The flush runs outside the store. Operations go on meanwhile and collect in the next batch. Their data lands only in free blocks, so it cannot disturb the batch being flushed.
 - Recovery replays the log. It reads file data only for the newest batch, to check its digest.
 - A checkpoint keeps the log short and frees blocks. The head says which log half is live. A checkpoint writes a fresh log that rebuilds the current tree into the idle half, flushes it, writes a head that names it, flushes again, and then treats every block the new log does not name as free. It runs at mount, when the log has doubled since the last checkpoint, and when the log or the data region is full.
@@ -81,7 +82,7 @@ Three kinds of device, by what a durable write costs. The figures are from publi
 
 Other figures the design leans on. A PCIe 5.0 drive takes 6 to 10 GB/s of sequential writes, which is more than one core hashes, so hashing has to spread over cores. A read costs several times a write on a local drive, so the write path should not read. Requests of 128 KiB and more make the per-request CPU cost vanish. Network volumes charge and throttle per request.
 
-One rule serves all three kinds: a commit is one wave of writes that do not wait for each other, then at most one flush. The digests in the head are what allow that, since no write has to land before another.
+One rule serves all three kinds: a commit is one wave of writes that do not wait for each other, then at most one flush. The digests in the head are what allow that, since no write has to land before another. Where hashing would cost more than a second wave, the commit takes the second wave.
 
 ## Model
 
@@ -165,9 +166,9 @@ The store alone, without FUSE (`cargo run --release --example bench -- <scratch 
 | --- | --- |
 | Append 128 KiB blocks, commit every 8 MiB | 1,290 to 1,390 MiB/s |
 | Create 100,000 empty files, one commit | 1.12 to 1.17 M files/s |
-| Write 4 KiB into each, one commit | 188,000 to 202,000 files/s |
+| Write 4 KiB into each, one commit | 286,000 files/s |
 | Unlink and reap 50,000, one commit | 817,000 to 958,000 files/s |
-| One small operation, then commit | 17,100 to 20,600 commits/s |
+| One small operation, then commit | 17,100 to 21,800 commits/s |
 | Checkpoint 50,000 files | 0.11 to 0.13 s |
 | Recover them | 0.05 s |
 
@@ -175,12 +176,12 @@ Through the mount, against ext4 on the same disk, two runs for each transport:
 
 | Workload | `/dev/fuse` | io_uring | ext4 |
 | --- | --- | --- | --- |
-| Write 1 GiB sequentially, then `fsync` | 710 to 850 MiB/s | 650 to 860 MiB/s | 1,670 to 1,965 MiB/s |
+| Write 1 GiB sequentially, then `fsync` | 930 to 1,030 MiB/s | 1,110 to 1,200 MiB/s | 1,670 to 1,965 MiB/s |
 | Read it back from the page cache | 5,500 to 6,700 MiB/s | 5,300 to 5,600 MiB/s | 7,300 MiB/s |
 | Overwrite random 4 KiB blocks | 21,000 to 22,000 /s | 40,000 to 47,000 /s | 48,000 /s |
 | Create a 4 KiB file | 7,000 to 7,200 /s | 17,800 to 20,000 /s | 74,800 /s |
 | Open and read a 4 KiB file | 370,000 to 404,000 /s | 309,000 to 465,000 /s | 375,000 /s |
-| Append 512 bytes, then `fsync` | 6,100 to 6,200 /s | 7,300 to 9,500 /s | 12,500 to 15,000 /s |
+| Append 512 bytes, then `fsync` | 6,100 to 8,300 /s | 7,300 to 10,000 /s | 12,500 to 15,000 /s |
 | Unlink | 16,200 to 17,900 /s | 43,900 to 48,700 /s | 202,000 /s |
 | `stat` of a missing name (one round trip) | 32,000 /s | 217,000 /s | 638,000 /s |
 
@@ -194,9 +195,9 @@ The kernel's writeback cache is off by default. With `--writeback-cache` the ker
 
 This VM's disk is a virtio device on a filesystem mounted `nobarrier`, so no flush reaches the device and `fdatasync` only waits for the writes. One direct 4 KiB write takes 39 microseconds here, a read 38, a 128 KiB write 60, and `fdatasync` after a direct write 1. So the commit numbers measure round trips, not flushes. On a drive without power-loss protection the commit rate is the flush rate.
 
-A durable commit is one wave of writes and one flush. In one session the median `fsync` after a 512-byte append took 80 to 87 microseconds on firnfs and 71 to 72 on ext4; with two waves per commit it had been about 110 against 50. The write before it takes about 15 microseconds on firnfs and 2 on ext4, which is most of what is left of the gap in that row. Hashing is not a cost that shows: BLAKE3 ran at 3.6 GiB/s on 4 KiB inputs and 5.8 GiB/s on 1 MiB inputs on one core here.
+A durable commit is one wave of writes and one flush. In one session the median `fsync` after a 512-byte append took 80 to 87 microseconds on firnfs and 71 to 72 on ext4; with two waves per commit it had been about 110 against 50. The write before it takes about 15 microseconds on firnfs and 2 on ext4, which is most of what is left of the gap in that row. BLAKE3 on one core here runs at about 1 GiB/s on inputs under 1 KiB, 4.6 on 4 KiB and 8 on 64 KiB and up. Hashing every written byte held sequential writes over io_uring to between 650 and 860 MiB/s; with the 128 KiB budget per batch they run at the figure in the table.
 
-A sequential write now costs about 1.2 seconds of CPU per GiB in copies, against 0.25 for a plain file, and the device takes the same gigabyte in 0.24 seconds. So the copies, not the device or the commit, are what is left.
+A sequential write costs about 1.2 seconds of CPU per GiB in copies, against 0.25 for a plain file, and the device takes the same gigabyte in 0.24 seconds. So the copies, not the device or the commit, are what is left.
 
 This is not yet competitive with a mature in-kernel filesystem for metadata-heavy or write-heavy work. Closing the gap further needs fewer requests per operation, direct I/O to the device so data is not copied through the page cache twice, and an engine that does not serialize every request behind one lock.
 
@@ -225,7 +226,7 @@ Stronger than typical Linux filesystems:
 - A write that does not cover whole blocks reads the edge blocks first.
 - A write that fills the device part-way fails with `ENOSPC` and can leave its first part applied.
 - Each log half is 1/64 of the device, at least 1 MiB. The metadata of the tree has to fit in one half.
-- Damage to the newest commit, as opposed to a crash, is not reported: recovery returns the commit before it. File data of older commits is not checked at all.
+- Damage to the newest commit, as opposed to a crash, is not reported: recovery returns the commit before it. File data is checked only where the newest head vouches for it.
 - After the first I/O error the store stops writing to the device, and later mutations fail with `EIO`. A remount recovers the last commit.
 - Through FUSE, metadata operations are several times slower than an in-kernel filesystem. See [Performance](#performance).
 - Kernels that speak a FUSE protocol older than 7.36 are not supported.
@@ -234,7 +235,7 @@ Stronger than typical Linux filesystems:
 
 In priority order. Each item follows from [Hardware assumed](#hardware-assumed).
 
-1. Data writes outside the lock. A write leases free blocks under the lock, fills and hashes them without it, and records the operation under it. The device model gains leases, and the allocator tells lent blocks from used ones. The head's data digest becomes a digest of per-write digests, so hashing runs on the writer's core.
+1. Data writes outside the lock. A write leases free blocks under the lock, fills and hashes them without it, and records the operation under it. The device model gains leases, and the allocator tells lent blocks from used ones.
 2. Direct, asynchronous device I/O on a raw block device: data in chunks of 128 KiB, the log padded to 4 KiB, and a commit submitted as one wave. This removes the copy into the image's cache and the host filesystem from the path.
 3. The commit record at the end of the log write, in place of a separate head write. One request fewer per commit.
 4. Stored metadata and incremental checkpoints, so mount time and checkpoint cost follow what changed and the tree need not fit in one log half. This needs a design first.

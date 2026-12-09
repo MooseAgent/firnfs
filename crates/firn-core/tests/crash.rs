@@ -293,17 +293,36 @@ fn io(e: StoreError) {
     assert!(matches!(e, StoreError::Io), "{e:?}");
 }
 
-/// A commit in steps, with operations running during the flush. Returns
-/// whether anything was committed.
-fn pipeline(rng: &mut Rng, store: &mut Store<SimDisk>, next_ino: &mut Ino) -> Result<bool, ()> {
-    let Some(ticket) = store.seal().map_err(io)? else {
-        return Ok(false);
-    };
-    (0..rng.below(4))
-        .try_for_each(|_| step(rng, store, next_ino))
-        .map_err(io)?;
-    store.settle(ticket.wait()).map_err(io)?;
-    Ok(true)
+/// A commit in steps, as the shell does it, with operations running during
+/// each flush. A batch that leaves operations out takes a second round.
+///
+/// `trail` holds the trees a crash may recover: the durable one, then the
+/// tree at each seal since. Its last entry is the tree at this call.
+fn pipeline(
+    rng: &mut Rng,
+    store: &mut Store<SimDisk>,
+    next_ino: &mut Ino,
+    trail: &mut Vec<Dump>,
+) -> Result<(), ()> {
+    let first = trail.len() - 1;
+    for round in 0..2 {
+        if round > 0 {
+            trail.push(dump(store));
+        }
+        let Some(ticket) = store.seal().map_err(io)? else {
+            break;
+        };
+        let partial = ticket.partial;
+        (0..rng.below(4))
+            .try_for_each(|_| step(rng, store, next_ino))
+            .map_err(io)?;
+        store.settle(ticket.wait()).map_err(io)?;
+        if !partial {
+            break;
+        }
+    }
+    trail.drain(..first);
+    Ok(())
 }
 
 /// Runs a seeded workload on a device that fails after `budget` calls, then
@@ -313,17 +332,25 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
     let mut rng = Rng(seed);
     let disk = SimDisk::new(1 << 20);
     let mut store = Store::format(disk.clone()).unwrap();
-    let mut durable = dump(&store);
+    // Some seeds hash no data, some little, so that batches also commit
+    // by waiting for a flush.
+    match seed % 3 {
+        0 => store.set_hash_budget(0),
+        1 => store.set_hash_budget(2 * BLOCK),
+        _ => {}
+    }
+    let mut trail = vec![dump(&store)];
     let mut next_ino = ROOT;
     disk.set_budget(budget);
     for _ in 0..200 {
         match step(&mut rng, &mut store, &mut next_ino) {
             Ok(()) => {}
-            Err(StoreError::Io) => return (true, disk.crash(&mut rng), vec![durable]),
+            Err(StoreError::Io) => return (true, disk.crash(&mut rng), trail),
             Err(e) => panic!("step: {e:?}"),
         }
         if rng.below(8) == 0 {
             let target = dump(&store);
+            trail.push(target.clone());
             let outcome = match rng.below(6) {
                 0 => match store.checkpoint() {
                     Ok(()) => Ok(true),
@@ -331,16 +358,16 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
                     Err(e) => Err(io(e)),
                 },
                 1 | 2 => store.commit().map(|()| true).map_err(io),
-                _ => pipeline(&mut rng, &mut store, &mut next_ino),
+                _ => pipeline(&mut rng, &mut store, &mut next_ino, &mut trail).map(|()| false),
             };
             match outcome {
-                Ok(true) => durable = target,
+                Ok(true) => trail = vec![target],
                 Ok(false) => {}
-                Err(()) => return (true, disk.crash(&mut rng), vec![durable, target]),
+                Err(()) => return (true, disk.crash(&mut rng), trail),
             }
         }
     }
-    (false, disk.crash(&mut rng), vec![durable])
+    (false, disk.crash(&mut rng), trail)
 }
 
 #[test]

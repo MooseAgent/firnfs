@@ -134,10 +134,19 @@ impl Engine {
             .committing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let sealed = self.lock().store.seal()?;
-        if let Some(ticket) = sealed {
+        // A batch leaves out data that was not hashed. The flush that
+        // commits the batch makes that data durable, and a second round
+        // then commits it.
+        for _ in 0..2 {
+            let Some(ticket) = self.lock().store.seal()? else {
+                break;
+            };
+            let partial = ticket.partial;
             let flushed = ticket.wait();
             self.lock().store.settle(flushed)?;
+            if !partial {
+                break;
+            }
         }
         let mut state = self.lock();
         if state.store.committed() > 2 * state.compact + SMALL_LOG {

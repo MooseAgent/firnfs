@@ -18,10 +18,10 @@ use crate::stored::{SpecStoredOp, StoredOp};
 use crate::tree::{plan, Fs, ReadError};
 #[cfg(verus_keep_ghost)]
 use crate::wire::{
-    all_encodable, dec_head, dec_head_inverts_enc, dec_log, dec_op, enc_head, enc_log,
+    all_encodable, dec_head, dec_head_inverts_enc, dec_log, dec_op, enc_head, enc_log, encodable,
 };
 #[cfg(verus_keep_ghost)]
-use crate::wire::{dec_inverts_enc_op, dec_log_concat, dec_log_inverts_enc};
+use crate::wire::{dec_inverts_enc_op, dec_log_concat, dec_log_inverts_enc, enc_log_concat};
 use crate::wire::{get_head, get_op, op_len, put_head, put_op, Head, WRITE_LEN};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -226,6 +226,56 @@ proof fn same_batch_same_extents(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     }
 }
 
+proof fn held_append(d: DiskView, a: Seq<SpecStoredOp>, b: Seq<SpecStoredOp>)
+    requires
+        held(d, a),
+        held(d, b),
+    ensures
+        held(d, a + b),
+{
+    assert forall|i: int| 0 <= i < (a + b).len() implies extent(#[trigger] (a + b)[i]).within(d.body.len()) && (extent(
+        (a + b)[i],
+    ).len > 0 ==> d.holds(extent((a + b)[i]).addr as int, extent((a + b)[i]).of(d.body))) by {
+        if i < a.len() {
+            assert((a + b)[i] == a[i]);
+        } else {
+            assert((a + b)[i] == b[i - a.len()]);
+        }
+    }
+}
+
+/// How a history that ends in the first `n` of `ops` reads.
+proof fn reads_split(kept: Seq<SpecStoredOp>, ops: Seq<SpecStoredOp>, n: int, body: Seq<u8>)
+    requires
+        0 <= n <= ops.len(),
+    ensures
+        resolve_all(kept + ops.take(n), body) == resolve_all(kept, body) + resolve_all(ops, body).take(n),
+        resolve_all(ops.take(n), body) == resolve_all(ops, body).take(n),
+        resolve_all(ops.take(n), body) + resolve_all(ops.skip(n), body) == resolve_all(ops, body),
+{
+    assert(resolve_all(kept + ops.take(n), body) =~= resolve_all(kept, body) + resolve_all(ops, body).take(n));
+    assert(resolve_all(ops.take(n), body) =~= resolve_all(ops, body).take(n));
+    assert(resolve_all(ops.take(n), body) + resolve_all(ops.skip(n), body) =~= resolve_all(ops, body));
+}
+
+/// A run of operations inside `all` reads the same from two bodies that
+/// agree on every extent of `all`.
+proof fn same_part(all: Seq<SpecStoredOp>, part: Seq<SpecStoredOp>, lo: int, a: Seq<u8>, b: Seq<u8>)
+    requires
+        0 <= lo,
+        lo + part.len() <= all.len(),
+        part == all.subrange(lo, lo + part.len()),
+        forall|i: int| 0 <= i < all.len() ==> extent(#[trigger] all[i]).of(a) == extent(all[i]).of(b),
+    ensures
+        batch_data(part, a) == batch_data(part, b),
+        resolve_all(part, a) == resolve_all(part, b),
+{
+    assert forall|i: int| 0 <= i < part.len() implies extent(#[trigger] part[i]).of(a) == extent(part[i]).of(b) by {
+        assert(part[i] == all[lo + i]);
+    }
+    same_extents_same_batch(part, a, b);
+}
+
 /// A head whose log and data are on stable storage is accepted after any
 /// crash, as the history it stands for.
 proof fn held_head_accepted(d: DiskView, c: Crashed, slot: u64, head: Head, base: Seq<SpecStoredOp>, last: Seq<SpecStoredOp>)
@@ -423,6 +473,9 @@ fn decode(buf: &[u8]) -> (out: Option<(Vec<StoredOp>, Ghost<Seq<SpecStoredOp>>)>
 pub struct Ticket {
     pub serial: u64,
     pub pending: Pending,
+    /// Operations pending when the ticket was made were left out of its
+    /// batch. The next seal after this one is settled takes them.
+    pub partial: bool,
 }
 
 /// What `Ticket::wait` returns, to hand back to the store.
@@ -455,8 +508,18 @@ pub struct Store<D: Disk> {
     /// serial is stale: the store finished that flush some other way.
     waiting: bool,
     serial: u64,
-    /// Encoded pending operations, and a hasher fed the data they wrote.
+    /// Encoded pending operations, in three runs. `held`: those whose
+    /// data is on stable storage. `wait`: those whose data the flush in
+    /// progress covers. `pend`: the rest.
+    held: Vec<u8>,
+    wait: Vec<u8>,
     pend: Vec<u8>,
+    /// While `hashing`, `data` has been fed the data the operations in
+    /// `pend` wrote, and may be fed `spare` bytes more. A head can commit
+    /// those with a digest. Without it they wait for a flush.
+    hashing: bool,
+    spare: u64,
+    budget: u64,
     data: Hasher,
     /// Set by the first I/O error. Nothing touches the device afterwards.
     failed: bool,
@@ -470,7 +533,21 @@ pub struct Store<D: Disk> {
     flushing: Ghost<Seq<SpecStoredOp>>,
     #[allow(dead_code)]
     pending: Ghost<Seq<SpecStoredOp>>,
+    /// How many operations of the batch in flight had their data on stable
+    /// storage before its head was written.
+    #[allow(dead_code)]
+    cut: Ghost<nat>,
+    /// How many pending operations `held` encodes, and `held` with `wait`.
+    #[allow(dead_code)]
+    sure: Ghost<nat>,
+    #[allow(dead_code)]
+    mark: Ghost<nat>,
 }
+
+/// Data a commit will hash to avoid a second flush, per batch. Hashing
+/// costs time per byte and a flush costs time per commit. This is about
+/// what one core hashes in the time of a device round trip.
+pub const HASH_BUDGET: u64 = 128 * 1024;
 
 impl<D: Disk> View for Store<D> {
     type V = Tree;
@@ -501,8 +578,20 @@ impl<D: Disk> Store<D> {
         self.failed
     }
 
+    /// Pending operations whose data is already on stable storage, so a
+    /// commit can take them without a digest.
+    pub closed spec fn carried(&self) -> Seq<SpecOp> {
+        resolve_all(self.pending@.take(self.sure@ as int), self.disk.model().body)
+    }
+
+    /// Nothing is in flight and no flush is in progress.
     pub closed spec fn idle(&self) -> bool {
-        !self.flying
+        !self.flying && !self.waiting
+    }
+
+    /// The next seal takes every pending operation.
+    pub closed spec fn ripe(&self) -> bool {
+        self.hashing
     }
 
     pub closed spec fn device(&self) -> DiskView {
@@ -553,21 +642,39 @@ impl<D: Disk> Store<D> {
         &&& self.head.seq < u64::MAX
         &&& self.log.fed() == log_in(d.body, self.head.half, self.head.len)
         &&& dec_log(log_in(d.body, self.head.half, self.head.len)) == Some(self.kept())
-        &&& self.reach() + self.pend@.len() <= self.layout.room
-        &&& self.pend@ == enc_log(self.pending@)
+        &&& self.reach() + self.held@.len() + self.wait@.len() + self.pend@.len() <= self.layout.room
+        &&& self.sure@ <= self.mark@ <= self.pending@.len()
+        &&& self.held@ == enc_log(self.pending@.take(self.sure@ as int))
+        &&& self.wait@ == enc_log(self.pending@.subrange(self.sure@ as int, self.mark@ as int))
+        &&& self.pend@ == enc_log(self.pending@.skip(self.mark@ as int))
         &&& all_encodable(self.pending@)
-        &&& self.data.fed() == batch_data(self.pending@, d.body)
+        &&& held(d, self.pending@.take(self.sure@ as int))
+        &&& self.hashing ==> self.data.fed() == batch_data(self.pending@.skip(self.mark@ as int), d.body)
         &&& self.waiting == d.late is Some
+        &&& match d.late {
+            Some(late) => Self::clear(
+                late,
+                self.layout,
+                self.flushing@ + self.pending@.subrange(self.sure@ as int, self.mark@ as int),
+            ),
+            None => self.sure@ == self.mark@,
+        }
+        &&& self.cut@ <= self.flushing@.len()
         &&& if self.flying {
-            &&& proposed(d, self.slot, self.head, self.next, self.kept(), self.flushing@)
+            &&& proposed(
+                d,
+                self.slot,
+                self.head,
+                self.next,
+                self.kept() + self.flushing@.take(self.cut@ as int),
+                self.flushing@.skip(self.cut@ as int),
+            )
             &&& self.next.seq == self.head.seq + 1
             &&& self.next.seq < u64::MAX
             &&& self.next.half == self.head.half
-            &&& self.next.safe == self.head.len
+            &&& self.head.len <= self.next.safe
             &&& self.next_log.fed() == log_in(d.body, self.head.half, self.next.len)
-            &&& d.late matches Some(late) ==> Self::clear(late, self.layout, self.flushing@)
         } else {
-            &&& !self.waiting
             &&& self.flushing@.len() == 0
             &&& d.head[1 - self.slot] == d.stable_head[1 - self.slot]
             &&& older(d.head[1 - self.slot], self.head)
@@ -584,12 +691,14 @@ impl<D: Disk> Store<D> {
                 resolve_all(self.kept() + self.flushing@, d.body),
             ),
     {
+        let (mid, new) = (self.flushing@.take(self.cut@ as int), self.flushing@.skip(self.cut@ as int));
         let flight = if self.flying {
-            Some((self.next, self.kept(), self.flushing@))
+            Some((self.next, self.kept() + mid, new))
         } else {
             None
         };
         crash_keeps_or_takes(d, c, self.slot, self.head, self.base@, self.last@, flight);
+        assert(self.kept() + mid + new =~= self.kept() + self.flushing@);
     }
 
     /// Between calls, every crash recovers the durable history, alone or
@@ -673,13 +782,21 @@ impl<D: Disk> Store<D> {
             next_log: Hasher::new(),
             waiting: false,
             serial: 0,
+            held: Vec::new(),
+            wait: Vec::new(),
             pend: Vec::new(),
+            hashing: true,
+            spare: HASH_BUDGET,
+            budget: HASH_BUDGET,
             data: Hasher::new(),
             failed: false,
             base: Ghost(Seq::empty()),
             last: Ghost(Seq::empty()),
             flushing: Ghost(Seq::empty()),
             pending: Ghost(Seq::empty()),
+            cut: Ghost(0),
+            sure: Ghost(0),
+            mark: Ghost(0),
         };
         proof {
             let d = store.disk.model();
@@ -1028,13 +1145,21 @@ impl<D: Disk> Store<D> {
             next_log: Hasher::new(),
             waiting: false,
             serial: 0,
+            held: Vec::new(),
+            wait: Vec::new(),
             pend: Vec::new(),
+            hashing: true,
+            spare: HASH_BUDGET,
+            budget: HASH_BUDGET,
             data: Hasher::new(),
             failed: false,
             base: Ghost(old),
             last: Ghost(new),
             flushing: Ghost(Seq::empty()),
             pending: Ghost(Seq::empty()),
+            cut: Ghost(0),
+            sure: Ghost(0),
+            mark: Ghost(0),
         };
         proof {
             let none = Seq::<SpecStoredOp>::empty();
@@ -1086,7 +1211,7 @@ impl<D: Disk> Store<D> {
         } else {
             self.head.len
         };
-        let free = self.layout.room - reach - self.pend.len() as u64;
+        let free = self.layout.room - reach - self.held.len() as u64 - self.wait.len() as u64 - self.pend.len() as u64;
         match op_len(op) {
             Some(len) if len as u64 <= free => {},
             _ => return Err(StoreError::NoSpace),
@@ -1098,11 +1223,10 @@ impl<D: Disk> Store<D> {
         put_op(&mut self.pend, op);
         proof {
             let pending = self.pending@;
-            assert(pending.push(op@).drop_last() =~= pending);
+            self.grown(op@);
             assert(self.kept() + self.flushing@ + pending.push(op@) =~= ops.push(op@));
             assert(resolve_all(pending.push(op@), body) =~= resolve_all(pending, body).push(resolve(op@, body)));
             assert(extent(op@).of(body) =~= Seq::<u8>::empty());
-            assert(batch_data(pending.push(op@), body) =~= batch_data(pending, body));
             self.pending@ = pending.push(op@);
         }
         Ok(())
@@ -1113,6 +1237,7 @@ impl<D: Disk> Store<D> {
     /// repeats for the rest. Only free blocks are written, so a crash
     /// recovers the durable history, alone or with the batch in flight,
     /// whatever happens here.
+    #[verifier::rlimit(30)]
     pub fn write_run_within(
         &mut self,
         ino: Ino,
@@ -1156,7 +1281,7 @@ impl<D: Disk> Store<D> {
         } else {
             self.head.len
         };
-        let free = self.layout.room - reach - self.pend.len() as u64;
+        let free = self.layout.room - reach - self.held.len() as u64 - self.wait.len() as u64 - self.pend.len() as u64;
         if free < WRITE_LEN as u64 {
             return Err(StoreError::NoSpace);
         }
@@ -1192,10 +1317,15 @@ impl<D: Disk> Store<D> {
         }
         self.image.absorb(&op, Ghost(ops), Ghost(body))?;
         put_op(&mut self.pend, &op);
-        self.data.feed(chunk);
+        if self.hashing && n as u64 <= self.spare {
+            self.data.feed(chunk);
+            self.spare -= n as u64;
+        } else {
+            self.hashing = false;
+        }
         proof {
             let pending = self.pending@;
-            assert(pending.push(op@).drop_last() =~= pending);
+            self.grown(op@);
             assert(self.kept() + self.flushing@ + pending.push(op@) =~= ops.push(op@));
             assert(resolve_all(pending.push(op@), body) =~= resolve_all(pending, body).push(resolve(op@, body)));
             self.pending@ = pending.push(op@);
@@ -1203,10 +1333,16 @@ impl<D: Disk> Store<D> {
         Ok(n)
     }
 
-    /// Hands pending work to the device: its log, then a head that names
-    /// it, then one flush for the data, the log and the head together.
-    /// The batch is durable once the ticket's flush is settled. `None` if
-    /// a batch is already in flight or nothing is pending.
+    /// Hands pending work to the device and starts one flush for it.
+    ///
+    /// Data a batch names must be whole on the device if its head is. For
+    /// data hashed as it was written, the head's digest says so, and the
+    /// batch takes every pending operation. Otherwise the batch takes only
+    /// the operations whose data an earlier flush made durable, and the
+    /// rest ride this flush for the next seal. Hashing costs per byte and
+    /// a flush per commit, so large writes are not hashed.
+    ///
+    /// `None` if a flush is in progress or nothing is pending.
     pub fn seal_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (ticket: Result<
         Option<Ticket>,
         StoreError,
@@ -1216,7 +1352,8 @@ impl<D: Disk> Store<D> {
             forall|c: Crashed|
                 (recovered(c) == Some(old(self).durable()) || recovered(c) == Some(
                     old(self).durable() + old(self).flushing(),
-                ) || recovered(c) == Some(old(self).durable() + old(self).flushing() + old(self).pending()))
+                ) || recovered(c) == Some(old(self).durable() + old(self).flushing() + old(self).carried())
+                    || recovered(c) == Some(old(self).durable() + old(self).flushing() + old(self).pending()))
                     ==> #[trigger] allowed(c),
         ensures
             final(self).inv(),
@@ -1224,10 +1361,12 @@ impl<D: Disk> Store<D> {
                 Ok(Some(_)) => {
                     &&& !final(self).failed()
                     &&& old(self).idle()
+                    &&& !final(self).idle()
                     &&& final(self)@ == old(self)@
                     &&& final(self).durable() == old(self).durable()
-                    &&& final(self).flushing() == old(self).pending()
-                    &&& final(self).pending() == Seq::<SpecOp>::empty()
+                    &&& final(self).flushing() + final(self).pending() == old(self).pending()
+                    &&& final(self).flushing() == old(self).carried() || final(self).pending() == Seq::<SpecOp>::empty()
+                    &&& old(self).ripe() ==> final(self).pending() == Seq::<SpecOp>::empty()
                 },
                 Ok(None) => {
                     &&& !final(self).failed()
@@ -1235,6 +1374,7 @@ impl<D: Disk> Store<D> {
                     &&& final(self).durable() == old(self).durable()
                     &&& final(self).flushing() == old(self).flushing()
                     &&& final(self).pending() == old(self).pending()
+                    &&& final(self).carried() == old(self).carried()
                     &&& final(self).idle() == old(self).idle()
                     &&& old(self).idle() ==> old(self).pending() == Seq::<SpecOp>::empty()
                 },
@@ -1244,113 +1384,307 @@ impl<D: Disk> Store<D> {
         if self.failed {
             return Err(StoreError::Io);
         }
-        let ghost idle = self.disk.model();
-        let ghost (kept, pending) = (self.kept(), self.pending@);
-        proof {
-            dec_log_inverts_enc(pending);
-        }
-        if self.flying {
+        if self.flying || self.waiting {
             return Ok(None);
         }
-        if self.pend.is_empty() {
-            proof {
-                if pending.len() > 0 {
-                    dec_inverts_enc_op(pending.last(), Seq::empty());
-                }
-                assert(pending =~= Seq::<SpecStoredOp>::empty());
+        let ghost pending = self.pending@;
+        let ghost sure = self.sure@ as int;
+        let ghost body = self.disk.model().body;
+        proof {
+            Self::no_bytes_no_ops(pending.take(sure));
+            Self::no_bytes_no_ops(pending.skip(sure));
+            assert(pending.subrange(sure, sure) =~= Seq::<SpecStoredOp>::empty());
+            assert(pending.take(sure) + pending.skip(sure) =~= pending);
+        }
+        if self.held.is_empty() && self.pend.is_empty() {
+            assert(pending =~= Seq::<SpecStoredOp>::empty());
+            assert(self.pending() =~= Seq::<SpecOp>::empty());
+            return Ok(None);
+        }
+        let whole = self.hashing;
+        if whole || !self.held.is_empty() {
+            self.stage(whole, Ghost(allowed))?;
+        } else {
+            assert(self.flushing@ =~= pending.take(0));
+            assert(pending.skip(0) =~= pending);
+        }
+        let ghost (batch, rest) = (self.flushing@, self.pending@);
+        let ticket = self.ride(!whole);
+        proof {
+            let body = self.disk.model().body;
+            assert(batch + rest =~= pending);
+            assert(resolve_all(batch + rest, body) =~= resolve_all(batch, body) + resolve_all(rest, body));
+            if whole {
+                assert(rest =~= Seq::<SpecStoredOp>::empty());
                 assert(self.pending() =~= Seq::<SpecOp>::empty());
             }
-            return Ok(None);
         }
+        Ok(Some(ticket))
+    }
+
+    /// Starts a flush. Every pending operation rides it: its data will be
+    /// on stable storage when the flush ends.
+    fn ride(&mut self, partial: bool) -> (ticket: Ticket)
+        requires
+            !old(self).failed,
+            !old(self).waiting,
+            old(self).inv(),
+            old(self).sure@ == 0,
+        ensures
+            final(self).inv(),
+            !final(self).failed,
+            final(self).waiting,
+            final(self).flying == old(self).flying,
+            final(self)@ == old(self)@,
+            final(self).device().body == old(self).device().body,
+            final(self).kept() == old(self).kept(),
+            final(self).flushing@ == old(self).flushing@,
+            final(self).pending@ == old(self).pending@,
+    {
+        let ghost rest = self.pending@;
+        proof {
+            assert(rest.take(0) =~= Seq::<SpecStoredOp>::empty());
+            assert(rest.subrange(0, 0) =~= Seq::<SpecStoredOp>::empty());
+            assert(rest.skip(0) =~= rest);
+            assert(rest.subrange(0, rest.len() as int) =~= rest);
+            assert(rest.skip(rest.len() as int) =~= Seq::<SpecStoredOp>::empty());
+            assert(enc_log(Seq::<SpecStoredOp>::empty()) =~= Seq::<u8>::empty());
+            assert(batch_data(Seq::<SpecStoredOp>::empty(), self.disk.model().body) =~= Seq::<u8>::empty());
+        }
+        self.wait.append(&mut self.pend);
+        let flush = self.disk.flush_begin();
+        self.waiting = true;
+        self.serial = self.serial.wrapping_add(1);
+        self.data = Hasher::new();
+        self.hashing = true;
+        self.spare = self.budget;
+        proof {
+            self.mark@ = rest.len();
+            let late = Set::<int>::empty();
+            let covered = self.flushing@ + rest;
+            assert(Self::clear(late, self.layout, covered)) by {
+                assert forall|i: int| 0 <= i < covered.len() implies late.disjoint(
+                    set_int_range(
+                        extent(#[trigger] covered[i]).addr as int,
+                        extent(covered[i]).addr + extent(covered[i]).len,
+                    ),
+                ) by {}
+            }
+        }
+        Ticket { serial: self.serial, pending: flush, partial }
+    }
+
+    /// Writes a batch's log and its head. The batch is the operations in
+    /// `held`, and with `whole` those in `pend` too.
+    #[verifier::rlimit(30)]
+    fn stage(&mut self, whole: bool, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<
+        (),
+        StoreError,
+    >)
+        requires
+            old(self).inv(),
+            !old(self).failed,
+            !old(self).flying,
+            !old(self).waiting,
+            whole ==> old(self).hashing,
+            old(self).held@.len() > 0 || (whole && old(self).pend@.len() > 0),
+            forall|c: Crashed|
+                (recovered(c) == Some(old(self).durable()) || recovered(c) == Some(
+                    old(self).durable() + old(self).carried(),
+                ) || recovered(c) == Some(old(self).durable() + old(self).pending())) ==> #[trigger] allowed(c),
+        ensures
+            match done {
+                Ok(()) => {
+                    let taken = if whole {
+                        old(self).pending@.len() as int
+                    } else {
+                        old(self).sure@ as int
+                    };
+                    &&& !final(self).failed
+                    &&& final(self).flying
+                    &&& !final(self).waiting
+                    &&& final(self).inv()
+                    &&& final(self)@ == old(self)@
+                    &&& final(self).kept() == old(self).kept()
+                    &&& final(self).flushing@ == old(self).pending@.take(taken)
+                    &&& final(self).pending@ == old(self).pending@.skip(taken)
+                    &&& final(self).sure@ == 0
+                    &&& final(self).durable() == old(self).durable()
+                    &&& final(self).flushing() + final(self).pending() == old(self).pending()
+                    &&& !whole ==> final(self).flushing() == old(self).carried()
+                },
+                Err(_) => final(self).failed && final(self).inv(),
+            },
+    {
         if self.head.seq >= u64::MAX - 1 {
             self.failed = true;
             return Err(StoreError::Io);
         }
+        let ghost was = *self;
+        let ghost idle = self.disk.model();
+        let ghost (kept, pending) = (self.kept(), self.pending@);
+        let ghost sure = self.sure@ as int;
+        let ghost mid = pending.take(sure);
+        let ghost new = if whole {
+            pending.skip(sure)
+        } else {
+            Seq::<SpecStoredOp>::empty()
+        };
         let half = self.head.half;
         let len = self.head.len;
         let at = self.log_at(half);
-        let ghost old_log = log_in(idle.body, half, len);
-        let ghost written = idle.write(at + len, self.pend@);
+        let ghost tail = enc_log(mid) + enc_log(new);
+        let ghost written = idle.write(at + len, tail);
         proof {
+            assert(pending.subrange(sure, sure) =~= Seq::<SpecStoredOp>::empty());
+            assert(enc_log(Seq::<SpecStoredOp>::empty()) =~= Seq::<u8>::empty());
             assert(self.flushing() =~= Seq::<SpecOp>::empty());
-            assert(self.durable() + self.flushing() =~= self.durable());
-            self.log_write_keeps_inv(at + len, self.pend@);
+            self.log_write_keeps_inv(at + len, tail);
+            assert(kept + self.flushing@ =~= kept);
             assert forall|c: Crashed| written.may_crash_to(c) implies #[trigger] allowed(c) by {
                 self.crash_on(written, c);
-                assert(kept + self.flushing@ =~= kept);
             }
         }
-        if self.disk.write(at + len, self.pend.as_slice(), Ghost(allowed)).is_err() {
+        let safe = len + self.held.len() as u64;
+        if whole {
+            self.held.append(&mut self.pend);
+        }
+        assert(self.held@ =~= tail);
+        if self.disk.write(at + len, self.held.as_slice(), Ghost(allowed)).is_err() {
             self.failed = true;
             return Err(StoreError::Io);
         }
         let mut next_log = self.log.fork();
-        next_log.feed(self.pend.as_slice());
+        next_log.feed(self.held.as_slice());
+        let data = if whole {
+            self.data.digest()
+        } else {
+            Hasher::new().digest()
+        };
         let next = Head {
             seq: self.head.seq + 1,
             half,
-            len: len + self.pend.len() as u64,
-            safe: len,
+            len: len + self.held.len() as u64,
+            safe,
             log: next_log.digest(),
-            data: self.data.digest(),
+            data,
         };
         let bytes = put_head(&next);
         let ghost body = written.body;
         let ghost moved = written.write_head(1 - self.slot, bytes@);
+        let ghost taken = (mid + new).len() as int;
         proof {
             dec_head_inverts_enc(next);
-            written.held_bytes_read_back(at as int, old_log);
-            assert(log_in(body, half, next.len) =~= old_log + self.pend@);
-            assert(tail_in(body, half, len, next.len) =~= self.pend@);
-            assert(fit(pending, body.len())) by {
-                self.image.tree_is_replay(self.all(), body);
-                assert forall|i: int| 0 <= i < pending.len() implies extent(#[trigger] pending[i]).within(body.len()) by {
-                    assert(pending[i] == self.all()[kept.len() + i]);
-                }
-            }
-            assert(settled(moved, self.slot, self.head, self.base@, self.last@));
-            assert(proposed(moved, self.slot, self.head, next, kept, pending));
+            written.held_bytes_read_back(at as int, log_in(idle.body, half, len));
+            assert(log_in(body, half, next.len) =~= log_in(body, half, len) + enc_log(mid) + enc_log(new));
+            assert(next_log.fed() =~= log_in(body, half, next.len));
+            assert(batch_data(Seq::<SpecStoredOp>::empty(), body) =~= Seq::<u8>::empty());
+            was.staged(written, next, mid, new);
+            assert(mid + new =~= pending.take(taken));
+            reads_split(kept, pending, taken, body);
+            reads_split(kept, pending, sure, body);
+            reads_split(kept, pending, sure, idle.body);
+            assert(pending.take(pending.len() as int) =~= pending);
+            assert(resolve_all(pending, body).take(pending.len() as int) =~= resolve_all(pending, body));
             assert forall|c: Crashed| moved.may_crash_to(c) implies #[trigger] allowed(c) by {
-                crash_keeps_or_takes(
-                    moved,
-                    c,
-                    self.slot,
-                    self.head,
-                    self.base@,
-                    self.last@,
-                    Some((next, kept, pending)),
-                );
-                assert(resolve_all(kept + pending, body) =~= resolve_all(kept, body) + resolve_all(pending, body));
+                crash_keeps_or_takes(moved, c, self.slot, self.head, self.base@, self.last@, Some((next, kept + mid, new)));
+                assert(kept + mid + new =~= kept + pending.take(taken));
             }
         }
         if self.disk.write_head(1 - self.slot, bytes.as_slice(), Ghost(allowed)).is_err() {
             self.failed = true;
             return Err(StoreError::Io);
         }
-        let flush = self.disk.flush_begin();
         self.flying = true;
         self.next = next;
         self.next_log = next_log;
-        self.waiting = true;
-        self.serial = self.serial.wrapping_add(1);
-        self.pend.clear();
-        self.data = Hasher::new();
-        proof {
-            self.flushing@ = pending;
-            self.pending@ = Seq::empty();
-            assert(self.all() =~= kept + pending);
-            assert(self.pending() =~= Seq::<SpecOp>::empty());
-            let late = Set::<int>::empty();
-            assert(Self::clear(late, self.layout, pending)) by {
-                assert forall|i: int| 0 <= i < pending.len() implies late.disjoint(
-                    set_int_range(
-                        extent(#[trigger] pending[i]).addr as int,
-                        extent(pending[i]).addr + extent(pending[i]).len,
-                    ),
-                ) by {}
-            }
+        self.held.clear();
+        if whole {
+            self.data = Hasher::new();
         }
-        Ok(Some(Ticket { serial: self.serial, pending: flush }))
+        proof {
+            let rest = pending.skip(taken);
+            assert forall|i: int| 0 <= i < rest.len() implies encodable(#[trigger] rest[i]) by {
+                assert(rest[i] == pending[taken + i]);
+            }
+            if whole {
+                assert(rest =~= Seq::<SpecStoredOp>::empty());
+            } else {
+                assert(rest =~= pending.skip(sure));
+            }
+            assert(held(moved, Seq::<SpecStoredOp>::empty()));
+            self.flushing@ = mid + new;
+            self.cut@ = sure as nat;
+            self.pending@ = rest;
+            self.sure@ = 0;
+            self.mark@ = 0;
+            assert((mid + new).take(sure) =~= mid);
+            assert((mid + new).skip(sure) =~= new);
+            assert(self.all() =~= kept + pending);
+            assert(rest.take(0) =~= Seq::<SpecStoredOp>::empty());
+            assert(rest.subrange(0, 0) =~= Seq::<SpecStoredOp>::empty());
+            assert(rest.skip(0) =~= rest);
+        }
+        Ok(())
+    }
+
+    /// With a batch's log written, in device state `w`, writing `next` to
+    /// the other slot proposes the batch: a crash recovers the durable
+    /// history with or without it. The batch is `mid`, whose data is on
+    /// stable storage, then `new`, whose data `next` vouches for.
+    proof fn staged(&self, w: DiskView, next: Head, mid: Seq<SpecStoredOp>, new: Seq<SpecStoredOp>)
+        requires
+            !self.flying,
+            !self.waiting,
+            self.inv_on(w),
+            self.head.seq < u64::MAX - 1,
+            mid == self.pending@.take(self.sure@ as int),
+            new == self.pending@.skip(self.sure@ as int) || new == Seq::<SpecStoredOp>::empty(),
+            next.seq == self.head.seq + 1,
+            next.half == self.head.half,
+            next.safe == self.head.len + enc_log(mid).len(),
+            next.len == next.safe + enc_log(new).len(),
+            next.len <= self.layout.room,
+            log_in(w.body, next.half, next.len) == log_in(w.body, next.half, self.head.len) + enc_log(mid) + enc_log(
+                new,
+            ),
+            next.log == blake3(log_in(w.body, next.half, next.len)),
+            next.data == blake3(batch_data(new, w.body)),
+        ensures
+            ({
+                let moved = w.write_head(1 - self.slot, enc_head(next));
+                &&& settled(moved, self.slot, self.head, self.base@, self.last@)
+                &&& proposed(moved, self.slot, self.head, next, self.kept() + mid, new)
+            }),
+    {
+        let (kept, pending) = (self.kept(), self.pending@);
+        let sure = self.sure@ as int;
+        let half = self.head.half;
+        let body = w.body;
+        let moved = w.write_head(1 - self.slot, enc_head(next));
+        let old_log = log_in(body, half, self.head.len);
+        let whole = old_log + enc_log(mid) + enc_log(new);
+        dec_head_inverts_enc(next);
+        assert forall|i: int| 0 <= i < mid.len() implies encodable(#[trigger] mid[i]) by {
+            assert(mid[i] == pending[i]);
+        }
+        assert forall|i: int| 0 <= i < new.len() implies encodable(#[trigger] new[i]) && extent(new[i]).within(
+            body.len(),
+        ) by {
+            assert(new[i] == pending[sure + i]);
+            assert(new[i] == self.all()[kept.len() + self.flushing@.len() + sure + i]);
+            self.image.tree_is_replay(self.all(), body);
+        }
+        dec_log_inverts_enc(mid);
+        dec_log_inverts_enc(new);
+        assert(log_in(body, half, next.safe) =~= whole.subrange(0, next.safe as int));
+        assert(whole.subrange(0, next.safe as int) =~= old_log + enc_log(mid));
+        assert(tail_in(body, half, next.safe, next.len) =~= whole.subrange(next.safe as int, next.len as int));
+        assert(whole.subrange(next.safe as int, next.len as int) =~= enc_log(new));
+        dec_log_concat(old_log, enc_log(mid));
+        assert(held(moved, kept));
+        assert(held(moved, mid));
+        held_append(moved, kept, mid);
     }
 
     /// Takes the batch in flight as durable. The device was in state
@@ -1367,44 +1701,153 @@ impl<D: Disk> Store<D> {
                 &&& d.body == before.body
                 &&& d.head == before.head
                 &&& d.stable_head == before.head
-                &&& d.late is None
                 &&& d.holds(old(self).layout.log_at(next.half), log_in(d.body, next.half, next.len))
                 &&& held(d, old(self).kept() + old(self).flushing@)
+                &&& held(d, old(self).pending@.take(old(self).sure@ as int))
             }),
         ensures
-            final(self).inv(),
+            final(self).inv_on(DiskView { late: before.late, ..final(self).disk.model() }),
             !final(self).failed,
             !final(self).flying,
-            final(self)@ == old(self)@,
-            final(self).device() == old(self).device(),
-            final(self).base@ == old(self).kept(),
-            final(self).last@ == old(self).flushing@,
+            final(self).disk.model() == old(self).disk.model(),
+            final(self).image == old(self).image,
+            final(self).kept() == old(self).kept() + old(self).flushing@,
             final(self).flushing@ == Seq::<SpecStoredOp>::empty(),
             final(self).pending@ == old(self).pending@,
+            final(self).sure@ == old(self).sure@,
+            final(self).mark@ == old(self).mark@,
+            final(self).held@ == old(self).held@,
+            final(self).wait@ == old(self).wait@,
+            final(self).pend@ == old(self).pend@,
+            final(self).hashing == old(self).hashing,
+            final(self).data.fed() == old(self).data.fed(),
+            final(self).budget == old(self).budget,
+            final(self).waiting == old(self).waiting,
+            final(self).head == old(self).next,
     {
         let ghost d = self.disk.model();
-        let ghost (kept, flushing) = (self.kept(), self.flushing@);
+        let ghost (kept, flushing, pending) = (self.kept(), self.flushing@, self.pending@);
+        let ghost (mid, new) = (flushing.take(self.cut@ as int), flushing.skip(self.cut@ as int));
         proof {
             dec_head_inverts_enc(self.next);
             let half = self.next.half;
-            assert(log_in(d.body, half, self.next.len) =~= log_in(d.body, half, self.head.len) + tail_in(
+            assert(log_in(d.body, half, self.next.len) =~= log_in(d.body, half, self.next.safe) + tail_in(
                 d.body,
                 half,
-                self.head.len,
+                self.next.safe,
                 self.next.len,
             ));
-            dec_log_concat(log_in(d.body, half, self.head.len), tail_in(d.body, half, self.head.len, self.next.len));
+            dec_log_concat(log_in(d.body, half, self.next.safe), tail_in(d.body, half, self.next.safe, self.next.len));
+            assert(kept + mid + new =~= kept + flushing);
         }
         self.head = self.next;
         self.slot = 1 - self.slot;
         self.log = self.next_log.fork();
         self.flying = false;
+        proof {
+            self.base@ = kept + mid;
+            self.last@ = new;
+            self.flushing@ = Seq::empty();
+            self.cut@ = 0;
+            assert(self.all() =~= kept + flushing + pending);
+            let rides = pending.subrange(self.sure@ as int, self.mark@ as int);
+            assert(Seq::<SpecStoredOp>::empty() + rides =~= rides);
+            if let Some(late) = before.late {
+                assert forall|i: int| 0 <= i < rides.len() implies late.disjoint(
+                    set_int_range(
+                        extent(#[trigger] rides[i]).addr as int,
+                        extent(rides[i]).addr + extent(rides[i]).len,
+                    ),
+                ) by {
+                    assert(rides[i] == (flushing + rides)[flushing.len() + i]);
+                }
+            }
+        }
+    }
+
+    /// Takes a finished flush into account: the batch in flight, if any,
+    /// is durable, and so is the data of the operations that rode along.
+    /// With `all`, the data of every pending operation is.
+    ///
+    /// The device was in state `before` until the flush finished.
+    #[verifier::rlimit(30)]
+    fn finish(&mut self, all: bool, Ghost(before): Ghost<DiskView>)
+        requires
+            !old(self).failed,
+            old(self).inv_on(before),
+            ({
+                let d = old(self).disk.model();
+                let next = old(self).next;
+                &&& d.wf()
+                &&& d.body == before.body
+                &&& d.head == before.head
+                &&& d.stable_head == before.head
+                &&& d.late is None
+                &&& old(self).flying ==> d.holds(
+                    old(self).layout.log_at(next.half),
+                    log_in(d.body, next.half, next.len),
+                )
+                &&& d.holds(
+                    old(self).layout.log_at(old(self).head.half),
+                    log_in(d.body, old(self).head.half, old(self).head.len),
+                )
+                &&& held(d, old(self).kept() + old(self).flushing@)
+                &&& held(d, old(self).pending@.take(old(self).mark@ as int))
+                &&& all ==> held(d, old(self).pending@)
+            }),
+        ensures
+            final(self).inv(),
+            !final(self).failed,
+            final(self).idle(),
+            final(self)@ == old(self)@,
+            final(self).device() == old(self).device(),
+            final(self).kept() == old(self).kept() + old(self).flushing@,
+            final(self).flushing@ == Seq::<SpecStoredOp>::empty(),
+            final(self).pending@ == old(self).pending@,
+            all ==> final(self).hashing && final(self).sure@ == final(self).pending@.len(),
+    {
+        let ghost d = self.disk.model();
+        let ghost pending = self.pending@;
+        let ghost (sure, mark) = (self.sure@ as int, self.mark@ as int);
+        proof {
+            assert(pending.take(sure) =~= pending.take(mark).take(sure));
+        }
+        if self.flying {
+            self.land(Ghost(before));
+        } else {
+            proof {
+                assert(self.flushing@ =~= Seq::<SpecStoredOp>::empty());
+                assert(self.kept() + self.flushing@ =~= self.kept());
+                dec_head_inverts_enc(self.head);
+            }
+        }
+        proof {
+            enc_log_concat(pending.take(sure), pending.subrange(sure, mark));
+            assert(pending.take(sure) + pending.subrange(sure, mark) =~= pending.take(mark));
+            enc_log_concat(pending.take(mark), pending.skip(mark));
+            assert(pending.take(mark) + pending.skip(mark) =~= pending);
+            assert(pending.take(pending.len() as int) =~= pending);
+            assert(pending.skip(pending.len() as int) =~= Seq::<SpecStoredOp>::empty());
+            assert(pending.subrange(mark, mark) =~= Seq::<SpecStoredOp>::empty());
+            assert(pending.subrange(pending.len() as int, pending.len() as int) =~= Seq::<SpecStoredOp>::empty());
+            assert(batch_data(Seq::<SpecStoredOp>::empty(), d.body) =~= Seq::<u8>::empty());
+            assert(enc_log(Seq::<SpecStoredOp>::empty()) =~= Seq::<u8>::empty());
+        }
+        self.held.append(&mut self.wait);
+        if all {
+            self.held.append(&mut self.pend);
+            self.hashing = true;
+            self.spare = self.budget;
+            self.data = Hasher::new();
+        }
         self.waiting = false;
         proof {
-            self.base@ = kept;
-            self.last@ = flushing;
-            self.flushing@ = Seq::empty();
-            assert(self.all() =~= kept + flushing + self.pending@);
+            self.sure@ = if all {
+                pending.len()
+            } else {
+                mark as nat
+            };
+            self.mark@ = self.sure@;
         }
     }
 
@@ -1428,7 +1871,7 @@ impl<D: Disk> Store<D> {
         if self.failed {
             return Err(StoreError::Io);
         }
-        if !self.flying || !self.waiting || flushed.serial != self.serial {
+        if !self.waiting || flushed.serial != self.serial {
             return Ok(());
         }
         let Ok(done) = flushed.done else {
@@ -1438,42 +1881,20 @@ impl<D: Disk> Store<D> {
         let ghost d = self.disk.model();
         let ghost both = self.kept() + self.flushing@;
         proof {
-            let late = d.late.unwrap();
-            let at = self.layout.log_at(self.next.half);
-            let len = self.next.len;
-            self.image.tree_is_replay(self.all(), d.body);
-            assert(late.disjoint(set_int_range(at, at + len))) by {
-                range_set_properties::<int>(at, at + len);
-            }
-            d.flushed_bytes_are_held(at, len as int);
-            assert forall|i: int| 0 <= i < both.len() && extent(#[trigger] both[i]).len > 0 implies d.flush_end().holds(
-                extent(both[i]).addr as int,
-                extent(both[i]).of(d.body),
-            ) by {
-                let e = extent(both[i]);
-                if i < self.kept().len() {
-                    assert(both[i] == self.kept()[i]);
-                    d.held_bytes_survive_flush(e.addr as int, e.of(d.body));
-                } else {
-                    assert(both[i] == self.flushing@[i - self.kept().len()]);
-                    d.flushed_bytes_are_held(e.addr as int, e.len as int);
-                }
-            }
-            assert forall|i: int| 0 <= i < both.len() implies extent(#[trigger] both[i]).within(d.body.len()) by {
-                assert(both[i] == self.all()[i]);
-            }
+            self.flush_holds(d);
         }
         self.disk.flush_end(done);
-        self.land(Ghost(d));
+        self.finish(false, Ghost(d));
         proof {
-            assert(resolve_all(both, d.body) =~= resolve_all(self.base@, d.body) + resolve_all(self.last@, d.body));
+            assert(resolve_all(both, d.body) =~= old(self).durable() + old(self).flushing());
+            assert(self.flushing() =~= Seq::<SpecOp>::empty());
             assert(self.durable() + self.flushing() =~= self.durable());
         }
         Ok(())
     }
 
-    /// Finishes the batch in flight here and now, with a flush of its own.
-    /// A ticket still out becomes stale.
+    /// Finishes whatever is in flight here and now, with a flush of its
+    /// own. A ticket still out becomes stale.
     pub fn drain(&mut self) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),
@@ -1487,6 +1908,8 @@ impl<D: Disk> Store<D> {
                     &&& final(self).durable() == old(self).durable() + old(self).flushing()
                     &&& final(self).flushing() == Seq::<SpecOp>::empty()
                     &&& final(self).pending() == old(self).pending()
+                    &&& old(self).idle() ==> final(self).carried() == old(self).carried()
+                    &&& !old(self).idle() ==> final(self).ripe() && final(self).carried() == final(self).pending()
                 },
                 Err(_) => final(self).failed(),
             },
@@ -1494,7 +1917,7 @@ impl<D: Disk> Store<D> {
         if self.failed {
             return Err(StoreError::Io);
         }
-        if !self.flying {
+        if !self.flying && !self.waiting {
             proof {
                 assert(self.flushing() =~= Seq::<SpecOp>::empty());
                 assert(self.durable() + self.flushing() =~= self.durable());
@@ -1508,23 +1931,21 @@ impl<D: Disk> Store<D> {
             return Err(StoreError::Io);
         }
         proof {
-            self.image.tree_is_replay(self.all(), d.body);
-            d.synced_bytes_are_held(self.layout.log_at(self.next.half), self.next.len as int);
-            Self::sync_holds_all(d, self.image, self.all());
-            assert forall|i: int| 0 <= i < both.len() implies both[i] == self.all()[i] by {}
+            self.sync_holds(d);
         }
-        self.land(Ghost(d));
+        self.finish(true, Ghost(d));
         proof {
-            assert(resolve_all(both, d.body) =~= resolve_all(self.base@, d.body) + resolve_all(self.last@, d.body));
+            assert(resolve_all(both, d.body) =~= old(self).durable() + old(self).flushing());
             assert(self.flushing() =~= Seq::<SpecOp>::empty());
+            assert(self.pending@.take(self.pending@.len() as int) =~= self.pending@);
         }
         Ok(())
     }
 
     /// Makes every operation applied so far durable before it returns.
     /// `allowed` is the caller's crash contract: recovery must see the
-    /// durable history, alone or with the batch in flight, or with the
-    /// pending operations too.
+    /// durable history, alone or with the batch in flight, and after that
+    /// with the carried or with all the pending operations.
     pub fn commit_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<
         (),
         StoreError,
@@ -1534,7 +1955,8 @@ impl<D: Disk> Store<D> {
             forall|c: Crashed|
                 (recovered(c) == Some(old(self).durable()) || recovered(c) == Some(
                     old(self).durable() + old(self).flushing(),
-                ) || recovered(c) == Some(old(self).durable() + old(self).flushing() + old(self).pending()))
+                ) || recovered(c) == Some(old(self).durable() + old(self).flushing() + old(self).carried())
+                    || recovered(c) == Some(old(self).durable() + old(self).flushing() + old(self).pending()))
                     ==> #[trigger] allowed(c),
         ensures
             final(self).inv(),
@@ -1550,15 +1972,22 @@ impl<D: Disk> Store<D> {
                 Err(_) => final(self).failed(),
             },
     {
+        let ghost none = Seq::<SpecOp>::empty();
+        let ghost (durable, pending) = (self.durable() + self.flushing(), self.pending());
         self.drain()?;
-        proof {
-            assert(self.durable() + self.flushing() =~= self.durable());
-        }
-        // The ticket is dropped: the drain below does the flushing itself.
+        assert(self.durable() + self.flushing() =~= durable);
+        // The tickets are dropped: the drains below do the flushing.
+        let Some(_) = self.seal_within(Ghost(allowed))? else {
+            assert(durable + none =~= durable);
+            return Ok(());
+        };
+        let ghost first = self.flushing();
+        assert(durable + first + none =~= durable + first);
+        self.drain()?;
+        assert(self.durable() + self.flushing() =~= durable + first);
+        assert(durable + first + self.pending() =~= durable + pending);
         let _ = self.seal_within(Ghost(allowed))?;
-        proof {
-            assert(self.durable() + self.flushing() + Seq::<SpecOp>::empty() =~= self.durable() + self.flushing());
-        }
+        assert(self.flushing() + none =~= self.flushing());
         self.drain()
     }
 
@@ -1704,6 +2133,7 @@ impl<D: Disk> Store<D> {
             old(self).inv(),
             !old(self).failed,
             !old(self).flying,
+            !old(self).waiting,
             forall|c: Crashed|
                 (recovered(c) == Some(old(self).durable()) || (recovered(c) matches Some(history)
                     && replay(history) == Some(old(self)@))) ==> #[trigger] allowed(c),
@@ -1756,6 +2186,7 @@ impl<D: Disk> Store<D> {
             old(self).inv(),
             !old(self).failed,
             !old(self).flying,
+            !old(self).waiting,
             image.inv(ops, old(self).disk.model().body),
             image.layout() == old(self).layout,
             log@.len() <= old(self).layout.room,
@@ -1782,18 +2213,21 @@ impl<D: Disk> Store<D> {
         let other = 1 - self.head.half;
         let at = self.log_at(other);
         let ghost idle = self.disk.model();
-        let ghost written = idle.write(at as int, log@);
-        proof {
-            self.log_write_keeps_inv(at as int, log@);
-            assert(self.kept() + self.flushing@ =~= self.kept());
-            assert forall|c: Crashed| written.may_crash_to(c) implies #[trigger] allowed(c) by {
-                self.crash_on(written, c);
+        if !log.is_empty() {
+            let ghost written = idle.write(at as int, log@);
+            proof {
+                self.log_write_keeps_inv(at as int, log@);
+                assert(self.kept() + self.flushing@ =~= self.kept());
+                assert forall|c: Crashed| written.may_crash_to(c) implies #[trigger] allowed(c) by {
+                    self.crash_on(written, c);
+                }
+            }
+            if self.disk.write(at, log.as_slice(), Ghost(allowed)).is_err() {
+                self.failed = true;
+                return Err(StoreError::Io);
             }
         }
-        if self.disk.write(at, log.as_slice(), Ghost(allowed)).is_err() {
-            self.failed = true;
-            return Err(StoreError::Io);
-        }
+        let ghost written = self.disk.model();
         if self.disk.sync().is_err() {
             self.failed = true;
             return Err(StoreError::Io);
@@ -1809,8 +2243,11 @@ impl<D: Disk> Store<D> {
             assert(log_in(body, other, log@.len() as u64) =~= log@);
             written.synced_bytes_are_held(self.layout.log_at(self.head.half), self.head.len as int);
             Self::sync_holds_all(written, self.image, self.all());
-            assert forall|i: int| 0 <= i < self.kept().len() implies self.kept()[i] == self.all()[i] by {}
+            self.sync_holds(written);
             assert(synced.stable_head =~= written.stable_head);
+            assert(self.flushing@.take(self.cut@ as int) =~= Seq::<SpecStoredOp>::empty());
+            assert(self.pending@.take(self.sure@ as int) =~= self.pending@.take(self.mark@ as int));
+            assert(held(synced, Seq::<SpecStoredOp>::empty()));
             self.same_bytes_keep(written, synced);
         }
         Ok(())
@@ -1905,12 +2342,19 @@ impl<D: Disk> Store<D> {
         self.head = next;
         self.slot = 1 - self.slot;
         self.log = log;
+        self.held.clear();
         self.pend.clear();
+        self.hashing = true;
+        self.spare = self.budget;
         self.data = Hasher::new();
         proof {
             self.base@ = ops;
             self.last@ = none;
             self.pending@ = none;
+            self.sure@ = 0;
+            self.mark@ = 0;
+            assert(none.take(0) =~= none && none.skip(0) =~= none && none.subrange(0, 0) =~= none);
+            assert(enc_log(none) =~= Seq::<u8>::empty());
             assert(self.kept() =~= ops);
             assert(self.all() =~= ops);
             assert(self.flushing() =~= Seq::<SpecOp>::empty());
@@ -1999,12 +2443,13 @@ impl<D: Disk> Store<D> {
         ensures
             final(self).inv(),
     {
-        let ghost (durable, flushing, pending) = (self.durable(), self.flushing(), self.pending());
+        let ghost (durable, flushing) = (self.durable(), self.flushing());
+        let ghost (carried, pending) = (self.carried(), self.pending());
         self.seal_within(
             Ghost(
                 |c: Crashed|
                     recovered(c) == Some(durable) || recovered(c) == Some(durable + flushing) || recovered(c)
-                        == Some(durable + flushing + pending),
+                        == Some(durable + flushing + carried) || recovered(c) == Some(durable + flushing + pending),
             ),
         )
     }
@@ -2021,12 +2466,13 @@ impl<D: Disk> Store<D> {
                 SpecOp,
             >::empty(),
     {
-        let ghost (durable, flushing, pending) = (self.durable(), self.flushing(), self.pending());
+        let ghost (durable, flushing) = (self.durable(), self.flushing());
+        let ghost (carried, pending) = (self.carried(), self.pending());
         self.commit_within(
             Ghost(
                 |c: Crashed|
                     recovered(c) == Some(durable) || recovered(c) == Some(durable + flushing) || recovered(c)
-                        == Some(durable + flushing + pending),
+                        == Some(durable + flushing + carried) || recovered(c) == Some(durable + flushing + pending),
             ),
         )
     }
@@ -2075,6 +2521,18 @@ impl<D: Disk> Store<D> {
     /// Bytes of log on the device.
     pub fn committed(&self) -> u64 {
         self.head.len
+    }
+
+    /// Sets how much data a batch hashes before its writes wait for a
+    /// flush. See `HASH_BUDGET`.
+    pub fn set_hash_budget(&mut self, bytes: u64)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@,
+    {
+        self.budget = bytes;
     }
 
     pub fn data_blocks(&self) -> u64 {
@@ -2126,8 +2584,17 @@ impl<D: Disk> Store<D> {
             log_in(w.body, self.head.half, self.reach()) == log_in(d.body, self.head.half, self.reach()),
             w.holds(self.layout.log_at(self.head.half), log_in(d.body, self.head.half, self.head.len)),
             held(w, self.kept()),
+            held(w, self.flushing@.take(self.cut@ as int)),
+            held(w, self.pending@.take(self.sure@ as int)),
             self.waiting == w.late is Some,
-            self.flying ==> (w.late matches Some(late) ==> Self::clear(late, self.layout, self.flushing@)),
+            match w.late {
+                Some(late) => Self::clear(
+                    late,
+                    self.layout,
+                    self.flushing@ + self.pending@.subrange(self.sure@ as int, self.mark@ as int),
+                ),
+                None => self.sure@ == self.mark@,
+            },
         ensures
             self.inv_on(w),
             resolve_all(self.kept(), w.body) == resolve_all(self.kept(), d.body),
@@ -2135,43 +2602,306 @@ impl<D: Disk> Store<D> {
             resolve_all(self.pending@, w.body) == resolve_all(self.pending@, d.body),
     {
         let all = self.all();
-        let (kept, last, flushing, pending) = (self.kept(), self.last@, self.flushing@, self.pending@);
+        let (kept, flushing, pending) = (self.kept(), self.flushing@, self.pending@);
+        let rest = pending.skip(self.mark@ as int);
+        let (k, f) = (kept.len() as int, flushing.len() as int);
+        assert(kept =~= all.subrange(0, k));
+        assert(flushing =~= all.subrange(k, k + f));
+        assert(pending =~= all.subrange(k + f, all.len() as int));
+        assert(rest =~= all.subrange(k + f + self.mark@, all.len() as int));
+        same_part(all, kept, 0, w.body, d.body);
+        same_part(all, flushing, k, w.body, d.body);
+        same_part(all, pending, k + f, w.body, d.body);
+        same_part(all, rest, k + f + self.mark@, w.body, d.body);
+        self.head_keeps(d, w);
+        if self.flying {
+            self.flight_keeps(d, w);
+        }
+    }
+
+    /// The durable head stays settled from device state `d` to `w` when
+    /// its log and the data of its history are the same in both.
+    proof fn head_keeps(&self, d: DiskView, w: DiskView)
+        requires
+            self.inv_on(d),
+            w.wf(),
+            w.body.len() == d.body.len(),
+            w.head == d.head,
+            w.stable_head == d.stable_head,
+            forall|i: int|
+                0 <= i < self.all().len() ==> extent(#[trigger] self.all()[i]).of(w.body) == extent(self.all()[i]).of(
+                    d.body,
+                ),
+            log_in(w.body, self.head.half, self.reach()) == log_in(d.body, self.head.half, self.reach()),
+            w.holds(self.layout.log_at(self.head.half), log_in(d.body, self.head.half, self.head.len)),
+            held(w, self.kept()),
+        ensures
+            settled(w, self.slot, self.head, self.base@, self.last@),
+            log_in(w.body, self.head.half, self.head.len) == log_in(d.body, self.head.half, self.head.len),
+    {
+        let all = self.all();
+        let last = self.last@;
         let half = self.head.half;
         let (safe, len, reach) = (self.head.safe, self.head.len, self.reach());
         let (was, now) = (log_in(d.body, half, reach), log_in(w.body, half, reach));
-        assert forall|i: int| 0 <= i < kept.len() implies extent(#[trigger] kept[i]).of(w.body) == extent(kept[i]).of(
-            d.body,
-        ) by {
-            assert(kept[i] == all[i]);
-        }
-        assert forall|i: int| 0 <= i < last.len() implies extent(#[trigger] last[i]).of(w.body) == extent(last[i]).of(
-            d.body,
-        ) by {
-            assert(last[i] == all[self.base@.len() + i]);
-        }
-        assert forall|i: int| 0 <= i < flushing.len() implies extent(#[trigger] flushing[i]).of(w.body) == extent(
-            flushing[i],
-        ).of(d.body) by {
-            assert(flushing[i] == all[kept.len() + i]);
-        }
-        assert forall|i: int| 0 <= i < pending.len() implies extent(#[trigger] pending[i]).of(w.body) == extent(
-            pending[i],
-        ).of(d.body) by {
-            assert(pending[i] == all[kept.len() + flushing.len() + i]);
-        }
-        same_extents_same_batch(kept, w.body, d.body);
-        same_extents_same_batch(last, w.body, d.body);
-        same_extents_same_batch(flushing, w.body, d.body);
-        same_extents_same_batch(pending, w.body, d.body);
+        assert(last =~= all.subrange(self.base@.len() as int, self.kept().len() as int));
+        same_part(all, last, self.base@.len() as int, w.body, d.body);
         assert(log_in(w.body, half, len) =~= now.subrange(0, len as int));
         assert(log_in(d.body, half, len) =~= was.subrange(0, len as int));
         assert(log_in(w.body, half, safe) =~= now.subrange(0, safe as int));
         assert(log_in(d.body, half, safe) =~= was.subrange(0, safe as int));
         assert(tail_in(w.body, half, safe, len) =~= now.subrange(safe as int, len as int));
         assert(tail_in(d.body, half, safe, len) =~= was.subrange(safe as int, len as int));
-        assert(tail_in(w.body, half, len, reach) =~= now.subrange(len as int, reach as int));
-        assert(tail_in(d.body, half, len, reach) =~= was.subrange(len as int, reach as int));
-        assert(settled(w, self.slot, self.head, self.base@, self.last@));
+    }
+
+    /// The head in flight stays proposed from device state `d` to `w` when
+    /// its log and the data of its batch are the same in both.
+    proof fn flight_keeps(&self, d: DiskView, w: DiskView)
+        requires
+            self.flying,
+            self.inv_on(d),
+            w.body.len() == d.body.len(),
+            w.head == d.head,
+            w.stable_head == d.stable_head,
+            forall|i: int|
+                0 <= i < self.all().len() ==> extent(#[trigger] self.all()[i]).of(w.body) == extent(self.all()[i]).of(
+                    d.body,
+                ),
+            log_in(w.body, self.head.half, self.reach()) == log_in(d.body, self.head.half, self.reach()),
+            held(w, self.kept()),
+            held(w, self.flushing@.take(self.cut@ as int)),
+        ensures
+            proposed(
+                w,
+                self.slot,
+                self.head,
+                self.next,
+                self.kept() + self.flushing@.take(self.cut@ as int),
+                self.flushing@.skip(self.cut@ as int),
+            ),
+    {
+        let all = self.all();
+        let (kept, flushing) = (self.kept(), self.flushing@);
+        let cut = self.cut@ as int;
+        let (mid, new) = (flushing.take(cut), flushing.skip(cut));
+        let half = self.head.half;
+        let (far, reach) = (self.next.safe, self.reach());
+        let (was, now) = (log_in(d.body, half, reach), log_in(w.body, half, reach));
+        assert(log_in(w.body, half, far) =~= now.subrange(0, far as int));
+        assert(log_in(d.body, half, far) =~= was.subrange(0, far as int));
+        assert(tail_in(w.body, half, far, reach) =~= now.subrange(far as int, reach as int));
+        assert(tail_in(d.body, half, far, reach) =~= was.subrange(far as int, reach as int));
+        assert(new =~= all.subrange(kept.len() + cut, (kept.len() + flushing.len()) as int));
+        same_part(all, new, kept.len() + cut, w.body, d.body);
+        assert forall|i: int| 0 <= i < (kept + mid).len() implies extent(#[trigger] (kept + mid)[i]).within(
+            w.body.len(),
+        ) && (extent((kept + mid)[i]).len > 0 ==> w.holds(
+            extent((kept + mid)[i]).addr as int,
+            extent((kept + mid)[i]).of(w.body),
+        )) by {
+            if i < kept.len() {
+                assert((kept + mid)[i] == kept[i]);
+            } else {
+                assert((kept + mid)[i] == mid[i - kept.len()]);
+            }
+        }
+    }
+
+    /// An encodable run with no bytes has no operations.
+    proof fn no_bytes_no_ops(ops: Seq<SpecStoredOp>)
+        requires
+            all_encodable(ops),
+        ensures
+            enc_log(ops).len() == 0 ==> ops.len() == 0,
+    {
+        if ops.len() > 0 {
+            dec_inverts_enc_op(ops.last(), Seq::empty());
+        }
+    }
+
+    /// Adding `op` to the pending operations leaves the three runs as they
+    /// are, but for `op` at the end of the last. Its data, if any, has not
+    /// been hashed yet.
+    proof fn grown(&self, op: SpecStoredOp)
+        requires
+            self.sure@ <= self.mark@ <= self.pending@.len(),
+        ensures
+            ({
+                let (was, now) = (self.pending@, self.pending@.push(op));
+                let (sure, mark) = (self.sure@ as int, self.mark@ as int);
+                &&& now.take(sure) == was.take(sure)
+                &&& now.subrange(sure, mark) == was.subrange(sure, mark)
+                &&& now.skip(mark) == was.skip(mark).push(op)
+                &&& enc_log(now.skip(mark)) == enc_log(was.skip(mark)) + crate::wire::enc_op(op)
+                &&& forall|body: Seq<u8>|
+                    #[trigger] batch_data(now.skip(mark), body) == batch_data(was.skip(mark), body) + extent(op).of(
+                        body,
+                    )
+            }),
+    {
+        let (was, now) = (self.pending@, self.pending@.push(op));
+        let (sure, mark) = (self.sure@ as int, self.mark@ as int);
+        assert(now.take(sure) =~= was.take(sure));
+        assert(now.subrange(sure, mark) =~= was.subrange(sure, mark));
+        assert(now.skip(mark) =~= was.skip(mark).push(op));
+        assert(was.skip(mark).push(op).drop_last() =~= was.skip(mark));
+    }
+
+    /// A write that misses every byte `image` has marked leaves on stable
+    /// storage the data that was there: of the durable history, of the
+    /// batch in flight where its head does not vouch for it, and of the
+    /// pending operations a commit may take as they are.
+    proof fn held_parts_survive(&self, image: Image, at: int, data: Seq<u8>)
+        requires
+            self.inv_on(self.disk.model()),
+            image.inv(self.all(), self.disk.model().body),
+            0 <= at,
+            data.len() > 0,
+            at + data.len() <= self.disk.model().body.len(),
+            forall|a: int| at <= a < at + data.len() ==> !image.marked(a),
+        ensures
+            ({
+                let w = self.disk.model().write(at, data);
+                &&& held(w, self.kept())
+                &&& self.flying ==> held(w, self.flushing@.take(self.cut@ as int))
+                &&& held(w, self.pending@.take(self.sure@ as int))
+            }),
+    {
+        let d = self.disk.model();
+        let w = d.write(at, data);
+        let all = self.all();
+        let (kept, flushing, pending) = (self.kept(), self.flushing@, self.pending@);
+        let mid = flushing.take(self.cut@ as int);
+        let sure = pending.take(self.sure@ as int);
+        image.tree_is_replay(all, d.body);
+        Self::write_misses(d, image, all, at, data);
+        assert forall|i: int| 0 <= i < all.len() && extent(#[trigger] all[i]).len > 0 && d.holds(
+            extent(all[i]).addr as int,
+            extent(all[i]).of(d.body),
+        ) implies w.holds(extent(all[i]).addr as int, extent(all[i]).of(w.body)) by {
+            let e = extent(all[i]);
+            // An overlap would be a byte both marked and not.
+            let a = if e.addr > at {
+                e.addr as int
+            } else {
+                at
+            };
+            if !(at + data.len() <= e.addr || e.addr + e.len <= at) {
+                assert(image.allowed()(a));
+            }
+            d.held_bytes_survive_write(e.addr as int, e.of(d.body), at, data);
+        }
+        assert forall|i: int| 0 <= i < kept.len() implies #[trigger] kept[i] == all[i] by {}
+        assert forall|i: int| 0 <= i < sure.len() implies #[trigger] sure[i] == all[kept.len() + flushing.len() + i] by {}
+        if self.flying {
+            assert forall|i: int| 0 <= i < mid.len() implies #[trigger] mid[i] == all[kept.len() + i] by {}
+            assert forall|i: int| 0 <= i < mid.len() implies #[trigger] mid[i] == (kept + mid)[kept.len() + i] by {}
+        }
+    }
+
+    /// What `finish` needs of the device once the flush in progress in
+    /// state `d` has ended.
+    proof fn flush_holds(&self, d: DiskView)
+        requires
+            self.inv_on(d),
+            d.late is Some,
+        ensures
+            ({
+                let e = d.flush_end();
+                &&& e.wf()
+                &&& e.body == d.body
+                &&& e.head == d.head
+                &&& e.stable_head == d.head
+                &&& e.late is None
+                &&& self.flying ==> e.holds(
+                    self.layout.log_at(self.next.half),
+                    log_in(d.body, self.next.half, self.next.len),
+                )
+                &&& e.holds(self.layout.log_at(self.head.half), log_in(d.body, self.head.half, self.head.len))
+                &&& held(e, self.kept() + self.flushing@)
+                &&& held(e, self.pending@.take(self.mark@ as int))
+            }),
+    {
+        let e = d.flush_end();
+        let late = d.late.unwrap();
+        let all = self.all();
+        let (kept, flushing, pending) = (self.kept(), self.flushing@, self.pending@);
+        let (sure, mark) = (self.sure@ as int, self.mark@ as int);
+        let covered = flushing + pending.subrange(sure, mark);
+        self.image.tree_is_replay(all, d.body);
+        d.held_bytes_survive_flush(self.layout.log_at(self.head.half), log_in(d.body, self.head.half, self.head.len));
+        if self.flying {
+            let at = self.layout.log_at(self.next.half);
+            assert(late.disjoint(set_int_range(at, at + self.next.len))) by {
+                range_set_properties::<int>(at, at + self.next.len);
+            }
+            d.flushed_bytes_are_held(at, self.next.len as int);
+        }
+        assert forall|i: int| 0 <= i < covered.len() && extent(#[trigger] covered[i]).len > 0 implies e.holds(
+            extent(covered[i]).addr as int,
+            extent(covered[i]).of(d.body),
+        ) && extent(covered[i]).within(d.body.len()) by {
+            if i < flushing.len() {
+                assert(covered[i] == all[kept.len() + i]);
+            } else {
+                assert(covered[i] == all[kept.len() + sure + i]);
+            }
+            d.flushed_bytes_are_held(extent(covered[i]).addr as int, extent(covered[i]).len as int);
+        }
+        let both = kept + flushing;
+        assert forall|i: int| 0 <= i < both.len() implies extent(#[trigger] both[i]).within(d.body.len()) && (extent(
+            both[i],
+        ).len > 0 ==> e.holds(extent(both[i]).addr as int, extent(both[i]).of(d.body))) by {
+            assert(both[i] == all[i]);
+            if i < kept.len() {
+                assert(both[i] == kept[i]);
+                if extent(both[i]).len > 0 {
+                    d.held_bytes_survive_flush(extent(both[i]).addr as int, extent(both[i]).of(d.body));
+                }
+            } else {
+                assert(both[i] == covered[i - kept.len()]);
+            }
+        }
+        let first = pending.take(mark);
+        assert forall|i: int| 0 <= i < first.len() implies extent(#[trigger] first[i]).within(d.body.len()) && (extent(
+            first[i],
+        ).len > 0 ==> e.holds(extent(first[i]).addr as int, extent(first[i]).of(d.body))) by {
+            assert(first[i] == all[kept.len() + flushing.len() + i]);
+            if i < sure {
+                assert(first[i] == pending.take(sure)[i]);
+                if extent(first[i]).len > 0 {
+                    d.held_bytes_survive_flush(extent(first[i]).addr as int, extent(first[i]).of(d.body));
+                }
+            } else {
+                assert(first[i] == covered[flushing.len() + i - sure]);
+            }
+        }
+    }
+
+    /// What `finish` needs of the device after a sync from state `d`.
+    proof fn sync_holds(&self, d: DiskView)
+        requires
+            self.inv_on(d),
+        ensures
+            ({
+                let e = d.sync();
+                &&& e.wf()
+                &&& e.holds(self.layout.log_at(self.head.half), log_in(d.body, self.head.half, self.reach()))
+                &&& e.holds(self.layout.log_at(self.head.half), log_in(d.body, self.head.half, self.head.len))
+                &&& held(e, self.kept() + self.flushing@)
+                &&& held(e, self.pending@.take(self.mark@ as int))
+                &&& held(e, self.pending@)
+            }),
+    {
+        let all = self.all();
+        let (kept, flushing, pending) = (self.kept(), self.flushing@, self.pending@);
+        self.image.tree_is_replay(all, d.body);
+        Self::sync_holds_all(d, self.image, all);
+        d.synced_bytes_are_held(self.layout.log_at(self.head.half), self.reach() as int);
+        d.synced_bytes_are_held(self.layout.log_at(self.head.half), self.head.len as int);
+        assert forall|i: int| 0 <= i < (kept + flushing).len() implies #[trigger] (kept + flushing)[i] == all[i] by {}
+        assert forall|i: int| 0 <= i < pending.len() implies #[trigger] pending[i] == all[kept.len() + flushing.len() + i] by {}
+        assert forall|i: int| 0 <= i < self.mark@ implies #[trigger] pending.take(self.mark@ as int)[i] == pending[i] by {}
     }
 
     /// Every extent of `ops` reads the same after a write that misses the
@@ -2208,6 +2938,8 @@ impl<D: Disk> Store<D> {
             !self.failed,
             self.inv(),
             !self.flying,
+            !self.waiting,
+            data.len() > 0,
             0 <= at,
             at + data.len() <= self.layout.data_at,
             ({
@@ -2246,12 +2978,15 @@ impl<D: Disk> Store<D> {
         ) by {
             assert(kept[i] == self.all()[i]);
         }
+        self.held_parts_survive(self.image, at, data);
+        assert(self.flushing@.take(self.cut@ as int) =~= Seq::<SpecStoredOp>::empty());
         self.same_bytes_keep(d, w);
     }
 
     /// A data write to blocks that were free leaves the invariant standing
     /// and every history reading as before. `before` is the image before
     /// the blocks were taken.
+    #[verifier::rlimit(30)]
     proof fn data_write_keeps_flight(&self, before: Image, at: int, data: Seq<u8>)
         requires
             !self.failed,
@@ -2289,24 +3024,28 @@ impl<D: Disk> Store<D> {
         Self::write_misses(d, before, self.all(), at, data);
         assert(log_in(w.body, half, self.reach()) =~= log_in(d.body, half, self.reach()));
         if let Some(late) = d.late {
-            if self.flying {
-                let run = set_int_range(at, at + data.len());
-                range_set_properties::<int>(at, at + data.len());
-                assert forall|i: int| 0 <= i < flushing.len() implies late.union(run).disjoint(
-                    set_int_range(
-                        extent(#[trigger] flushing[i]).addr as int,
-                        extent(flushing[i]).addr + extent(flushing[i]).len,
-                    ),
-                ) by {
-                    let e = extent(flushing[i]);
-                    range_set_properties::<int>(e.addr as int, e.addr + e.len);
-                    assert(flushing[i] == self.all()[kept.len() + i]);
-                    assert forall|a: int| e.addr <= a < e.addr + e.len implies !run.contains(a) by {
-                        assert(before.allowed()(a));
-                    }
+            let run = set_int_range(at, at + data.len());
+            let covered = flushing + self.pending@.subrange(self.sure@ as int, self.mark@ as int);
+            range_set_properties::<int>(at, at + data.len());
+            assert forall|i: int| 0 <= i < covered.len() implies late.union(run).disjoint(
+                set_int_range(
+                    extent(#[trigger] covered[i]).addr as int,
+                    extent(covered[i]).addr + extent(covered[i]).len,
+                ),
+            ) by {
+                let e = extent(covered[i]);
+                range_set_properties::<int>(e.addr as int, e.addr + e.len);
+                if i < flushing.len() {
+                    assert(covered[i] == self.all()[kept.len() + i]);
+                } else {
+                    assert(covered[i] == self.all()[kept.len() + self.sure@ + i]);
+                }
+                assert forall|a: int| e.addr <= a < e.addr + e.len implies !run.contains(a) by {
+                    assert(before.allowed()(a));
                 }
             }
         }
+        self.held_parts_survive(before, at, data);
         self.same_bytes_keep(d, w);
         assert(resolve_all(kept + flushing, w.body) =~= resolve_all(kept, w.body) + resolve_all(flushing, w.body));
         assert(resolve_all(kept + flushing, d.body) =~= resolve_all(kept, d.body) + resolve_all(flushing, d.body));

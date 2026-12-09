@@ -2,6 +2,9 @@ use super::error::StoreError;
 use super::image::Image;
 use super::layout::Layout;
 #[cfg(verus_keep_ghost)]
+use crate::digest::{digest, mix_nothing, mix_resumes};
+use crate::digest::{mix_more, START};
+#[cfg(verus_keep_ghost)]
 use crate::disk::DiskView;
 use crate::disk::{Crashed, Disk, Extent};
 #[cfg(verus_keep_ghost)]
@@ -34,7 +37,9 @@ pub open spec fn log_in(body: Seq<u8>, half: u64, len: u64) -> Seq<u8> {
 /// The history recovery reads from a crashed device.
 pub open spec fn recovered(c: Crashed) -> Option<Seq<SpecOp>> {
     match dec_head(c.head) {
-        Some((half, len)) if half <= 1 && len <= Layout::of(c.body.len()).room => match dec_log(
+        Some((half, len, sum)) if half <= 1 && len <= Layout::of(c.body.len()).room && sum == digest(
+            log_in(c.body, half, len),
+        ) => match dec_log(
             log_in(c.body, half, len),
         ) {
             Some(stored) => Some(resolve_all(stored, c.body)),
@@ -59,7 +64,7 @@ proof fn held_history_recovers(
         body.len() == d.stable.len(),
         half <= 1,
         len <= Layout::of(body.len()).room,
-        dec_head(c.head) == Some((half, len)),
+        dec_head(c.head) == Some((half, len, digest(log_in(body, half, len)))),
         d.holds(Layout::of(body.len()).log_at(half), log_in(body, half, len)),
         dec_log(log_in(body, half, len)) == Some(stored),
         forall|i: int|
@@ -91,6 +96,8 @@ pub struct Store<D: Disk> {
     half: u64,
     /// Committed length of the live log.
     len: u64,
+    /// Digest of the committed log.
+    sum: u64,
     /// Encoded pending operations.
     pend: Vec<u8>,
     /// Set by the first I/O error. Nothing touches the device afterwards.
@@ -146,7 +153,8 @@ impl<D: Disk> Store<D> {
             &&& self.len + self.pend@.len() <= self.layout.room
             &&& d.heads == set![d.head]
             &&& d.holds(self.layout.log_at(self.half), log_in(d.body, self.half, self.len))
-            &&& dec_head(d.head) == Some((self.half, self.len))
+            &&& dec_head(d.head) == Some((self.half, self.len, self.sum))
+            &&& self.sum == digest(log_in(d.body, self.half, self.len))
             &&& dec_log(log_in(d.body, self.half, self.len)) == Some(self.durable@)
             &&& self.pend@ == enc_log(self.pending@)
             &&& all_encodable(self.pending@)
@@ -196,9 +204,10 @@ impl<D: Disk> Store<D> {
                 &&& store@ == init()
             },
     {
-        let head = put_head(0, 0);
+        let head = put_head(0, 0, START);
         proof {
-            dec_head_inverts_enc(0, 0);
+            dec_head_inverts_enc(0, 0, START);
+            mix_nothing(START);
         }
         if disk.write_head(head.as_slice(), Ghost(allowed)).is_err() {
             return Err(StoreError::Io);
@@ -214,6 +223,7 @@ impl<D: Disk> Store<D> {
             layout,
             half: 0,
             len: 0,
+            sum: START,
             pend: Vec::new(),
             failed: false,
             durable: Ghost(Seq::empty()),
@@ -246,7 +256,7 @@ impl<D: Disk> Store<D> {
         let Ok(head) = disk.read_head() else {
             return Err(StoreError::Io);
         };
-        let Some((half, len)) = get_head(head.as_slice()) else {
+        let Some((half, len, sum)) = get_head(head.as_slice()) else {
             return Err(StoreError::Corrupt);
         };
         let layout = Layout::new(disk.capacity());
@@ -261,6 +271,9 @@ impl<D: Disk> Store<D> {
         let Ok(log) = disk.read(at, len as usize) else {
             return Err(StoreError::Io);
         };
+        if mix_more(START, log.as_slice()) != sum {
+            return Err(StoreError::Corrupt);
+        }
         let ghost body = disk.model().body;
         let mut image = Image::new(layout, Ghost(body));
         let mut pos: usize = 0;
@@ -307,6 +320,7 @@ impl<D: Disk> Store<D> {
             layout,
             half,
             len,
+            sum,
             pend: Vec::new(),
             failed: false,
             durable: Ghost(ops),
@@ -543,12 +557,14 @@ impl<D: Disk> Store<D> {
             self.failed = true;
             return Err(StoreError::Io);
         }
-        let head = put_head(self.half, len);
+        let sum = mix_more(self.sum, self.pend.as_slice());
+        let head = put_head(self.half, len, sum);
         let ghost synced = written.sync();
         let ghost body = written.body;
         let ghost moved = synced.write_head(head@);
         proof {
-            dec_head_inverts_enc(self.half, len);
+            dec_head_inverts_enc(self.half, len, sum);
+            mix_resumes(START, old_log, self.pend@);
             written.held_bytes_read_back(at as int, old_log);
             assert(log_in(body, self.half, self.len) =~= old_log);
             assert(log_in(body, self.half, len) =~= old_log + self.pend@);
@@ -580,6 +596,7 @@ impl<D: Disk> Store<D> {
             return Err(StoreError::Io);
         }
         self.len = len;
+        self.sum = sum;
         self.pend.clear();
         proof {
             self.durable@ = after;
@@ -740,12 +757,13 @@ impl<D: Disk> Store<D> {
             return Err(StoreError::Io);
         }
         let len = log.len() as u64;
-        let head = put_head(other, len);
+        let sum = mix_more(START, log.as_slice());
+        let head = put_head(other, len, sum);
         let ghost body = written.body;
         let ghost synced = written.sync();
         let ghost moved = synced.write_head(head@);
         proof {
-            dec_head_inverts_enc(other, len);
+            dec_head_inverts_enc(other, len, sum);
             image.tree_is_replay(ops, idle.body);
             assert forall|i: int| image.marked(i) implies idle.body[i] == body[i] by {
                 assert(image.layout().in_data(i));
@@ -784,6 +802,7 @@ impl<D: Disk> Store<D> {
         self.image = image;
         self.half = other;
         self.len = len;
+        self.sum = sum;
         self.pend.clear();
         proof {
             self.durable@ = ops;

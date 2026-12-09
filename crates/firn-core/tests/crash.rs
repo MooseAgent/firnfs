@@ -67,6 +67,11 @@ impl SimDisk {
         })))
     }
 
+    /// Flips one stored bit, as a failing medium would.
+    fn rot(&self, pick: impl FnOnce(&mut Sim) -> &mut u8) {
+        *pick(&mut self.0.borrow_mut()) ^= 1;
+    }
+
     fn set_budget(&self, budget: usize) {
         self.0.borrow_mut().budget = budget;
     }
@@ -306,4 +311,29 @@ fn checkpoint_keeps_the_tree_and_shortens_the_log() {
     assert!(store.free_blocks() > free);
     let recovered = Store::recover(disk.crash(&mut rng)).unwrap();
     assert_eq!(dump(&recovered), before);
+}
+
+#[test]
+fn a_flipped_bit_in_the_log_or_head_is_reported() {
+    let mut rng = Rng(3);
+    let disk = SimDisk::new(1 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let mut next_ino = ROOT;
+    for _ in 0..50 {
+        step(&mut rng, &mut store, &mut next_ino).unwrap();
+    }
+    store.commit().unwrap();
+    let committed = store.committed() as usize;
+    assert!(committed > 0);
+    drop(store);
+    for at in [0, committed / 2, committed - 1] {
+        let rotten = disk.crash(&mut rng);
+        rotten.rot(|sim| &mut sim.body[at]);
+        assert!(matches!(Store::recover(rotten), Err(StoreError::Corrupt)));
+    }
+    for at in [8, 16, 24, 39] {
+        let rotten = disk.crash(&mut rng);
+        rotten.rot(|sim| &mut sim.head[at]);
+        assert!(matches!(Store::recover(rotten), Err(StoreError::Corrupt)));
+    }
 }

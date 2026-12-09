@@ -113,7 +113,7 @@ impl<D: Disk> Store<D> {
 
     /// Starts an empty filesystem. Whatever the device held is given up, so
     /// the caller must allow every crash state.
-    pub fn format(mut disk: D, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (store: Result<
+    pub fn format_within(mut disk: D, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (store: Result<
         Store<D>,
         StoreError,
     >)
@@ -286,7 +286,7 @@ impl<D: Disk> Store<D> {
     /// Makes every pending operation durable, all or none. `allowed` is the
     /// caller's crash contract: recovery must see the old history or the new
     /// one.
-    pub fn commit(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<
+    pub fn commit_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<
         (),
         StoreError,
     >)
@@ -379,6 +379,42 @@ impl<D: Disk> Store<D> {
             assert(self.disk.model().body == synced.body);
         }
         Ok(())
+    }
+
+    pub fn format(disk: D) -> (store: Result<Store<D>, StoreError>)
+        ensures
+            store matches Ok(store) ==> {
+                &&& store.inv()
+                &&& !store.failed()
+                &&& store.durable() == Seq::<SpecOp>::empty()
+                &&& store.pending() == Seq::<SpecOp>::empty()
+                &&& store@ == init()
+            },
+    {
+        Self::format_within(disk, Ghost(|c: Crashed| true))
+    }
+
+    /// `commit_within` under the tightest contract.
+    pub fn commit(&mut self) -> (done: Result<(), StoreError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@,
+            match done {
+                Ok(()) => {
+                    &&& !final(self).failed()
+                    &&& final(self).durable() == old(self).durable() + old(self).pending()
+                    &&& final(self).pending() == Seq::<SpecOp>::empty()
+                },
+                Err(_) => final(self).failed(),
+            },
+    {
+        let ghost before = self.durable@;
+        let ghost after = self.durable@ + self.pending@;
+        self.commit_within(
+            Ghost(|c: Crashed| recovered(c) == Some(before) || recovered(c) == Some(after)),
+        )
     }
 
     pub fn has_failed(&self) -> (failed: bool)

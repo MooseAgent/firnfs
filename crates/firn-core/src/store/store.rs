@@ -2,9 +2,9 @@ use super::error::StoreError;
 use super::image::Image;
 use super::layout::Layout;
 use crate::disk::{Crashed, Disk, DiskView, Done, Extent, IoError, Pending};
-use crate::hash::Hasher;
 #[cfg(verus_keep_ghost)]
-use crate::hash::{blake3, no_collision};
+use crate::hash::{blake3, dec_digest_inverts_enc, enc_digest, no_collision};
+use crate::hash::{digest_of, Hasher};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
     apply, apply_adds_only_created, created, init, lookup, read, replay, replay_wf,
@@ -42,14 +42,25 @@ pub open spec fn tail_in(body: Seq<u8>, half: u64, from: u64, to: u64) -> Seq<u8
     body.subrange(at + from, at + to)
 }
 
-/// The data a run of operations refers to, end to end in log order.
-pub open spec fn batch_data(ops: Seq<SpecStoredOp>, body: Seq<u8>) -> Seq<u8>
+/// The digest of the data a write refers to, encoded. Empty for other
+/// operations.
+pub open spec fn sum_of(op: SpecStoredOp, body: Seq<u8>) -> Seq<u8> {
+    if op is Write {
+        enc_digest(blake3(extent(op).of(body)))
+    } else {
+        Seq::empty()
+    }
+}
+
+/// The data digests of a run of operations, end to end in log order.
+/// Each can be computed apart from the others.
+pub open spec fn batch_sums(ops: Seq<SpecStoredOp>, body: Seq<u8>) -> Seq<u8>
     decreases ops.len(),
 {
     if ops.len() == 0 {
         Seq::empty()
     } else {
-        batch_data(ops.drop_last(), body) + extent(ops.last()).of(body)
+        batch_sums(ops.drop_last(), body) + sum_of(ops.last(), body)
     }
 }
 
@@ -65,7 +76,7 @@ pub open spec fn accepted(h: Head, body: Seq<u8>) -> Option<Seq<SpecOp>> {
     if h.half <= 1 && h.safe <= h.len <= Layout::of(body.len()).room && blake3(log_in(body, h.half, h.len))
         == h.log {
         match (dec_log(log_in(body, h.half, h.safe)), dec_log(tail_in(body, h.half, h.safe, h.len))) {
-            (Some(old), Some(new)) => if fit(new, body.len()) && blake3(batch_data(new, body)) == h.data {
+            (Some(old), Some(new)) => if fit(new, body.len()) && blake3(batch_sums(new, body)) == h.data {
                 Some(resolve_all(old + new, body))
             } else {
                 None
@@ -123,7 +134,7 @@ spec fn settled(d: DiskView, slot: u64, head: Head, base: Seq<SpecStoredOp>, las
     &&& head.log == blake3(log_in(d.body, head.half, head.len))
     &&& dec_log(log_in(d.body, head.half, head.safe)) == Some(base)
     &&& dec_log(tail_in(d.body, head.half, head.safe, head.len)) == Some(last)
-    &&& head.data == blake3(batch_data(last, d.body))
+    &&& head.data == blake3(batch_sums(last, d.body))
     &&& held(d, base + last)
 }
 
@@ -149,26 +160,19 @@ spec fn proposed(
     &&& dec_log(log_in(d.body, next.half, next.safe)) == Some(old)
     &&& dec_log(tail_in(d.body, next.half, next.safe, next.len)) == Some(new)
     &&& fit(new, d.body.len())
-    &&& next.data == blake3(batch_data(new, d.body))
+    &&& next.data == blake3(batch_sums(new, d.body))
     &&& held(d, old)
 }
 
-proof fn batch_len(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
-    requires
-        a.len() == b.len(),
-        fit(ops, a.len()),
+proof fn sums_len(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     ensures
-        batch_data(ops, a).len() == batch_data(ops, b).len(),
+        batch_sums(ops, a).len() == batch_sums(ops, b).len(),
     decreases ops.len(),
 {
     if ops.len() > 0 {
-        assert(extent(ops.last()) == extent(ops[ops.len() - 1]));
-        assert forall|i: int| 0 <= i < ops.drop_last().len() implies extent(#[trigger] ops.drop_last()[i]).within(
-            a.len(),
-        ) by {
-            assert(ops.drop_last()[i] == ops[i]);
-        }
-        batch_len(ops.drop_last(), a, b);
+        dec_digest_inverts_enc(blake3(extent(ops.last()).of(a)));
+        dec_digest_inverts_enc(blake3(extent(ops.last()).of(b)));
+        sums_len(ops.drop_last(), a, b);
     }
 }
 
@@ -178,7 +182,7 @@ proof fn same_extents_same_batch(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     requires
         forall|i: int| 0 <= i < ops.len() ==> extent(#[trigger] ops[i]).of(a) == extent(ops[i]).of(b),
     ensures
-        batch_data(ops, a) == batch_data(ops, b),
+        batch_sums(ops, a) == batch_sums(ops, b),
         resolve_all(ops, a) == resolve_all(ops, b),
     decreases ops.len(),
 {
@@ -193,13 +197,11 @@ proof fn same_extents_same_batch(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     }
 }
 
-/// The converse: the extents have known lengths, so equal batch data
-/// splits into equal extents.
+/// The converse: every digest has the same length, so equal batch sums
+/// split into equal digests, and equal digests mean equal data.
 proof fn same_batch_same_extents(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     requires
-        a.len() == b.len(),
-        fit(ops, a.len()),
-        batch_data(ops, a) == batch_data(ops, b),
+        batch_sums(ops, a) == batch_sums(ops, b),
     ensures
         forall|i: int| 0 <= i < ops.len() ==> extent(#[trigger] ops[i]).of(a) == extent(ops[i]).of(b),
     decreases ops.len(),
@@ -207,16 +209,20 @@ proof fn same_batch_same_extents(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     if ops.len() > 0 {
         let front = ops.drop_last();
         let e = extent(ops.last());
-        assert(ops.last() == ops[ops.len() - 1]);
-        assert forall|i: int| 0 <= i < front.len() implies extent(#[trigger] front[i]).within(a.len()) by {
-            assert(front[i] == ops[i]);
+        let (x, y) = (batch_sums(front, a), batch_sums(front, b));
+        let (p, q) = (sum_of(ops.last(), a), sum_of(ops.last(), b));
+        sums_len(front, a, b);
+        assert(x =~= (x + p).subrange(0, x.len() as int));
+        assert(y =~= (y + q).subrange(0, y.len() as int));
+        assert(p =~= (x + p).subrange(x.len() as int, (x + p).len() as int));
+        assert(q =~= (y + q).subrange(y.len() as int, (y + q).len() as int));
+        if ops.last() is Write {
+            dec_digest_inverts_enc(blake3(e.of(a)));
+            dec_digest_inverts_enc(blake3(e.of(b)));
+            no_collision(e.of(a), e.of(b));
+        } else {
+            assert(e.of(a) =~= e.of(b));
         }
-        batch_len(front, a, b);
-        let (x, y) = (batch_data(front, a), batch_data(front, b));
-        assert(x =~= (x + e.of(a)).subrange(0, x.len() as int));
-        assert(y =~= (y + e.of(b)).subrange(0, y.len() as int));
-        assert(e.of(a) =~= (x + e.of(a)).subrange(x.len() as int, (x + e.of(a)).len() as int));
-        assert(e.of(b) =~= (y + e.of(b)).subrange(y.len() as int, (y + e.of(b)).len() as int));
         same_batch_same_extents(front, a, b);
         assert forall|i: int| 0 <= i < ops.len() implies extent(#[trigger] ops[i]).of(a) == extent(ops[i]).of(b) by {
             if i < front.len() {
@@ -290,7 +296,7 @@ proof fn accepted_is_intended(
     assert(log_in(body, next.half, next.safe) =~= log.subrange(0, next.safe as int));
     assert(tail_in(c.body, next.half, next.safe, next.len) =~= log.subrange(next.safe as int, next.len as int));
     assert(tail_in(body, next.half, next.safe, next.len) =~= log.subrange(next.safe as int, next.len as int));
-    no_collision(batch_data(new, c.body), batch_data(new, body));
+    no_collision(batch_sums(new, c.body), batch_sums(new, body));
     same_batch_same_extents(new, c.body, body);
     assert forall|i: int| 0 <= i < ops.len() implies extent(#[trigger] ops[i]).of(c.body) == extent(ops[i]).of(body) by {
         let e = extent(ops[i]);
@@ -556,7 +562,7 @@ impl<D: Disk> Store<D> {
         &&& self.reach() + self.pend@.len() <= self.layout.room
         &&& self.pend@ == enc_log(self.pending@)
         &&& all_encodable(self.pending@)
-        &&& self.data.fed() == batch_data(self.pending@, d.body)
+        &&& self.data.fed() == batch_sums(self.pending@, d.body)
         &&& self.waiting == d.late is Some
         &&& if self.flying {
             &&& proposed(d, self.slot, self.head, self.next, self.kept(), self.flushing@)
@@ -717,7 +723,7 @@ impl<D: Disk> Store<D> {
                     &&& h.log == blake3(log_in(body, h.half, h.len))
                     &&& dec_log(log_in(body, h.half, h.safe)) == Some(old@)
                     &&& dec_log(tail_in(body, h.half, h.safe, h.len)) == Some(new@)
-                    &&& h.data == blake3(batch_data(new@, body))
+                    &&& h.data == blake3(batch_sums(new@, body))
                     &&& log.fed() == log_in(body, h.half, h.len)
                     &&& ops@.len() == (old@ + new@).len()
                     &&& forall|i: int| 0 <= i < ops@.len() ==> (#[trigger] ops@[i])@ == (old@ + new@)[i]
@@ -765,7 +771,7 @@ impl<D: Disk> Store<D> {
                 accepted(*h, body) is Some ==> fit(new, body.len()),
                 batch@.len() == new.len(),
                 forall|i: int| 0 <= i < batch@.len() ==> (#[trigger] batch@[i])@ == new[i],
-                data.fed() == batch_data(new.take(k as int), body),
+                data.fed() == batch_sums(new.take(k as int), body),
                 fit(new.take(k as int), body.len()),
                 body == disk.model().body,
             decreases batch.len() - k,
@@ -783,9 +789,8 @@ impl<D: Disk> Store<D> {
                 let Ok(chunk) = disk.read(at.addr, at.len as usize) else {
                     return Err(StoreError::Io);
                 };
-                data.feed(chunk.as_slice());
+                data.feed_digest(&digest_of(chunk.as_slice()));
             } else {
-                assert(extent(new[k as int]).of(body) =~= Seq::<u8>::empty());
                 assert(data.fed() + Seq::<u8>::empty() =~= data.fed());
             }
             proof {
@@ -831,7 +836,7 @@ impl<D: Disk> Store<D> {
                 &&& head.log == blake3(log_in(body, head.half, head.len))
                 &&& dec_log(log_in(body, head.half, head.safe)) == Some(old@)
                 &&& dec_log(tail_in(body, head.half, head.safe, head.len)) == Some(new@)
-                &&& head.data == blake3(batch_data(new@, body))
+                &&& head.data == blake3(batch_sums(new@, body))
                 &&& log.fed() == log_in(body, head.half, head.len)
                 &&& ops@.len() == (old@ + new@).len()
                 &&& forall|i: int| 0 <= i < ops@.len() ==> (#[trigger] ops@[i])@ == (old@ + new@)[i]
@@ -1041,7 +1046,7 @@ impl<D: Disk> Store<D> {
             assert(store.all() =~= kept);
             assert(store.flushing() =~= Seq::<SpecOp>::empty());
             assert(store.pending() =~= Seq::<SpecOp>::empty());
-            assert(batch_data(none, body) =~= Seq::<u8>::empty());
+            assert(batch_sums(none, body) =~= Seq::<u8>::empty());
             assert(enc_log(none) =~= Seq::<u8>::empty());
         }
         Ok(store)
@@ -1102,7 +1107,7 @@ impl<D: Disk> Store<D> {
             assert(self.kept() + self.flushing@ + pending.push(op@) =~= ops.push(op@));
             assert(resolve_all(pending.push(op@), body) =~= resolve_all(pending, body).push(resolve(op@, body)));
             assert(extent(op@).of(body) =~= Seq::<u8>::empty());
-            assert(batch_data(pending.push(op@), body) =~= batch_data(pending, body));
+            assert(batch_sums(pending.push(op@), body) =~= batch_sums(pending, body));
             self.pending@ = pending.push(op@);
         }
         Ok(())
@@ -1192,7 +1197,7 @@ impl<D: Disk> Store<D> {
         }
         self.image.absorb(&op, Ghost(ops), Ghost(body))?;
         put_op(&mut self.pend, &op);
-        self.data.feed(chunk);
+        self.data.feed_digest(&digest_of(chunk));
         proof {
             let pending = self.pending@;
             assert(pending.push(op@).drop_last() =~= pending);
@@ -1878,7 +1883,7 @@ impl<D: Disk> Store<D> {
             self.image.tree_is_replay(self.all(), body);
             image.tree_is_replay(ops, body);
             assert(tail_in(body, other, len, len) =~= enc_log(none));
-            assert(batch_data(none, body) =~= Seq::<u8>::empty());
+            assert(batch_sums(none, body) =~= Seq::<u8>::empty());
             assert(ops + none =~= ops);
             quiet.quiet_bytes_are_held(at, len as int);
             assert forall|i: int| 0 <= i < ops.len() && extent(#[trigger] ops[i]).len > 0 implies quiet.holds(

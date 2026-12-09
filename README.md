@@ -58,7 +58,7 @@ log half 0 | log half 1 | data blocks (4096 bytes each)
 - A write first puts its bytes into free blocks, then updates the in-memory block map and queues a small record that names the extent. The record carries no data.
 - Nothing is overwritten in place. Overwriting a block allocates a new one. Blocks are freed only at a checkpoint, so every block the durable history refers to stays intact until the head has moved past that history.
 - Each successful operation is appended, encoded, to a pending buffer.
-- A commit appends the pending buffer to the log, writes a head, and flushes once. The head names the log's length, the BLAKE3 digest of the log, and the digest of the data the batch wrote. There are two head slots, and a commit writes the one that does not hold the newest head.
+- A commit appends the pending buffer to the log, writes a head, and flushes once. The head names the log's length, the BLAKE3 digest of the log, and a digest over the digests of each write's data in the batch. Each write's digest can be computed on its own. There are two head slots, and a commit writes the one that does not hold the newest head.
 - A crash can leave the new head with only part of its batch. Recovery takes the newest head whose digests match the device and otherwise the other head, whose batch an earlier flush made durable. So one flush is enough: the digests tell a whole batch from a torn one.
 - The flush runs outside the store. Operations go on meanwhile and collect in the next batch. Their data lands only in free blocks, so it cannot disturb the batch being flushed.
 - Recovery replays the log. It reads file data only for the newest batch, to check its digest.

@@ -8,7 +8,7 @@ use vstd::slice::slice_subrange;
 verus! {
 
 /// "firnfs", NUL, format version 3.
-pub const MAGIC: u64 = 0x0300_7366_6e72_6966;
+pub const MAGIC: u64 = 0x0400_7366_6e72_6966;
 
 /// Bytes before the seal.
 pub const NAMED_LEN: usize = 104;

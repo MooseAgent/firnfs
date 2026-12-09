@@ -66,7 +66,22 @@ log half 0 | log half 1 | data blocks (4096 bytes each)
 
 So the on-disk format is two head slots, an operation log, and data blocks. The tree itself is not stored.
 
-The choices follow from current hardware. Memory is large enough to hold the metadata of a big tree, so lookups never touch the device. Flash has no seek cost, so data goes wherever a free run is, and never overwriting in place costs nothing. A flush is the expensive device call, so many operations share one.
+The choices follow from current hardware. Memory is large enough to hold the metadata of a big tree, so lookups never touch the device. Flash has no seek cost, so data goes wherever a free run is, and never overwriting in place costs nothing. The expensive device calls are a flush and a round trip that has to wait for another, so a commit is one wave of writes and one flush, shared by many operations. See [Hardware assumed](#hardware-assumed).
+
+## Hardware assumed
+
+Three kinds of device, by what a durable write costs. The figures are from published measurements and vendor data, not ours, except the last row.
+
+| Device | Write, one at a time | Flush | What limits a commit |
+| --- | --- | --- | --- |
+| Local NVMe with power-loss protection | about 10 µs | about free: an acknowledged write is durable | CPU per request |
+| Local NVMe without it | about 10 µs | 0.5 to 3 ms | the number of flushes |
+| Network volume | 40 µs to 2 ms | free or absent | round trips that wait for each other, and the number of requests |
+| The VM used for the numbers below | 39 µs | none is sent | the same as a network volume |
+
+Other figures the design leans on. A PCIe 5.0 drive takes 6 to 10 GB/s of sequential writes, which is more than one core hashes, so hashing has to spread over cores. A read costs several times a write on a local drive, so the write path should not read. Requests of 128 KiB and more make the per-request CPU cost vanish. Network volumes charge and throttle per request.
+
+One rule serves all three kinds: a commit is one wave of writes that do not wait for each other, then at most one flush. The digests in the head are what allow that, since no write has to land before another.
 
 ## Model
 
@@ -177,9 +192,9 @@ Requests that only read share the lock. Two parallel cold reads of 768 MiB files
 
 The kernel's writeback cache is off by default. With `--writeback-cache` the kernel batches small writes, and random 4 KiB overwrites rose to between 66,000 and 91,000 per second over io_uring. The kernel then also owns file times and sends them in requests of their own: create fell by about 20%, unlink by 35%, and append with `fsync` by 40%. firnfs already acknowledges a write without waiting for the device, so the second cache buys little elsewhere.
 
-The commit numbers flatter the design on this VM, where `fdatasync` costs about 0.1 ms. On a device that really flushes, the commit rate is the flush rate.
+This VM's disk is a virtio device on a filesystem mounted `nobarrier`, so no flush reaches the device and `fdatasync` only waits for the writes. One direct 4 KiB write takes 39 microseconds here, a read 38, a 128 KiB write 60, and `fdatasync` after a direct write 1. So the commit numbers measure round trips, not flushes. On a drive without power-loss protection the commit rate is the flush rate.
 
-A durable commit is one flush. In one session the median `fsync` after a 512-byte append took 80 to 87 microseconds on firnfs and 71 to 72 on ext4; with two flushes per commit it had been about 110 against 50. The write before it takes about 15 microseconds on firnfs and 2 on ext4, which is most of what is left of the gap in that row. Hashing is not a cost that shows: BLAKE3 ran at 3.6 GiB/s on 4 KiB inputs and 5.8 GiB/s on 1 MiB inputs on one core here.
+A durable commit is one wave of writes and one flush. In one session the median `fsync` after a 512-byte append took 80 to 87 microseconds on firnfs and 71 to 72 on ext4; with two waves per commit it had been about 110 against 50. The write before it takes about 15 microseconds on firnfs and 2 on ext4, which is most of what is left of the gap in that row. Hashing is not a cost that shows: BLAKE3 ran at 3.6 GiB/s on 4 KiB inputs and 5.8 GiB/s on 1 MiB inputs on one core here.
 
 A sequential write now costs about 1.2 seconds of CPU per GiB in copies, against 0.25 for a plain file, and the device takes the same gigabyte in 0.24 seconds. So the copies, not the device or the commit, are what is left.
 
@@ -217,15 +232,16 @@ Stronger than typical Linux filesystems:
 
 ## Roadmap
 
-In priority order:
+In priority order. Each item follows from [Hardware assumed](#hardware-assumed).
 
-1. Fewer copies per written byte. Today there are three: into the kernel's cache, into the server, and into the image's cache. Direct I/O to the device removes the last one. A write also still holds the lock while its data is copied.
-2. Direct I/O for data blocks, then the kernel's extent-mapped I/O for FUSE once it is merged, so file data stops passing through the server.
-3. Incremental checkpoints, so the cost follows what changed and not the size of the tree.
-4. Prove the shell's widening of unaligned writes, or move it into the store.
-5. Digests of data blocks, kept in the write record, so damage to old data is caught on read.
-6. A bitmap allocator with per-group summaries in place of one byte per block.
-7. Extended attributes and hard links, if real workloads need them.
+1. Data writes outside the lock. A write leases free blocks under the lock, fills and hashes them without it, and records the operation under it. The device model gains leases, and the allocator tells lent blocks from used ones. The head's data digest becomes a digest of per-write digests, so hashing runs on the writer's core.
+2. Direct, asynchronous device I/O on a raw block device: data in chunks of 128 KiB, the log padded to 4 KiB, and a commit submitted as one wave. This removes the copy into the image's cache and the host filesystem from the path.
+3. The commit record at the end of the log write, in place of a separate head write. One request fewer per commit.
+4. Stored metadata and incremental checkpoints, so mount time and checkpoint cost follow what changed and the tree need not fit in one log half. This needs a design first.
+5. Prove the shell's widening of unaligned writes, or move it into the store, without reading from the device.
+6. Allocation per core, placement hints that keep the log and data apart on the device, and discard of freed blocks.
+7. Digests of old data checked on read. They have to be per block and stored, at 32 bytes per 4 KiB.
+8. A bitmap allocator, then extended attributes and hard links if real workloads need them.
 
 ## Name
 

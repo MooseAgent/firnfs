@@ -157,4 +157,30 @@ pub proof fn apply_preserves_wf(t: Tree, op: SpecOp)
     }
 }
 
+/// Inodes an operation may add to the tree.
+pub open spec fn created(op: SpecOp) -> Set<Ino> {
+    match op {
+        Op::Create { ino, .. } => set![ino],
+        _ => Set::empty(),
+    }
+}
+
+pub proof fn apply_adds_only_created(t: Tree, op: SpecOp)
+    requires
+        wf(t),
+    ensures
+        apply(t, op) matches Ok(u) ==> u.dom().subset_of(t.dom().union(created(op))),
+{
+    match op {
+        Op::Unlink { at } => {
+            assert(has_entry(t, at) ==> t.contains_key(target(t, at)));
+        },
+        Op::Rename { from, to } => {
+            assert(has_entry(t, from) ==> t.contains_key(target(t, from)));
+            assert(has_entry(t, to) ==> t.contains_key(target(t, to)));
+        },
+        _ => {},
+    }
+}
+
 } // verus!

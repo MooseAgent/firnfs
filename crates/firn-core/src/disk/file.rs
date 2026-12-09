@@ -3,6 +3,7 @@ use super::DiskView;
 use super::{Crashed, Disk, Done, IoError, Pending};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use vstd::prelude::*;
@@ -100,6 +101,13 @@ impl FileDisk {
             .create_new(true)
             .open(path)?;
         file.set_len(size)?;
+        // In a sparse image every flush also waits for the host filesystem
+        // to journal the blocks it just allocated.
+        // SAFETY: plain syscall on an open descriptor.
+        match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, size as libc::off_t) } {
+            0 | libc::EOPNOTSUPP | libc::EINVAL => {}
+            errno => return Err(io::Error::from_raw_os_error(errno)),
+        }
         drop(file);
         Self::open(path)
     }

@@ -65,6 +65,8 @@ log half 0 | log half 1 | data blocks (4096 bytes each)
 - Recovery replays the log. It reads file data only for the newest batch, to check its digest.
 - A checkpoint keeps the log short and frees blocks. The head says which log half is live. A checkpoint writes a fresh log that rebuilds the current tree into the idle half, flushes it, writes a head that names it, flushes again, and then treats every block the new log does not name as free. It runs at mount, when the log has doubled since the last checkpoint, and when the log or the data region is full.
 
+The head also records the size of the device the filesystem was made for, since the layout follows from it, and a set of feature flags, none defined yet. A mount refuses a device of another size and a filesystem with a flag it does not know.
+
 So the on-disk format is two head slots, an operation log, and data blocks. The tree itself is not stored.
 
 The choices follow from current hardware. Memory is large enough to hold the metadata of a big tree, so lookups never touch the device. Flash has no seek cost, so data goes wherever a free run is, and never overwriting in place costs nothing. The expensive device calls are a flush and a round trip that has to wait for another, so a commit is one wave of writes and one flush, shared by many operations. See [Hardware assumed](#hardware-assumed).
@@ -244,12 +246,11 @@ The aim is a filesystem you can put data you care about on. It is not there. Unt
 
 Before the format is fixed:
 
-1. Geometry in the head. Where the log and the data are is computed from the size of the device today, so an image that is resized, or a device that reports another size, reads as a different layout. The head should record the geometry and a mount should check it.
-2. An identity and feature flags in the head, so a later addition can be refused by old code and ignored where that is safe.
-3. Stored metadata and incremental checkpoints. Today the tree has to fit in memory and in one log half, a mount replays the whole log, and a checkpoint rewrites all of it with operations waiting. This changes the format more than anything else here and needs a design first.
-4. What a node is: hard links, extended attributes, change and access times. Each changes the model and the log records. Decide which are in before the format is fixed, and say which are out for good.
-5. A second copy of the metadata, or a reasoned decision against one. Today one unreadable sector in the log or under both heads loses the filesystem.
-6. Whether file data carries digests that are checked on read. They have to be per block and stored, at 32 bytes per 4 KiB.
+1. Stored metadata and incremental checkpoints. Today the tree has to fit in memory and in one log half, a mount replays the whole log, and a checkpoint rewrites all of it with operations waiting. This changes the format more than anything else here and needs a design first.
+2. What a node is: hard links, extended attributes, change and access times. Each changes the model and the log records. Decide which are in before the format is fixed, and say which are out for good.
+3. A second copy of the metadata, or a reasoned decision against one. Today one unreadable sector in the log or under both heads loses the filesystem.
+4. Whether file data carries digests that are checked on read. They have to be per block and stored, at 32 bytes per 4 KiB.
+5. Growing a filesystem. The head records the size the layout was made for and a mount refuses any other, so a resized image is refused, not misread. Growing needs a tool that rewrites the layout.
 
 Before it holds data you care about:
 

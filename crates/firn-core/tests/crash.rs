@@ -153,10 +153,14 @@ fn dump(fs: &Fs) -> Dump {
         let link = node.link.as_ref().map(|link| (link.dir, link.name.clone()));
         let body = match &node.body {
             Body::File(data) => Ok(data.clone()),
-            Body::Dir(names) => Err(names
-                .iter()
-                .map(|(name, ino)| (name.to_vec(), ino))
-                .collect()),
+            Body::Dir(names) => {
+                let mut listed: Vec<_> = names
+                    .iter()
+                    .map(|(name, ino)| (name.to_vec(), ino))
+                    .collect();
+                listed.sort();
+                Err(listed)
+            }
         };
         (*ino, node.meta, link, body)
     };

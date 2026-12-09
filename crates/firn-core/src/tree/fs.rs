@@ -43,11 +43,12 @@ fn valid_name(name: &Vec<u8>) -> (valid: bool)
 
 impl Fs {
     pub closed spec fn inv(&self) -> bool {
-        btree_map_inv(&self.nodes) && wf(self@)
+        self.sound() && wf(self@)
     }
 
     spec fn sound(&self) -> bool {
-        btree_map_inv(&self.nodes)
+        &&& btree_map_inv(&self.nodes)
+        &&& forall|ino: Ino| #[trigger] self.nodes@.contains_key(ino) ==> self.nodes@[ino].inv()
     }
 
     pub fn new() -> (fs: Fs)
@@ -77,7 +78,7 @@ impl Fs {
             self.sound(),
         ensures
             match node {
-                Some(node) => self@.contains_key(ino) && node@ == self@[ino],
+                Some(node) => self@.contains_key(ino) && node@ == self@[ino] && node.inv(),
                 None => !self@.contains_key(ino),
             },
     {
@@ -92,6 +93,7 @@ impl Fs {
             final(self).sound(),
             final(self)@ == old(self)@.remove(ino),
             node@ == old(self)@[ino],
+            node.inv(),
     {
         let node = self.nodes.remove(&ino).unwrap();
         assert(self@ =~= old(self)@.remove(ino));
@@ -101,6 +103,7 @@ impl Fs {
     fn put(&mut self, ino: Ino, node: Node)
         requires
             old(self).sound(),
+            node.inv(),
         ensures
             final(self).sound(),
             final(self)@ == old(self)@.insert(ino, node@),
@@ -114,7 +117,7 @@ impl Fs {
             self.sound(),
         ensures
             match names {
-                Ok(names) => model::dir_at(self@, dir) is Ok && names@ == self@[dir].names(),
+                Ok(names) => model::dir_at(self@, dir) is Ok && names@ == self@[dir].names() && names.inv(),
                 Err(e) => model::dir_at(self@, dir) == Err::<(), Error>(e),
             },
     {
@@ -132,7 +135,8 @@ impl Fs {
             self.sound(),
         ensures
             match names {
-                Ok(names) => model::linked_dir_at(self@, dir) is Ok && names@ == self@[dir].names(),
+                Ok(names) => model::linked_dir_at(self@, dir) is Ok && names@ == self@[dir].names()
+                    && names.inv(),
                 Err(e) => model::linked_dir_at(self@, dir) == Err::<(), Error>(e),
             },
     {
@@ -494,13 +498,13 @@ impl Fs {
             }
             assert(other@.dom().subset_of(self@.dom()));
             vstd::set_lib::lemma_subset_equality(other@.dom(), self@.dom());
-            assert(self@ =~= other@);
+            model::links_determine_names(self@, other@);
         }
         true
     }
 
     spec fn agree(a: Tree, b: Tree, ino: Ino) -> bool {
-        b.contains_key(ino) ==> a.contains_key(ino) && a[ino] == b[ino]
+        b.contains_key(ino) ==> a.contains_key(ino) && model::same_but_names(a[ino], b[ino])
     }
 
     fn agrees_at(&self, other: &Fs, ino: Ino) -> (yes: bool)
@@ -508,11 +512,11 @@ impl Fs {
             self.sound(),
             other.sound(),
         ensures
-            yes == Self::agree(self@, other@, ino),
+            yes ==> Self::agree(self@, other@, ino),
     {
         match (self.peek(ino), other.peek(ino)) {
             (_, None) => true,
-            (Some(mine), Some(theirs)) => mine.same(theirs),
+            (Some(mine), Some(theirs)) => mine.same_but_names(theirs),
             (None, Some(_)) => false,
         }
     }

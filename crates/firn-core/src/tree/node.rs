@@ -54,6 +54,13 @@ pub fn copy(link: &Link<Vec<u8>>) -> (out: Link<Vec<u8>>)
 }
 
 impl Node {
+    pub open spec fn inv(&self) -> bool {
+        match self.body {
+            Body::Dir(names) => names.inv(),
+            Body::File(_) => true,
+        }
+    }
+
     pub fn is_dir(&self) -> (dir: bool)
         ensures
             dir == self@.body is Dir,
@@ -64,9 +71,11 @@ impl Node {
         }
     }
 
-    pub fn same(&self, other: &Node) -> (eq: bool)
+    /// Directory contents are not compared: in a well-formed tree the
+    /// links determine them.
+    pub fn same_but_names(&self, other: &Node) -> (eq: bool)
         ensures
-            eq == (self@ == other@),
+            eq ==> model::same_but_names(self@, other@),
     {
         let meta = self.meta.mode == other.meta.mode && self.meta.uid == other.meta.uid
             && self.meta.gid == other.meta.gid && self.meta.mtime == other.meta.mtime;
@@ -81,13 +90,15 @@ impl Node {
                 assert(eq ==> a@ =~= b@);
                 eq
             },
-            (Body::Dir(a), Body::Dir(b)) => a.same(b),
+            (Body::Dir(_), Body::Dir(_)) => true,
             _ => false,
         };
         meta && link && body
     }
 
     pub fn has_no_names(&self) -> (none: bool)
+        requires
+            self.inv(),
         ensures
             none == self@.names().dom().is_empty(),
     {
@@ -102,8 +113,10 @@ impl Node {
 
     pub fn insert_name(&mut self, name: Vec<u8>, ino: Ino)
         requires
+            old(self).inv(),
             old(self)@.body is Dir,
         ensures
+            final(self).inv(),
             final(self)@ == with_names(old(self)@, old(self)@.names().insert(name@, ino)),
     {
         match &mut self.body {
@@ -114,8 +127,10 @@ impl Node {
 
     pub fn remove_name(&mut self, name: &[u8])
         requires
+            old(self).inv(),
             old(self)@.body is Dir,
         ensures
+            final(self).inv(),
             final(self)@ == with_names(old(self)@, old(self)@.names().remove(name@)),
     {
         match &mut self.body {
@@ -126,9 +141,11 @@ impl Node {
 
     pub fn splice(&mut self, off: usize, src: &[u8], mtime: u64)
         requires
+            old(self).inv(),
             old(self)@.body is File,
             off + src.len() <= usize::MAX,
         ensures
+            final(self).inv(),
             final(self)@ == with_data(old(self)@, model::spliced(old(self)@.data(), off as nat, src@), mtime),
     {
         match &mut self.body {
@@ -140,8 +157,10 @@ impl Node {
 
     pub fn resize(&mut self, len: usize, mtime: u64)
         requires
+            old(self).inv(),
             old(self)@.body is File,
         ensures
+            final(self).inv(),
             final(self)@ == with_data(old(self)@, model::resized(old(self)@.data(), len as nat), mtime),
     {
         match &mut self.body {

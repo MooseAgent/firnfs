@@ -6,9 +6,9 @@ use engine::{Durability, Engine};
 use firn_core::disk::FileDisk;
 use firn_core::model::{Meta, Op, ROOT};
 use firn_core::store::Store;
-use fuser::{Config, MountOption};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 const USAGE: &str = "\
@@ -21,6 +21,9 @@ mount  serves <image> at <mountpoint> until it is unmounted
 --commit-ms <n>  commit pending work every n milliseconds (default 50)
 --relaxed        fsync returns at once; a crash may lose one commit
                  interval of acknowledged work, never its ordering";
+
+/// The kernel checks permissions, so the server never has to.
+const MOUNT_OPTIONS: &str = "fsname=firnfs,subtype=firnfs,default_permissions,nosuid,nodev";
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -92,12 +95,10 @@ fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failur
     let engine =
         Engine::open(FileDisk::open(image)?, durability).map_err(|e| format!("recover: {e:?}"))?;
     engine.spawn_committer(every);
-    let mut config = Config::default();
-    config.mount_options = vec![
-        MountOption::FSName("firnfs".into()),
-        MountOption::Subtype("firnfs".into()),
-        MountOption::DefaultPermissions,
-    ];
-    fuser::mount(fuse::Mount::new(engine), mountpoint, &config)?;
+    let dev = firn_fuse::mount(mountpoint, MOUNT_OPTIONS)?;
+    firn_fuse::serve(dev, Arc::new(fuse::Mount::new(engine.clone())))?;
+    engine
+        .commit()
+        .map_err(|e| format!("final commit: {e:?}"))?;
     Ok(())
 }

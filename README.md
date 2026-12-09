@@ -33,7 +33,7 @@ Stated against the model: the durable state is always a prefix of the operation 
 - The model in `model/`. It is the definition of correct, so it has to be read.
 - The device model in `disk/mod.rs`: a 40-byte head write is atomic, an unsynced body write may leave any bytes in its range, and sync makes earlier writes durable. `disk/file.rs` implements it over a file with no proof.
 - The specifications vstd assumes of the Rust standard library.
-- All of `crates/firnfs`: the FUSE adapter, the lock, inode allocation, the translation of nodes into attributes and directory listings, and the widening of a write to block edges.
+- All of `crates/firn-fuse`, which speaks the FUSE protocol to the kernel, and all of `crates/firnfs`: the FUSE adapter, the lock, inode allocation, the translation of nodes into attributes and directory listings, and the widening of a write to block edges.
 
 ## What is not proved
 
@@ -96,7 +96,8 @@ crates/firn-core    verified library
   digest.rs         checksum
   disk/             device model (trusted) and file-backed device (trusted)
   store/            layout, block allocator, commit, checkpoint, recovery
-crates/firnfs       unverified shell: CLI, lock, FUSE adapter
+crates/firn-fuse    unverified transport: the FUSE protocol over /dev/fuse and io_uring
+crates/firnfs       unverified shell: CLI, lock, request handlers
 ```
 
 ## Build and verify
@@ -119,6 +120,14 @@ fusermount3 -u /mnt/firn
 ```
 
 `mount` runs in the foreground. It needs `fusermount3` on `PATH`.
+
+Requests travel over `/dev/fuse` by default. On Linux 6.14 or later the kernel can deliver them over io_uring, one queue per CPU, and firnfs then answers each request on the core its caller runs on. This is off in the kernel by default. To turn it on, as root, before mounting:
+
+```
+echo Y > /sys/module/fuse/parameters/enable_uring
+```
+
+If the kernel does not offer it, or a queue cannot be set up, firnfs stays on `/dev/fuse`.
 
 Durability:
 
@@ -154,11 +163,21 @@ Through the mount, against ext4 on the same disk, one run each:
 | Append 512 bytes, then `fsync` | 3,100 to 5,700 /s | 9,600 /s |
 | Unlink | 10,600 /s | 200,000 /s |
 
-Cached reads match ext4, because the kernel serves them without calling the server. Everything that has to reach the server is slower, by 3 to 20 times for metadata. The store is not the limit there: it does two orders of magnitude more operations per second than the mount delivers. The limit is FUSE. Creating a small file takes about six requests, each a round trip between the kernel and the server process.
+Cached reads match ext4, because the kernel serves them without calling the server. Everything that has to reach the server is slower, by 3 to 20 times for metadata. The store is not the limit there: it does two orders of magnitude more operations per second than the mount delivers. The limit is the number of requests and the cost of each. Creating, writing and closing a small file takes about five requests, each a round trip between the kernel and the server process.
+
+The table above is over `/dev/fuse`. There a round trip costs about 28 us on this VM when the server wakes on another core, and about 3 us on the same core. Over io_uring the server always answers on the caller's core. Same build, two runs of each transport:
+
+| Workload | `/dev/fuse` | io_uring |
+| --- | --- | --- |
+| `stat` of a missing name (one round trip) | 32,000 to 89,000 /s | 176,000 to 178,000 /s |
+| Create a 4 KiB file | 4,800 to 4,900 /s | 9,300 to 9,400 /s |
+| Unlink | 11,400 to 12,500 /s | 25,400 to 26,200 /s |
+
+Sequential and random writes did not change beyond the noise. The cross-core cost is probably higher in a VM than on bare metal, so expect a smaller gain there.
 
 The commit numbers flatter the design on this VM, where `fdatasync` costs about 0.1 ms. On a device that really flushes, the commit rate is the flush rate.
 
-This is not yet competitive with a mature in-kernel filesystem for metadata-heavy or write-heavy work. Closing the gap needs a faster transport (FUSE over io_uring, or a kernel module), direct I/O to the device so data is not copied through the page cache twice, and commits that do not hold the lock.
+This is not yet competitive with a mature in-kernel filesystem for metadata-heavy or write-heavy work. Closing the gap further needs fewer requests per operation, direct I/O to the device so data is not copied through the page cache twice, and an engine that does not serialize every request behind one lock.
 
 ## Differences from POSIX
 
@@ -187,18 +206,20 @@ Stronger than typical Linux filesystems:
 - File data is not checksummed.
 - After the first I/O error the store stops writing to the device, and later mutations fail with `EIO`. A remount recovers the last commit.
 - Through FUSE, metadata operations are several times slower than an in-kernel filesystem. See [Performance](#performance).
+- Kernels that speak a FUSE protocol older than 7.36 are not supported.
 
 ## Roadmap
 
 In priority order:
 
 1. Commit without stalling operations, by handing the pending buffer to a committer. The invariant then has three histories: durable, in flight, and pending.
-2. A faster path to the kernel and to the device: FUSE over io_uring, and direct I/O for data blocks.
-3. Incremental checkpoints, so the cost follows what changed and not the size of the tree.
-4. Prove the shell's widening of unaligned writes, or move it into the store.
-5. Checksums on data blocks, kept in the write record.
-6. A bitmap allocator with per-group summaries in place of one byte per block.
-7. Extended attributes and hard links, if real workloads need them.
+2. Let requests on different cores run in parallel: shared reads, and a short exclusive section for changes.
+3. Direct I/O for data blocks, then the kernel's extent-mapped I/O for FUSE once it is merged, so file data stops passing through the server.
+4. Incremental checkpoints, so the cost follows what changed and not the size of the tree.
+5. Prove the shell's widening of unaligned writes, or move it into the store.
+6. Checksums on data blocks, kept in the write record.
+7. A bitmap allocator with per-group summaries in place of one byte per block.
+8. Extended attributes and hard links, if real workloads need them.
 
 ## Name
 

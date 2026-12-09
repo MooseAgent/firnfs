@@ -3,6 +3,7 @@
 use crate::attr::{attr, errno, kind, nanos, now, PERM_MASK};
 use crate::engine::{link, Engine, State};
 use firn_core::model::{Ino, Meta, Op, BLOCK, NAME_MAX, ROOT};
+use firn_core::store::StoreError;
 use firn_core::tree::Body;
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags,
@@ -15,6 +16,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -36,7 +38,7 @@ pub struct Mount {
     /// Directory listings, snapshotted at `opendir` so paging through one is
     /// stable under concurrent changes.
     listings: Mutex<HashMap<u64, Arc<[Listed]>>>,
-    next_handle: Mutex<u64>,
+    next_handle: AtomicU64,
 }
 
 impl Mount {
@@ -44,7 +46,7 @@ impl Mount {
         Mount {
             engine,
             listings: Mutex::default(),
-            next_handle: Mutex::new(1),
+            next_handle: AtomicU64::new(1),
         }
     }
 
@@ -161,6 +163,13 @@ fn reply_attr(reply: ReplyAttr, result: Result<FileAttr, Errno>) {
     }
 }
 
+fn reply_data(reply: ReplyData, result: Result<Vec<u8>, StoreError>) {
+    match result {
+        Ok(data) => reply.data(&data),
+        Err(e) => reply.error(errno(e)),
+    }
+}
+
 fn reply_empty(reply: ReplyEmpty, result: Result<(), Errno>) {
     match result {
         Ok(()) => reply.ok(),
@@ -170,11 +179,9 @@ fn reply_empty(reply: ReplyEmpty, result: Result<(), Errno>) {
 
 impl Filesystem for Mount {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        // Every change goes through this mount, so the kernel may cache
-        // freely. Capabilities an old kernel lacks are skipped.
+        // An old kernel may lack these; the mount works without them.
         for wanted in [
             InitFlags::FUSE_WRITEBACK_CACHE,
-            InitFlags::FUSE_PARALLEL_DIROPS,
             InitFlags::FUSE_CACHE_SYMLINKS,
         ] {
             let _ = config.add_capabilities(wanted);
@@ -253,11 +260,7 @@ impl Filesystem for Mount {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        let state = self.engine.lock();
-        match state.read(ino.0, 0, usize::MAX) {
-            Ok(target) => reply.data(&target),
-            Err(e) => reply.error(errno(e)),
-        }
+        reply_data(reply, self.engine.lock().read(ino.0, 0, usize::MAX));
     }
 
     fn mknod(
@@ -378,11 +381,7 @@ impl Filesystem for Mount {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let state = self.engine.lock();
-        match state.read(ino.0, offset, size as usize) {
-            Ok(data) => reply.data(&data),
-            Err(e) => reply.error(errno(e)),
-        }
+        reply_data(reply, self.engine.lock().read(ino.0, offset, size as usize));
     }
 
     fn write(
@@ -417,9 +416,7 @@ impl Filesystem for Mount {
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         match self.list(ino.0) {
             Ok(listing) => {
-                let mut next = self.next_handle.lock().unwrap();
-                let handle = *next;
-                *next += 1;
+                let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
                 self.listings.lock().unwrap().insert(handle, listing);
                 reply.opened(FileHandle(handle), FopenFlags::empty());
             }

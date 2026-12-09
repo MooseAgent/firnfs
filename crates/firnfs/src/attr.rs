@@ -1,6 +1,6 @@
 //! Translation between the core's vocabulary and FUSE's.
 
-use firn_core::model::{Error, Ino, Meta};
+use firn_core::model::{Error, Ino, Meta, BLOCK};
 use firn_core::store::StoreError;
 use firn_core::tree::{Body, Node};
 use fuser::{Errno, FileAttr, FileType, INodeNo};
@@ -9,9 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const PERM_MASK: u32 = 0o7777;
 
 pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos() as u64)
+    nanos(SystemTime::now())
 }
 
 pub fn nanos(time: SystemTime) -> u64 {
@@ -53,7 +51,7 @@ pub fn attr(ino: Ino, node: &Node) -> FileAttr {
         uid,
         gid,
         rdev: 0,
-        blksize: 4096,
+        blksize: BLOCK as u32,
         flags: 0,
     }
 }

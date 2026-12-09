@@ -7,6 +7,8 @@
 #[cfg(verus_keep_ghost)]
 use crate::wire::HEAD_LEN;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::set_lib::{range_set_properties, set_int_range};
 
 mod file;
 
@@ -39,7 +41,8 @@ impl DiskView {
         &&& self.heads.contains(c.head)
         &&& c.body.len() == self.stable.len()
         &&& forall|i: int|
-            0 <= i < c.body.len() && !self.dirty.contains(i) ==> #[trigger] c.body[i] == self.stable[i]
+            #![trigger c.body[i]]
+            0 <= i < c.body.len() && !self.dirty.contains(i) ==> c.body[i] == self.stable[i]
     }
 
     /// Nothing is in flight: a crash leaves exactly what is read back now.
@@ -55,7 +58,7 @@ impl DiskView {
                 off + data.len(),
                 self.body.len() as int,
             ),
-            dirty: self.dirty.union(vstd::set_lib::set_int_range(off, off + data.len())),
+            dirty: self.dirty.union(set_int_range(off, off + data.len())),
             ..self
         }
     }
@@ -66,6 +69,61 @@ impl DiskView {
 
     pub open spec fn sync(self) -> DiskView {
         DiskView { heads: set![self.head], stable: self.body, dirty: Set::empty(), ..self }
+    }
+
+    /// `bytes` sit at `at`, on stable storage, with no write over them in
+    /// flight.
+    pub open spec fn holds(self, at: int, bytes: Seq<u8>) -> bool {
+        let end = at + bytes.len();
+        &&& 0 <= at
+        &&& end <= self.stable.len() == self.body.len()
+        &&& self.stable.subrange(at, end) == bytes
+        &&& self.body.subrange(at, end) == bytes
+        &&& self.dirty.disjoint(set_int_range(at, end))
+    }
+
+    pub proof fn held_bytes_survive_crash(self, c: Crashed, at: int, bytes: Seq<u8>)
+        requires
+            self.holds(at, bytes),
+            self.may_crash_to(c),
+        ensures
+            c.body.subrange(at, at + bytes.len()) == bytes,
+    {
+        let end = at + bytes.len();
+        range_set_properties::<int>(at, end);
+        let kept = c.body.subrange(at, end);
+        assert forall|j: int| 0 <= j < bytes.len() implies kept[j] == bytes[j] by {
+            assert(set_int_range(at, end).contains(at + j));
+            assert(c.body[at + j] == self.stable[at + j]);
+            assert(self.stable.subrange(at, end)[j] == self.stable[at + j]);
+        }
+        assert(kept =~= bytes);
+    }
+
+    pub proof fn held_bytes_survive_write(self, at: int, bytes: Seq<u8>, off: int, data: Seq<u8>)
+        requires
+            self.holds(at, bytes),
+            0 <= off,
+            off + data.len() <= self.body.len(),
+            off + data.len() <= at || at + bytes.len() <= off,
+        ensures
+            self.write(off, data).holds(at, bytes),
+    {
+        let end = at + bytes.len();
+        let after = self.write(off, data);
+        range_set_properties::<int>(at, end);
+        range_set_properties::<int>(off, off + data.len());
+        assert(after.body.subrange(at, end) =~= self.body.subrange(at, end));
+    }
+
+    pub proof fn synced_bytes_are_held(self, at: int, len: int)
+        requires
+            0 <= at,
+            0 <= len,
+            at + len <= self.body.len(),
+        ensures
+            self.sync().holds(at, self.body.subrange(at, at + len)),
+    {
     }
 }
 

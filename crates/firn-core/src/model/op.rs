@@ -165,8 +165,8 @@ pub open spec fn unlink(t: Tree, at: Entry) -> Result<Tree, Error> {
 }
 
 /// A directory may only be renamed within its parent, which rules out
-/// cycles without an ancestor walk. A file may replace a file; the replaced
-/// node becomes an orphan.
+/// cycles without an ancestor walk. A file may replace a file and a
+/// directory an empty directory; the replaced node becomes an orphan.
 pub open spec fn rename(t: Tree, from: Entry, to: Entry) -> Result<Tree, Error> {
     if !valid_name(to.name) {
         Err(Error::Invalid)
@@ -182,10 +182,16 @@ pub open spec fn rename(t: Tree, from: Entry, to: Entry) -> Result<Tree, Error> 
         let moved = target(t, from);
         if t[moved].body is Dir && from.dir != to.dir {
             Err(Error::CrossDir)
-        } else if has_entry(t, to) && t[target(t, to)].body is Dir {
-            Err(Error::IsDir)
-        } else if has_entry(t, to) && t[moved].body is Dir {
-            Err(Error::NotDir)
+        } else if has_entry(t, to) && t[target(t, to)].body is Dir != t[moved].body is Dir {
+            Err(
+                if t[moved].body is Dir {
+                    Error::NotDir
+                } else {
+                    Error::IsDir
+                },
+            )
+        } else if has_entry(t, to) && !t[target(t, to)].names().dom().is_empty() {
+            Err(Error::NotEmpty)
         } else {
             let t = if has_entry(t, to) {
                 t.insert(target(t, to), with_link(t[target(t, to)], None))

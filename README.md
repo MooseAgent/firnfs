@@ -111,7 +111,6 @@ Durability:
 
 - No hard links.
 - A directory cannot be renamed into a different parent. The call fails with `EXDEV`, which `mv` handles by copying.
-- Rename cannot replace a directory.
 - No atime, and ctime is reported as mtime.
 - No device nodes, FIFOs, or sockets.
 - No extended attributes or file locks.

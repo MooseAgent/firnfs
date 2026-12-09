@@ -302,11 +302,17 @@ impl Fs {
             let Some(node) = self.peek(replaced) else {
                 return Err(Error::NotFound);
             };
-            if node.is_dir() {
-                return Err(Error::IsDir);
+            if node.is_dir() != moving_dir {
+                return Err(
+                    if moving_dir {
+                        Error::NotDir
+                    } else {
+                        Error::IsDir
+                    },
+                );
             }
-            if moving_dir {
-                return Err(Error::NotDir);
+            if !node.has_no_names() {
+                return Err(Error::NotEmpty);
             }
             self.set_link(replaced, None);
         }

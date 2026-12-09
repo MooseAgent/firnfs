@@ -122,6 +122,8 @@ fusermount3 -u /mnt/firn
 
 `mount` runs in the foreground. It needs `fusermount3` on `PATH`.
 
+`mkfs` writes every byte of the image once, which took 7 seconds for 4 GiB here. A host filesystem is slow the first time a block of a file is written, and firnfs never overwrites in place, so without this every write pays that cost: appends with `fsync` ran at 4,300 to 4,700 per second on a sparse or reserved image and 5,900 to 6,300 on a written one, before a later change took that to 7,400 to 7,700. `mkfs --sparse` skips the writing.
+
 Requests travel over `/dev/fuse` by default. On Linux 6.14 or later the kernel can deliver them over io_uring, one queue per CPU, and firnfs then answers each request on the core its caller runs on. This is off in the kernel by default. To turn it on, as root, before mounting:
 
 ```
@@ -161,7 +163,7 @@ Through the mount, against ext4 on the same disk, two runs for each transport:
 | Overwrite random 4 KiB blocks | 21,000 to 22,000 /s | 40,000 to 47,000 /s | 48,000 /s |
 | Create a 4 KiB file | 7,000 to 7,200 /s | 17,800 to 20,000 /s | 74,800 /s |
 | Open and read a 4 KiB file | 370,000 to 404,000 /s | 309,000 to 465,000 /s | 375,000 /s |
-| Append 512 bytes, then `fsync` | 5,600 to 5,700 /s | 3,900 to 6,500 /s | 9,100 /s |
+| Append 512 bytes, then `fsync` | 5,600 to 5,700 /s | 7,400 to 7,700 /s | 9,100 /s |
 | Unlink | 16,200 to 17,900 /s | 43,900 to 48,700 /s | 202,000 /s |
 | `stat` of a missing name (one round trip) | 32,000 /s | 217,000 /s | 638,000 /s |
 
@@ -174,6 +176,8 @@ Requests that only read share the lock. Two parallel cold reads of 768 MiB files
 The kernel's writeback cache is off by default. With `--writeback-cache` the kernel batches small writes, and random 4 KiB overwrites rose to between 66,000 and 91,000 per second over io_uring. The kernel then also owns file times and sends them in requests of their own: create fell by about 20%, unlink by 35%, and append with `fsync` by 40%. firnfs already acknowledges a write without waiting for the device, so the second cache buys little elsewhere.
 
 The commit numbers flatter the design on this VM, where `fdatasync` costs about 0.1 ms. On a device that really flushes, the commit rate is the flush rate.
+
+A durable commit is two flushes in order: the log and data first, then the head. On this VM that pattern costs 90 to 110 microseconds at the device, and `fsync` on firnfs takes about 110. ext4 commits with about one flush. Going to one would mean trusting a checksum to reject a torn log, which the proof does not do today.
 
 A sequential write now costs about 1.2 seconds of CPU per GiB in copies, against 0.25 for a plain file, and the device takes the same gigabyte in 0.24 seconds. So the copies, not the device or the commit, are what is left.
 

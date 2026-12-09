@@ -1,8 +1,9 @@
 mod attr;
 mod engine;
 mod fuse;
+mod probe;
 
-use engine::{Durability, Engine};
+use engine::{Durability, Engine, Tuning};
 use firn_core::disk::FileDisk;
 use firn_core::model::{Meta, Op, ROOT};
 use firn_core::store::Store;
@@ -14,17 +15,28 @@ use std::time::Duration;
 const USAGE: &str = "\
 usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
        firnfs mount <image> <mountpoint> [options]
+       firnfs probe <image>
 
 mkfs   creates <image> holding an empty filesystem and writes every
        byte of it once; --sparse skips that and leaves writes slower
 mount  serves <image> at <mountpoint> until it is unmounted
+probe  measures the device that holds <image> and prints values for
+       the tuning options; it writes a scratch file beside the image
+       and removes it
 
---commit-ms <n>     commit pending work every n milliseconds (default 50)
 --relaxed           fsync returns at once; a crash may lose one commit
                     interval of acknowledged work, never its ordering
 --writeback-cache   let the kernel batch small writes; faster for many
                     small overwrites, slower for create, unlink and fsync
---io-uring          fail unless requests travel over io_uring";
+--io-uring          fail unless requests travel over io_uring
+
+tuning, by what the device costs:
+--commit-ms <n>     commit pending work every n milliseconds (default 50);
+                    lower loses less under --relaxed and flushes more
+--hash-budget <size>[K|M|G]
+                    data a commit hashes to save a second flush (default
+                    128K); raise it where a flush is slow, 0 where a
+                    flush is free";
 
 /// The kernel checks permissions, so the server never has to.
 const MOUNT_OPTIONS: &str = "fsname=firnfs,subtype=firnfs,default_permissions,nosuid,nodev";
@@ -40,6 +52,7 @@ fn main() -> ExitCode {
         ["mount", image, mountpoint, options @ ..] => {
             mount(Path::new(image), Path::new(mountpoint), options)
         }
+        ["probe", image] => probe::run(Path::new(image)).map_err(Failure::from),
         _ => Err(USAGE.into()),
     };
     match done {
@@ -84,7 +97,7 @@ fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
 }
 
 fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failure> {
-    let mut every = Duration::from_millis(50);
+    let mut tuning = Tuning::default();
     let mut durability = Durability::Strict;
     let mut transport = firn_fuse::Options::default();
     let mut options = options.iter();
@@ -95,14 +108,14 @@ fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failur
             "--io-uring" => transport.require_io_uring = true,
             "--commit-ms" => {
                 let millis = options.next().and_then(|n| n.parse().ok()).ok_or(USAGE)?;
-                every = Duration::from_millis(millis);
+                tuning.commit_every = Duration::from_millis(millis);
             }
+            "--hash-budget" => tuning.hash_budget = parse_size(options.next().ok_or(USAGE)?)?,
             _ => return Err(USAGE.into()),
         }
     }
-    let engine =
-        Engine::open(FileDisk::open(image)?, durability).map_err(|e| format!("recover: {e:?}"))?;
-    engine.spawn_committer(every);
+    let engine = Engine::open(FileDisk::open(image)?, durability, tuning)
+        .map_err(|e| format!("recover: {e:?}"))?;
     let dev = firn_fuse::mount(mountpoint, MOUNT_OPTIONS)?;
     firn_fuse::serve(dev, Arc::new(fuse::Mount::new(engine.clone())), transport)?;
     engine

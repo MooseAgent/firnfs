@@ -41,12 +41,37 @@ pub struct State {
     compact: u64,
 }
 
+/// What the best value of depends on the device. `firnfs probe` measures
+/// it. Add a field only for a cost that differs between devices by more
+/// than the code can find out or absorb.
+#[derive(Clone, Copy)]
+pub struct Tuning {
+    /// Time between timed commits.
+    pub commit_every: Duration,
+    /// Data a commit hashes to save a second flush.
+    pub hash_budget: u64,
+}
+
+impl Default for Tuning {
+    fn default() -> Tuning {
+        Tuning {
+            commit_every: Duration::from_millis(50),
+            hash_budget: firn_core::store::HASH_BUDGET,
+        }
+    }
+}
+
 /// A log below this size is not worth compacting.
 const SMALL_LOG: u64 = 1 << 20;
 
 impl Engine {
-    pub fn open(disk: FileDisk, durability: Durability) -> Result<Arc<Engine>, StoreError> {
-        let store = Store::recover(disk)?;
+    pub fn open(
+        disk: FileDisk,
+        durability: Durability,
+        tuning: Tuning,
+    ) -> Result<Arc<Engine>, StoreError> {
+        let mut store = Store::recover(disk)?;
+        store.set_hash_budget(tuning.hash_budget);
         let next_ino = store
             .fs()
             .nodes()
@@ -61,12 +86,14 @@ impl Engine {
         };
         state.reap_orphans()?;
         state.checkpoint()?;
-        Ok(Arc::new(Engine {
+        let engine = Arc::new(Engine {
             state: RwLock::new(state),
             lookups: Mutex::default(),
             committing: Mutex::default(),
             durability,
-        }))
+        });
+        engine.spawn_committer(tuning.commit_every);
+        Ok(engine)
     }
 
     /// For requests that change something.
@@ -156,7 +183,7 @@ impl Engine {
     }
 
     /// Commits on a timer until the engine is dropped or the store fails.
-    pub fn spawn_committer(self: &Arc<Self>, every: Duration) {
+    fn spawn_committer(self: &Arc<Self>, every: Duration) {
         let engine = Arc::downgrade(self);
         thread::spawn(move || loop {
             thread::sleep(every);

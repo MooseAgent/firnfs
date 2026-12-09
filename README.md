@@ -156,6 +156,13 @@ Durability:
 - By default `fsync` commits before it returns.
 - With `--relaxed`, `fsync` returns at once. A crash can lose up to one commit interval of acknowledged work. Ordering still holds. This is unsafe for programs that acknowledge something to another machine after `fsync`.
 
+Tuning. Two options depend on what the device costs, and `firnfs probe disk.img` measures that and prints values for them. It writes a scratch file beside the image and removes it.
+
+- `--commit-ms <n>`: time between timed commits.
+- `--hash-budget <size>`: how much data a commit hashes to save a second flush. Raise it where a flush is slow, as on a drive without power-loss protection. Set it to 0 where a flush is free.
+
+A cost gets an option only if it differs between devices by more than the code can find out or absorb. Everything else is fixed.
+
 ## Performance
 
 All numbers are from one 2-core cloud VM with a virtual disk. Runs on it vary by up to a factor of two, so read them as rough.

@@ -1,49 +1,15 @@
+#[cfg(verus_keep_ghost)]
+use crate::digest::digest;
+use crate::digest::{mix_more, START};
 use crate::model::Ino;
 use std::collections::BTreeMap;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::btree::btree_map_inv;
-#[cfg(verus_keep_ghost)]
-use vstd::wrapping::u64_specs::wrapping_mul;
 
 verus! {
 
 broadcast use vstd::std_specs::btree::group_btree_axioms;
-
-const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-
-const PRIME: u64 = 0x0000_0100_0000_01b3;
-
-/// FNV-1a. Any function would do for correctness; this one spreads names.
-spec fn hash(name: Seq<u8>) -> u64
-    decreases name.len(),
-{
-    if name.len() == 0 {
-        OFFSET
-    } else {
-        wrapping_mul(hash(name.drop_last()) ^ name.last() as u64, PRIME)
-    }
-}
-
-fn hash_of(name: &[u8]) -> (h: u64)
-    ensures
-        h == hash(name@),
-{
-    let mut h = OFFSET;
-    let mut i = 0;
-    while i < name.len()
-        invariant
-            i <= name.len(),
-            h == hash(name@.take(i as int)),
-        decreases name.len() - i,
-    {
-        assert(name@.take(i + 1).drop_last() =~= name@.take(i as int));
-        h = (h ^ name[i] as u64).wrapping_mul(PRIME);
-        i += 1;
-    }
-    assert(name@.take(i as int) =~= name@);
-    h
-}
 
 fn same_bytes(a: &[u8], b: &[u8]) -> (eq: bool)
     ensures
@@ -102,7 +68,7 @@ spec fn agrees(map: Map<Seq<u8>, Ino>, h: u64, bucket: Seq<Entry>) -> bool {
     &&& forall|i: int|
         0 <= i < bucket.len() ==> {
             let e = #[trigger] bucket[i];
-            hash(e.name@) == h && map.contains_key(e.name@) && map[e.name@] == e.ino
+            digest(e.name@) == h && map.contains_key(e.name@) && map[e.name@] == e.ino
         }
     &&& forall|i: int, j: int|
         0 <= i < j < bucket.len() ==> (#[trigger] bucket[i]).name@ != (#[trigger] bucket[j]).name@
@@ -134,8 +100,8 @@ impl Names {
         &&& forall|h: u64| #[trigger]
             self.buckets@.contains_key(h) ==> agrees(self.map@, h, self.buckets@[h]@)
         &&& forall|name: Seq<u8>| #[trigger]
-            self.map@.contains_key(name) ==> self.buckets@.contains_key(hash(name)) && has(
-                self.buckets@[hash(name)]@,
+            self.map@.contains_key(name) ==> self.buckets@.contains_key(digest(name)) && has(
+                self.buckets@[digest(name)]@,
                 name,
             )
     }
@@ -158,7 +124,7 @@ impl Names {
                 None
             },
     {
-        let bucket = self.buckets.get(&hash_of(name))?;
+        let bucket = self.buckets.get(&mix_more(START, name))?;
         match find(bucket, name) {
             Some(i) => Some(bucket[i].ino),
             None => None,
@@ -175,7 +141,7 @@ impl Names {
         let ghost key = name@;
         let ghost before = self.buckets@;
         let ghost map = self.map@.insert(key, ino);
-        let h = hash_of(name.as_slice());
+        let h = mix_more(START, name.as_slice());
         let mut bucket = match self.buckets.remove(&h) {
             Some(bucket) => bucket,
             None => Vec::new(),
@@ -214,8 +180,8 @@ impl Names {
                 }
             }
             assert forall|k: Seq<u8>| #[trigger] map.contains_key(k) implies self.buckets@.contains_key(
-                hash(k),
-            ) && has(self.buckets@[hash(k)]@, k) by {
+                digest(k),
+            ) && has(self.buckets@[digest(k)]@, k) by {
                 if k != key {
                     assert(old(self).map@.contains_key(k));
                 }
@@ -232,7 +198,7 @@ impl Names {
     {
         let ghost key = name@;
         let ghost before = self.buckets@;
-        let h = hash_of(name);
+        let h = mix_more(START, name);
         let Some(mut bucket) = self.buckets.remove(&h) else {
             assert(self.map@.remove(key) =~= self.map@);
             assert(self.buckets@ =~= before);
@@ -276,10 +242,10 @@ impl Names {
                 }
             }
             assert forall|k: Seq<u8>| #[trigger] map.contains_key(k) implies self.buckets@.contains_key(
-                hash(k),
-            ) && has(self.buckets@[hash(k)]@, k) by {
+                digest(k),
+            ) && has(self.buckets@[digest(k)]@, k) by {
                 assert(old(self).map@.contains_key(k));
-                if hash(k) == h {
+                if digest(k) == h {
                     assert(has(was, k));
                 }
             }
@@ -298,7 +264,7 @@ impl Names {
             if empty {
                 buckets.dom().lemma_len0_is_empty();
                 assert forall|k: Seq<u8>| !map.contains_key(k) by {
-                    assert(!buckets.dom().contains(hash(k)));
+                    assert(!buckets.dom().contains(digest(k)));
                 }
                 assert(map.dom() =~= Set::empty());
             } else {

@@ -20,6 +20,7 @@ Stated against the model: the durable state is always a prefix of the operation 
 - The in-memory tree does what the model prescribes for every operation: the same new tree on success, the same error and an unchanged tree on failure (`tree/fs.rs`).
 - Decoding a log inverts encoding it (`wire/`).
 - Commit is atomic under crashes. Every device write in `Store::commit_within` carries a proof that each state a crash could leave recovers to the old history or the new one (`store.rs`).
+- Checkpoint is atomic under crashes and keeps the tree. Each state a crash could leave recovers to the old history or to a history whose replay is the current tree (`Store::checkpoint_within`).
 - Recovery returns exactly the history the device holds, and the tree it builds is the replay of that history (`store.rs`).
 
 ## What is trusted
@@ -27,7 +28,7 @@ Stated against the model: the durable state is always a prefix of the operation 
 - Verus, Z3, and rustc.
 - The model in `model/`. It is the definition of correct, so it has to be read.
 - The device model in `disk/mod.rs`: a 16-byte head write is atomic, an unsynced body write may leave any bytes in its range, and sync makes earlier writes durable. `disk/file.rs` implements it over a file with no proof.
-- `tree/names.rs`: five specifications assumed of `BTreeMap<Vec<u8>, u64>`.
+- `tree/names.rs`: six specifications assumed of `BTreeMap<Vec<u8>, u64>`.
 - The specifications vstd assumes of the Rust standard library.
 - All of `crates/firnfs`: the FUSE adapter, the lock, inode allocation, and every read path.
 
@@ -37,6 +38,7 @@ Stated against the model: the durable state is always a prefix of the operation 
 - Linearizability. One mutex serializes everything, and the mutex is trusted.
 - Progress and timing. The model lets any mutation fail with `ENOSPC`.
 - Detection of media corruption. There are no checksums yet.
+- The checkpoint planner (`tree/plan.rs`). It does not need a proof: the store replays its output and compares the result with the real tree, so a wrong plan fails the checkpoint and changes nothing.
 - That the namespace has no cycles. It holds by construction, because a directory can only be renamed within its parent, but no theorem states it.
 
 ## Design
@@ -47,6 +49,7 @@ Memory is the primary copy. The device trails it.
 - Each successful operation is also appended, encoded, to a pending buffer.
 - A commit appends the pending buffer to the log on the device, syncs, then moves a head that records the committed length, and syncs again. A crash before the head moves leaves the old history. A crash after leaves the new one.
 - Recovery reads the head and replays the committed log.
+- A checkpoint keeps the log short. The device body is two halves, and the head says which one holds the live log. A checkpoint writes a fresh log that rebuilds the current tree into the idle half, then switches the head. It runs at mount, when the log has doubled since the last checkpoint, and when the log is full.
 
 So the on-disk format is a head and an operation log. The tree itself is not stored.
 
@@ -63,7 +66,7 @@ Well-formedness makes entries and links inverse: every entry names an existing n
 
 Operations: `Create`, `Unlink`, `Rename`, `Write`, `Truncate`, `SetMeta`, `Reap`. `Unlink` removes a name and leaves the node as an orphan. `Reap` removes an orphan. The shell reaps once the kernel drops its last reference, so an unlinked file stays usable while it is open.
 
-The store keeps two histories, `durable` and `pending`. The tree is always `replay(durable + pending)`. `commit` moves `pending` to `durable`. A crash drops `pending`.
+The store keeps two histories, `durable` and `pending`. The tree is always `replay(durable + pending)`. `commit` moves `pending` to `durable`. `checkpoint` replaces both with one durable history that replays to the same tree. A crash drops `pending`.
 
 ## Layout
 
@@ -123,8 +126,9 @@ Stronger than typical Linux filesystems:
 ## Limits
 
 - All file data lives in memory. The filesystem cannot hold more than fits in RAM.
-- The log is never compacted. Deleting a file does not free device space, and a full device stays full.
-- Mount time grows with the length of the log.
+- Usable space is half the image, because a checkpoint needs the other half.
+- A checkpoint holds a second copy of the tree in memory while it runs, and operations wait for it.
+- Mount replays the log, so mount time grows with the amount of data.
 - Operations wait while a commit is in progress.
 - Each file is one contiguous buffer, so growing a large file can copy it.
 - After the first I/O error the store stops writing to the device, and later mutations fail with `EIO`.

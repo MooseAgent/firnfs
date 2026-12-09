@@ -61,6 +61,6 @@ pub fn errno(error: StoreError) -> Errno {
         StoreError::Fs(Error::Invalid) => Errno::EINVAL,
         StoreError::Fs(Error::TooBig) => Errno::EFBIG,
         StoreError::NoSpace => Errno::ENOSPC,
-        StoreError::Io | StoreError::Corrupt => Errno::EIO,
+        StoreError::Io | StoreError::Corrupt | StoreError::BadPlan => Errno::EIO,
     }
 }

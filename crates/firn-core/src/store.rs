@@ -1,14 +1,22 @@
-//! Durability: the tree, a log of the operations that built it, and the
-//! protocol that moves pending operations to the device.
+//! Durability: the tree, a log of operations that rebuilds it, and the
+//! protocols that move the log on the device forward.
+//!
+//! The body is two halves. One holds the live log; the head says which and
+//! how much of it is committed. A commit appends to the live half. A
+//! checkpoint writes a fresh, shorter log to the other half and switches.
 
+#[cfg(verus_keep_ghost)]
+use crate::disk::DiskView;
 use crate::disk::{Crashed, Disk};
 #[cfg(verus_keep_ghost)]
-use crate::model::{apply, init, replay};
-use crate::model::{Error, Op, SpecOp, Tree};
-use crate::tree::Fs;
+use crate::model::{apply, apply_adds_only_created, created, init, replay};
+#[cfg(verus_keep_ghost)]
+use crate::model::ROOT;
+use crate::model::{Error, Ino, Op, SpecOp, Tree};
+use crate::tree::{expand, plan, Fs};
 use crate::wire::{get_head, get_op, op_len, put_head, put_op};
 #[cfg(verus_keep_ghost)]
-use crate::wire::{all_encodable, dec_head, dec_log, enc_log};
+use crate::wire::{all_encodable, dec_head, dec_head_inverts_enc, dec_log, enc_log};
 #[cfg(verus_keep_ghost)]
 use crate::wire::{dec_inverts_enc_op, dec_log_concat, dec_log_inverts_enc};
 use vstd::prelude::*;
@@ -21,12 +29,32 @@ pub enum StoreError {
     NoSpace,
     Io,
     Corrupt,
+    /// The checkpoint planner produced a history that does not rebuild the
+    /// tree. Nothing was changed.
+    BadPlan,
+}
+
+/// Where a half of a body starts.
+pub open spec fn start_of(half: u64, size: nat) -> int {
+    if half == 0 {
+        0
+    } else {
+        size as int / 2
+    }
+}
+
+/// The committed log in a body, given what the head says.
+pub open spec fn log_in(body: Seq<u8>, half: u64, len: u64) -> Seq<u8> {
+    let at = start_of(half, body.len());
+    body.subrange(at, at + len)
 }
 
 /// The history recovery reads from a crashed device.
 pub open spec fn recovered(c: Crashed) -> Option<Seq<SpecOp>> {
     match dec_head(c.head) {
-        Some(len) if len <= c.body.len() => dec_log(c.body.subrange(0, len as int)),
+        Some((half, len)) if half <= 1 && len <= c.body.len() / 2 => dec_log(
+            log_in(c.body, half, len),
+        ),
         _ => None,
     }
 }
@@ -34,9 +62,11 @@ pub open spec fn recovered(c: Crashed) -> Option<Seq<SpecOp>> {
 pub struct Store<D: Disk> {
     disk: D,
     fs: Fs,
-    /// Device body size.
-    cap: u64,
-    /// Committed log length.
+    /// Size of each half of the body.
+    room: u64,
+    /// Which half holds the live log: 0 or 1.
+    half: u64,
+    /// Committed length of the live log.
     len: u64,
     /// Encoded pending operations.
     pend: Vec<u8>,
@@ -71,19 +101,29 @@ impl<D: Disk> Store<D> {
         self.failed
     }
 
-    pub closed spec fn device(&self) -> crate::disk::DiskView {
+    pub closed spec fn device(&self) -> DiskView {
         self.disk.model()
+    }
+
+    /// The live log is on stable storage and no head write is in flight.
+    /// The other half may hold anything.
+    spec fn settled(d: DiskView, half: u64, len: u64) -> bool {
+        &&& d.heads == set![d.head]
+        &&& d.holds(start_of(half, d.body.len()), log_in(d.body, half, len))
     }
 
     pub closed spec fn inv(&self) -> bool {
         self.failed || {
+            let d = self.disk.model();
             &&& self.fs.inv()
             &&& replay(self.durable@ + self.pending@) == Some(self.fs@)
-            &&& self.disk.model().quiet()
-            &&& dec_head(self.disk.model().head) == Some(self.len)
-            &&& self.cap == self.disk.model().body.len()
-            &&& self.len + self.pend@.len() <= self.cap
-            &&& dec_log(self.disk.model().body.subrange(0, self.len as int)) == Some(self.durable@)
+            &&& self.room == d.body.len() / 2
+            &&& d.body.len() <= u64::MAX
+            &&& self.half <= 1
+            &&& self.len + self.pend@.len() <= self.room
+            &&& Self::settled(d, self.half, self.len)
+            &&& dec_head(d.head) == Some((self.half, self.len))
+            &&& dec_log(log_in(d.body, self.half, self.len)) == Some(self.durable@)
             &&& self.pend@ == enc_log(self.pending@)
             &&& all_encodable(self.pending@)
         }
@@ -99,7 +139,7 @@ impl<D: Disk> Store<D> {
             recovered(c) == Some(self.durable()),
     {
         let d = self.disk.model();
-        assert(c.body =~= d.body);
+        d.held_bytes_survive_crash(c, start_of(self.half, d.body.len()), log_in(d.body, self.half, self.len));
     }
 
     pub proof fn view_is_replay(&self)
@@ -128,9 +168,9 @@ impl<D: Disk> Store<D> {
                 &&& store@ == init()
             },
     {
-        let head = put_head(0);
+        let head = put_head(0, 0);
         proof {
-            crate::wire::dec_head_inverts_enc(0);
+            dec_head_inverts_enc(0, 0);
         }
         if disk.write_head(head.as_slice(), Ghost(allowed)).is_err() {
             return Err(StoreError::Io);
@@ -139,9 +179,10 @@ impl<D: Disk> Store<D> {
             return Err(StoreError::Io);
         }
         let store = Store {
-            cap: disk.capacity(),
+            room: disk.capacity() / 2,
             disk,
             fs: Fs::new(),
+            half: 0,
             len: 0,
             pend: Vec::new(),
             failed: false,
@@ -150,7 +191,7 @@ impl<D: Disk> Store<D> {
         };
         proof {
             assert(store.durable@ + store.pending@ =~= Seq::<SpecOp>::empty());
-            assert(store.disk.model().body.subrange(0, 0) =~= Seq::<u8>::empty());
+            assert(log_in(store.disk.model().body, 0, 0) =~= Seq::<u8>::empty());
         }
         Ok(store)
     }
@@ -173,14 +214,19 @@ impl<D: Disk> Store<D> {
         let Ok(head) = disk.read_head() else {
             return Err(StoreError::Io);
         };
-        let Some(len) = get_head(head.as_slice()) else {
+        let Some((half, len)) = get_head(head.as_slice()) else {
             return Err(StoreError::Corrupt);
         };
-        let cap = disk.capacity();
-        if len > cap {
+        let room = disk.capacity() / 2;
+        if half > 1 || len > room {
             return Err(StoreError::Corrupt);
         }
-        let Ok(log) = disk.read(0, len as usize) else {
+        let at = if half == 0 {
+            0
+        } else {
+            room
+        };
+        let Ok(log) = disk.read(at, len as usize) else {
             return Err(StoreError::Io);
         };
         let mut fs = Fs::new();
@@ -226,7 +272,8 @@ impl<D: Disk> Store<D> {
         let store = Store {
             disk,
             fs,
-            cap,
+            room,
+            half,
             len,
             pend: Vec::new(),
             failed: false,
@@ -265,9 +312,9 @@ impl<D: Disk> Store<D> {
         if self.failed {
             return Err(StoreError::Io);
         }
-        let room = self.cap - self.len - self.pend.len() as u64;
+        let free = self.room - self.len - self.pend.len() as u64;
         match op_len(op) {
-            Some(len) if len as u64 <= room => {},
+            Some(len) if len as u64 <= free => {},
             _ => return Err(StoreError::NoSpace),
         }
         if let Err(e) = self.fs.apply(op) {
@@ -319,25 +366,27 @@ impl<D: Disk> Store<D> {
         if self.pend.len() == 0 {
             proof {
                 if self.pending@.len() > 0 {
-                    let last = self.pending@.last();
-                    dec_inverts_enc_op(last, Seq::empty());
+                    dec_inverts_enc_op(self.pending@.last(), Seq::empty());
                 }
                 assert(self.pending@ =~= Seq::<SpecOp>::empty());
                 assert(after =~= before);
             }
             return Ok(());
         }
+        let at = self.start(self.half);
         let len = self.len + self.pend.len() as u64;
-        let head = put_head(len);
         let ghost idle = self.disk.model();
+        let ghost old_log = log_in(idle.body, self.half, self.len);
+        let ghost new_log = old_log + self.pend@;
+        let ghost written = idle.write(at + self.len, self.pend@);
         proof {
-            let written = idle.write(self.len as int, self.pend@);
+            idle.held_bytes_survive_write(at as int, old_log, at + self.len, self.pend@);
             assert forall|c: Crashed| written.may_crash_to(c) implies #[trigger] allowed(c) by {
-                assert(c.body.subrange(0, self.len as int) =~= idle.body.subrange(0, self.len as int));
+                written.held_bytes_survive_crash(c, at as int, old_log);
                 assert(recovered(c) == Some(before));
             }
         }
-        if self.disk.write(self.len, self.pend.as_slice(), Ghost(allowed)).is_err() {
+        if self.disk.write(at + self.len, self.pend.as_slice(), Ghost(allowed)).is_err() {
             self.failed = true;
             return Err(StoreError::Io);
         }
@@ -345,22 +394,22 @@ impl<D: Disk> Store<D> {
             self.failed = true;
             return Err(StoreError::Io);
         }
+        let head = put_head(self.half, len);
         let ghost synced = self.disk.model();
         proof {
-            crate::wire::dec_head_inverts_enc(len);
-            let (old_log, new_log) = (
-                synced.body.subrange(0, self.len as int),
-                synced.body.subrange(0, len as int),
-            );
-            assert(old_log =~= idle.body.subrange(0, self.len as int));
-            assert(new_log =~= old_log + self.pend@);
+            dec_head_inverts_enc(self.half, len);
+            assert(synced.body.subrange(at as int, at + len) =~= new_log);
+            written.synced_bytes_are_held(at as int, self.len as int);
+            written.synced_bytes_are_held(at as int, len as int);
             dec_log_concat(old_log, self.pend@);
-            assert forall|c: Crashed| synced.write_head(head@).may_crash_to(c) implies #[trigger] allowed(
-                c,
-            ) by {
-                assert(c.body =~= synced.body);
+            let moved = synced.write_head(head@);
+            assert(moved.holds(at as int, old_log) && moved.holds(at as int, new_log));
+            assert forall|c: Crashed| moved.may_crash_to(c) implies #[trigger] allowed(c) by {
+                moved.held_bytes_survive_crash(c, at as int, old_log);
+                moved.held_bytes_survive_crash(c, at as int, new_log);
                 assert(recovered(c) == Some(before) || recovered(c) == Some(after));
             }
+            moved.synced_bytes_are_held(at as int, len as int);
         }
         if self.disk.write_head(head.as_slice(), Ghost(allowed)).is_err() {
             self.failed = true;
@@ -376,7 +425,160 @@ impl<D: Disk> Store<D> {
             self.durable@ = after;
             self.pending@ = Seq::empty();
             assert(after + Seq::<SpecOp>::empty() =~= after);
-            assert(self.disk.model().body == synced.body);
+            assert(log_in(self.disk.model().body, self.half, len) == new_log);
+        }
+        Ok(())
+    }
+
+    /// Replaces the log with a shorter one that rebuilds the same tree, and
+    /// commits pending work with it. `allowed` is the caller's crash
+    /// contract: recovery must see the old durable history, or some history
+    /// whose replay is the current tree.
+    ///
+    /// On `NoSpace` or `BadPlan` nothing has changed.
+    pub fn checkpoint_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<
+        (),
+        StoreError,
+    >)
+        requires
+            old(self).inv(),
+            forall|c: Crashed|
+                (recovered(c) == Some(old(self).durable()) || (recovered(c) matches Some(history)
+                    && replay(history) == Some(old(self)@))) ==> #[trigger] allowed(c),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@,
+            match done {
+                Ok(()) => {
+                    &&& !final(self).failed()
+                    &&& replay(final(self).durable()) == Some(final(self)@)
+                    &&& final(self).pending() == Seq::<SpecOp>::empty()
+                },
+                Err(StoreError::NoSpace) | Err(StoreError::BadPlan) => {
+                    &&& final(self).failed() == old(self).failed()
+                    &&& final(self).durable() == old(self).durable()
+                    &&& final(self).pending() == old(self).pending()
+                    &&& final(self).device() == old(self).device()
+                },
+                Err(_) => final(self).failed(),
+            },
+    {
+        if self.failed {
+            return Err(StoreError::Io);
+        }
+        let steps = plan(&self.fs);
+        let mut rebuilt = Fs::new();
+        let mut made: Vec<Ino> = Vec::new();
+        let mut log: Vec<u8> = Vec::new();
+        let ghost mut ops = Seq::<SpecOp>::empty();
+        let mut n = 0;
+        while n < steps.len()
+            invariant
+                *self == *old(self),
+                self.inv(),
+                !self.failed,
+                n <= steps.len(),
+                rebuilt.inv(),
+                replay(ops) == Some(rebuilt@),
+                all_encodable(ops),
+                log@ == enc_log(ops),
+                log@.len() <= self.room,
+                forall|i: Ino| #[trigger] rebuilt@.contains_key(i) ==> i == ROOT || made@.contains(i),
+            decreases steps.len() - n,
+        {
+            let Some(op) = expand(&self.fs, &steps[n]) else {
+                return Err(StoreError::BadPlan);
+            };
+            match op_len(&op) {
+                Some(len) if len as u64 <= self.room - log.len() as u64 => {},
+                _ => return Err(StoreError::NoSpace),
+            }
+            let ghost before = rebuilt@;
+            let ghost known = made@;
+            if rebuilt.apply(&op).is_err() {
+                return Err(StoreError::BadPlan);
+            }
+            if let Op::Create { ino, .. } = &op {
+                made.push(*ino);
+            }
+            put_op(&mut log, &op);
+            proof {
+                crate::model::replay_wf(ops);
+                apply_adds_only_created(before, op@);
+                assert forall|i: Ino| #[trigger] rebuilt@.contains_key(i) implies i == ROOT
+                    || made@.contains(i) by {
+                    assert(before.dom().union(created(op@)).contains(i));
+                    if before.contains_key(i) && i != ROOT {
+                        let k = choose|k: int| 0 <= k < known.len() && known[k] == i;
+                        assert(made@[k] == i);
+                    } else if i != ROOT {
+                        assert(made@.last() == i);
+                    }
+                }
+                assert(ops.push(op@).drop_last() =~= ops);
+                ops = ops.push(op@);
+            }
+            n += 1;
+        }
+        if !self.fs.equals(&rebuilt, &made) {
+            return Err(StoreError::BadPlan);
+        }
+        let other = 1 - self.half;
+        let at = self.start(other);
+        let ghost durable = self.durable@;
+        let ghost idle = self.disk.model();
+        let ghost live_log = log_in(idle.body, self.half, self.len);
+        let ghost live_at = start_of(self.half, idle.body.len());
+        let ghost written = idle.write(at as int, log@);
+        proof {
+            dec_log_inverts_enc(ops);
+            idle.held_bytes_survive_write(live_at, live_log, at as int, log@);
+            assert forall|c: Crashed| written.may_crash_to(c) implies #[trigger] allowed(c) by {
+                written.held_bytes_survive_crash(c, live_at, live_log);
+                assert(recovered(c) == Some(durable));
+            }
+        }
+        if self.disk.write(at, log.as_slice(), Ghost(allowed)).is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        if self.disk.sync().is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        let len = log.len() as u64;
+        let head = put_head(other, len);
+        let ghost synced = self.disk.model();
+        proof {
+            dec_head_inverts_enc(other, len);
+            assert(synced.body.subrange(at as int, at + len) =~= log@);
+            written.synced_bytes_are_held(live_at, self.len as int);
+            written.synced_bytes_are_held(at as int, len as int);
+            let moved = synced.write_head(head@);
+            assert(moved.holds(live_at, live_log) && moved.holds(at as int, log@));
+            assert forall|c: Crashed| moved.may_crash_to(c) implies #[trigger] allowed(c) by {
+                moved.held_bytes_survive_crash(c, live_at, live_log);
+                moved.held_bytes_survive_crash(c, at as int, log@);
+                assert(recovered(c) == Some(durable) || recovered(c) == Some(ops));
+            }
+            moved.synced_bytes_are_held(at as int, len as int);
+        }
+        if self.disk.write_head(head.as_slice(), Ghost(allowed)).is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        if self.disk.sync().is_err() {
+            self.failed = true;
+            return Err(StoreError::Io);
+        }
+        self.half = other;
+        self.len = len;
+        self.pend.clear();
+        proof {
+            self.durable@ = ops;
+            self.pending@ = Seq::empty();
+            assert(ops + Seq::<SpecOp>::empty() =~= ops);
+            assert(log_in(self.disk.model().body, other, len) == log@);
         }
         Ok(())
     }
@@ -417,6 +619,43 @@ impl<D: Disk> Store<D> {
         )
     }
 
+    /// `checkpoint_within` under the tightest contract.
+    pub fn checkpoint(&mut self) -> (done: Result<(), StoreError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@,
+            done is Ok ==> !final(self).failed() && replay(final(self).durable()) == Some(final(self)@)
+                && final(self).pending() == Seq::<SpecOp>::empty(),
+    {
+        let ghost before = self.durable@;
+        let ghost tree = self.fs@;
+        self.checkpoint_within(
+            Ghost(
+                |c: Crashed|
+                    recovered(c) == Some(before) || (recovered(c) matches Some(history) && replay(history)
+                        == Some(tree)),
+            ),
+        )
+    }
+
+    fn start(&self, half: u64) -> (at: u64)
+        requires
+            self.inv(),
+            !self.failed,
+            half <= 1,
+        ensures
+            at == start_of(half, self.disk.model().body.len()),
+            at + self.room <= self.disk.model().body.len(),
+    {
+        if half == 0 {
+            0
+        } else {
+            self.room
+        }
+    }
+
     pub fn has_failed(&self) -> (failed: bool)
         ensures
             failed == self.failed(),
@@ -424,8 +663,9 @@ impl<D: Disk> Store<D> {
         self.failed
     }
 
+    /// Size of the live log's half of the device.
     pub fn capacity(&self) -> u64 {
-        self.cap
+        self.room
     }
 
     /// Bytes of log on the device.

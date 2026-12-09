@@ -39,7 +39,7 @@ Stated against the model: the durable state is always a prefix of the operation 
 
 - Attributes and directory listings. The shell builds them from the verified tree with no proof.
 - Unaligned writes. The model accepts only block-aligned writes. The shell reads the edge blocks and writes whole blocks, and that step has no proof. The end-to-end test compares it with Linux.
-- Linearizability. One lock serializes everything, and the lock is trusted.
+- Linearizability. One reader-writer lock orders everything: changes run alone, reads share. The lock and that split are trusted.
 - Progress and timing. The model lets any mutation fail with `ENOSPC`.
 - Detection of damaged file data. The head and the log are checksummed. Data blocks are not.
 - That the checksum catches every fault. It is 64-bit FNV-1a: any single changed byte is caught, larger damage with high probability, and a deliberate forgery is not.
@@ -168,6 +168,8 @@ Cached reads match ext4, because the kernel serves them without calling the serv
 
 Over `/dev/fuse` a round trip costs about 28 microseconds on this VM when the server wakes on another core, and about 3 on the same core. Over io_uring the server always answers on the caller's core. The cross-core cost is probably higher in a VM than on bare metal, so expect a smaller gain there.
 
+Requests that only read share the lock. Two parallel cold reads of 768 MiB files ran at 920 to 970 MiB/s in total over io_uring, against 670 to 690 MiB/s when every request took the lock alone.
+
 The kernel's writeback cache is off by default. With `--writeback-cache` the kernel batches small writes, and random 4 KiB overwrites rose to between 66,000 and 91,000 per second over io_uring. The kernel then also owns file times and sends them in requests of their own: create fell by about 20%, unlink by 35%, and append with `fsync` by 40%. firnfs already acknowledges a write without waiting for the device, so the second cache buys little elsewhere.
 
 The commit numbers flatter the design on this VM, where `fdatasync` costs about 0.1 ms. On a device that really flushes, the commit rate is the flush rate.
@@ -192,7 +194,8 @@ Stronger than typical Linux filesystems:
 ## Limits
 
 - Metadata lives in memory: the tree, one extent per run of file blocks, and one byte per device block for the allocator (256 MiB per TiB).
-- Operations wait while a commit or a checkpoint is in progress. With the default 50 ms interval this shows up as tail latency, not as lost throughput.
+- Operations wait while a commit or a checkpoint is in progress. With the default 50 ms interval that cost 10 to 20% of throughput in the create and overwrite runs, and it shows up as tail latency.
+- Changes run one at a time. Reads run in parallel with each other, not with a change.
 - A checkpoint rewrites the whole metadata log, and mount replays it. Both grow with the number of files and extents, not with the amount of data.
 - Space freed by an overwrite, a truncate or an unlink comes back at the next checkpoint. A full device triggers one.
 - A write that does not cover whole blocks reads the edge blocks first.
@@ -208,7 +211,7 @@ Stronger than typical Linux filesystems:
 In priority order:
 
 1. Commit without stalling operations, by handing the pending buffer to a committer. The invariant then has three histories: durable, in flight, and pending.
-2. Let requests on different cores run in parallel: shared reads, and a short exclusive section for changes.
+2. Shorten the exclusive section. Requests that only read already run in parallel; a write still holds the lock while its data is copied to the device.
 3. Direct I/O for data blocks, then the kernel's extent-mapped I/O for FUSE once it is merged, so file data stops passing through the server.
 4. Incremental checkpoints, so the cost follows what changed and not the size of the tree.
 5. Prove the shell's widening of unaligned writes, or move it into the store.

@@ -4,7 +4,7 @@ A formally verified, memory-first filesystem with ordered crash recovery.
 
 ## Status
 
-An MVP. It mounts on Linux through FUSE, survives `kill -9`, and its core is machine-checked with [Verus](https://github.com/verus-lang/verus). It is not ready for data you care about: see [Limits](#limits).
+Early. It mounts on Linux through FUSE, keeps file data on the device, survives `kill -9`, and its core is machine-checked with [Verus](https://github.com/verus-lang/verus). It is not ready for data you care about: see [Limits](#limits).
 
 ## Guarantee
 
@@ -17,42 +17,54 @@ Stated against the model: the durable state is always a prefix of the operation 
 `cargo verus verify -p firn-core` checks these, with no `assume` or `admit` in the crate:
 
 - Every operation keeps the tree well-formed: no dangling name, no node with two names (`model/laws.rs`).
-- The in-memory tree does what the model prescribes for every operation: the same new tree on success, the same error and an unchanged tree on failure (`tree/fs.rs`).
+- No operation closes a loop of parent links. A ranking exists in which every linked node sits one above its parent, and each operation keeps one (`model/acyclic.rs`). Removing the ancestor check from `rename` makes this proof fail.
+- The in-memory tree does what the model prescribes for every operation: the same new tree on success, the same error and an unchanged tree on failure (`tree/fs.rs`). File contents are part of this: a file is a map from blocks to device extents, and its bytes are defined by reading those extents from the device (`tree/file.rs`).
 - Decoding a log inverts encoding it (`wire/`).
-- The directory map is a hash table proved against a plain map (`tree/names.rs`). Nothing about it is assumed.
-- Commit is atomic under crashes. Every device write in `Store::commit_within` carries a proof that each state a crash could leave recovers to the old history or the new one (`store.rs`).
+- The directory map is a hash table proved against a plain map (`tree/names.rs`).
+- A data write never changes the durable tree or the current one. It only touches blocks the allocator had free, and no file refers to a free block (`store/marks.rs`, `store/image.rs`).
+- Commit is atomic under crashes. Every device write in `Store::commit_within` carries a proof that each state a crash could leave recovers to the old history or the new one, file bytes included (`store/store.rs`).
 - Checkpoint is atomic under crashes and keeps the tree. Each state a crash could leave recovers to the old history or to a history whose replay is the current tree (`Store::checkpoint_within`).
-- Recovery returns exactly the history the device holds, and the tree it builds is the replay of that history (`store.rs`).
-- `lookup` and `read` return what the model says (`model/query.rs`, `tree/fs.rs`).
+- Recovery returns exactly the history the device holds, and only if the head and the log match their checksums. The tree it builds is the replay of that history.
+- `lookup` and `read` return what the model says, with `read` fetching the bytes from the device (`model/query.rs`, `tree/fs.rs`, `store/store.rs`).
 
 ## What is trusted
 
 - Verus, Z3, and rustc.
 - The model in `model/`. It is the definition of correct, so it has to be read.
-- The device model in `disk/mod.rs`: a 16-byte head write is atomic, an unsynced body write may leave any bytes in its range, and sync makes earlier writes durable. `disk/file.rs` implements it over a file with no proof.
+- The device model in `disk/mod.rs`: a 40-byte head write is atomic, an unsynced body write may leave any bytes in its range, and sync makes earlier writes durable. `disk/file.rs` implements it over a file with no proof.
 - The specifications vstd assumes of the Rust standard library.
-- All of `crates/firnfs`: the FUSE adapter, the lock, inode allocation, and the translation of nodes into attributes and directory listings.
+- All of `crates/firnfs`: the FUSE adapter, the lock, inode allocation, the translation of nodes into attributes and directory listings, and the widening of a write to block edges.
 
 ## What is not proved
 
 - Attributes and directory listings. The shell builds them from the verified tree with no proof.
-- Linearizability. One mutex serializes everything, and the mutex is trusted.
+- Unaligned writes. The model accepts only block-aligned writes. The shell reads the edge blocks and writes whole blocks, and that step has no proof. The end-to-end test compares it with Linux.
+- Linearizability. One lock serializes everything, and the lock is trusted.
 - Progress and timing. The model lets any mutation fail with `ENOSPC`.
-- Detection of media corruption. There are no checksums yet.
+- Detection of damaged file data. The head and the log are checksummed. Data blocks are not.
+- That the checksum catches every fault. It is 64-bit FNV-1a: any single changed byte is caught, larger damage with high probability, and a deliberate forgery is not.
 - The checkpoint planner (`tree/plan.rs`). It does not need a proof: the store replays its output and compares the result with the real tree, so a wrong plan fails the checkpoint and changes nothing.
-- That the namespace has no cycles. It holds by construction, because a directory can only be renamed within its parent, but no theorem states it.
 
 ## Design
 
-Memory is the primary copy. The device trails it.
+Memory holds the namespace and the block maps. The device holds the file data and an operation log. Memory is the primary copy of the metadata, and the device trails it.
 
-- Every operation runs against an in-memory tree and returns without waiting for the device.
-- Each successful operation is also appended, encoded, to a pending buffer.
-- A commit appends the pending buffer to the log on the device, syncs, then moves a head that records the committed length, and syncs again. A crash before the head moves leaves the old history. A crash after leaves the new one.
-- Recovery reads the head and replays the committed log.
-- A checkpoint keeps the log short. The device body is two halves, and the head says which one holds the live log. A checkpoint writes a fresh log that rebuilds the current tree into the idle half, then switches the head. It runs at mount, when the log has doubled since the last checkpoint, and when the log is full.
+The device body has three regions:
 
-So the on-disk format is a head and an operation log. The tree itself is not stored.
+```
+log half 0 | log half 1 | data blocks (4096 bytes each)
+```
+
+- A write first puts its bytes into free blocks, then updates the in-memory block map and queues a small record that names the extent. The record carries no data.
+- Nothing is overwritten in place. Overwriting a block allocates a new one. Blocks are freed only at a checkpoint, so every block the durable history refers to stays intact until the head has moved past that history.
+- Each successful operation is appended, encoded, to a pending buffer.
+- A commit syncs the data, appends the pending buffer to the log, syncs, then moves a head that records the committed length and its checksum, and syncs again. A crash before the head moves leaves the old history. A crash after leaves the new one.
+- Recovery reads the head, checks the checksums, and replays the committed log. It reads no file data.
+- A checkpoint keeps the log short and frees blocks. The head says which log half is live. A checkpoint writes a fresh log that rebuilds the current tree into the idle half, switches the head, and then treats every block the new log does not name as free. It runs at mount, when the log has doubled since the last checkpoint, and when the log or the data region is full.
+
+So the on-disk format is a head, an operation log, and data blocks. The tree itself is not stored.
+
+The choices follow from current hardware. Memory is large enough to hold the metadata of a big tree, so lookups never touch the device. Flash has no seek cost, so data goes wherever a free run is, and never overwriting in place costs nothing. A flush is the expensive device call, so many operations share one.
 
 ## Model
 
@@ -67,17 +79,23 @@ Well-formedness makes entries and links inverse: every entry names an existing n
 
 Operations: `Create`, `Unlink`, `Rename`, `Write`, `Truncate`, `SetMeta`, `Reap`. `Unlink` removes a name and leaves the node as an orphan. `Reap` removes an orphan. The shell reaps once the kernel drops its last reference, so an unlinked file stays usable while it is open.
 
-The store keeps two histories, `durable` and `pending`. The tree is always `replay(durable + pending)`. `commit` moves `pending` to `durable`. `checkpoint` replaces both with one durable history that replays to the same tree. A crash drops `pending`.
+`Write` starts on a block edge and ends on one or at the end of the file. `Truncate` shrinks only to a block edge. These rules are in the model so that a stored file is always a list of whole blocks.
+
+`Rename` refuses to move a directory into itself or anything below it.
+
+The store keeps two histories, `durable` and `pending`. The tree is always `replay(durable + pending)`. `commit` moves `pending` to `durable`. `checkpoint` replaces both with one durable history that replays to the same tree. A crash drops `pending`. A stored operation names an extent where the model operation has bytes, and it is resolved against the device before it is replayed.
 
 ## Layout
 
 ```
 crates/firn-core    verified library
   model/            specification: state, operations, replay, laws
-  tree/             in-memory tree, proved against the model
+  tree/             in-memory tree and block maps, proved against the model
+  stored.rs         operations as logged, and how they resolve to model operations
   wire/             byte formats and round-trip proofs
+  digest.rs         checksum
   disk/             device model (trusted) and file-backed device (trusted)
-  store.rs          commit and recovery
+  store/            layout, block allocator, commit, checkpoint, recovery
 crates/firnfs       unverified shell: CLI, lock, FUSE adapter
 ```
 
@@ -110,26 +128,46 @@ Durability:
 
 ## Performance
 
-`cargo run --release --example bench -- <scratch image path>` times the store on a file, without FUSE. One run on a 2-core cloud VM with a virtual disk:
+All numbers are from one 2-core cloud VM with a virtual disk. Runs on it vary by up to a factor of two, so read them as rough.
+
+The store alone, without FUSE (`cargo run --release --example bench -- <scratch image path>`), over several runs:
 
 | Workload | Result |
 | --- | --- |
-| Append 128 KiB blocks, commit every 8 MiB | 740 MiB/s |
-| Create 100,000 empty files, one commit | 1.19 M files/s |
-| One small operation, then commit | 10,068 commits/s |
-| Checkpoint a 262 MiB tree | 0.98 s |
-| Recover it (100,003 nodes) | 0.60 s |
+| Append 128 KiB blocks, commit every 8 MiB | 590 to 1,020 MiB/s |
+| Create 100,000 empty files, one commit | 0.54 to 1.06 M files/s |
+| Write 4 KiB into each, one commit | 100,000 to 217,000 files/s |
+| Unlink and reap 50,000, one commit | 310,000 to 900,000 files/s |
+| One small operation, then commit | 7,400 to 13,700 commits/s |
+| Checkpoint 50,000 files | 0.12 to 0.31 s |
+| Recover them | 0.05 to 0.07 s |
 
-Read these as an upper bound. A commit is two `fdatasync` calls, and on that VM they cost almost nothing. On hardware that really flushes, the commit rate will be the device's flush rate. Through FUSE, copying a 64 MiB file took 0.18 s on the same machine.
+Through the mount, against ext4 on the same disk, one run each:
+
+| Workload | firnfs | ext4 |
+| --- | --- | --- |
+| Write 1 GiB sequentially, then `fsync` | 265 to 480 MiB/s | 1,264 MiB/s |
+| Read it back from the page cache | 5,600 MiB/s | 6,500 MiB/s |
+| Overwrite random 4 KiB blocks | 34,000 to 77,000 /s | 54,000 /s |
+| Create a 4 KiB file | 4,000 to 5,500 /s | 59,000 /s |
+| Open and read a 4 KiB file | 383,000 /s | 358,000 /s |
+| Append 512 bytes, then `fsync` | 3,100 to 5,700 /s | 9,600 /s |
+| Unlink | 10,600 /s | 200,000 /s |
+
+Cached reads match ext4, because the kernel serves them without calling the server. Everything that has to reach the server is slower, by 3 to 20 times for metadata. The store is not the limit there: it does two orders of magnitude more operations per second than the mount delivers. The limit is FUSE. Creating a small file takes about six requests, each a round trip between the kernel and the server process.
+
+The commit numbers flatter the design on this VM, where `fdatasync` costs about 0.1 ms. On a device that really flushes, the commit rate is the flush rate.
+
+This is not yet competitive with a mature in-kernel filesystem for metadata-heavy or write-heavy work. Closing the gap needs a faster transport (FUSE over io_uring, or a kernel module), direct I/O to the device so data is not copied through the page cache twice, and commits that do not hold the lock.
 
 ## Differences from POSIX
 
 - No hard links.
-- A directory cannot be renamed into a different parent. The call fails with `EXDEV`, which `mv` handles by copying.
 - No atime, and ctime is reported as mtime.
 - No device nodes, FIFOs, or sockets.
 - No extended attributes or file locks.
 - Permission checks are done by the kernel (`default_permissions`).
+- `fsync` on any file commits every pending operation, in order. There is one history, so one file cannot become durable ahead of an earlier operation on another.
 
 Stronger than typical Linux filesystems:
 
@@ -139,24 +177,26 @@ Stronger than typical Linux filesystems:
 
 ## Limits
 
-- All file data lives in memory. The filesystem cannot hold more than fits in RAM.
-- Usable space is half the image, because a checkpoint needs the other half.
-- A checkpoint holds a second copy of the tree in memory while it runs, and operations wait for it.
-- Mount replays the log, so mount time grows with the amount of data.
-- Operations wait while a commit is in progress.
-- Each file is one contiguous buffer, so growing a large file can copy it.
-- After the first I/O error the store stops writing to the device, and later mutations fail with `EIO`.
+- Metadata lives in memory: the tree, one extent per run of file blocks, and one byte per device block for the allocator (256 MiB per TiB).
+- Operations wait while a commit or a checkpoint is in progress. With the default 50 ms interval this shows up as tail latency, not as lost throughput.
+- A checkpoint rewrites the whole metadata log, and mount replays it. Both grow with the number of files and extents, not with the amount of data.
+- Space freed by an overwrite, a truncate or an unlink comes back at the next checkpoint. A full device triggers one.
+- A write that does not cover whole blocks reads the edge blocks first.
+- Each log half is 1/64 of the device, at least 1 MiB. The metadata of the tree has to fit in one half.
+- File data is not checksummed.
+- After the first I/O error the store stops writing to the device, and later mutations fail with `EIO`. A remount recovers the last commit.
+- Through FUSE, metadata operations are several times slower than an in-kernel filesystem. See [Performance](#performance).
 
 ## Roadmap
 
 In priority order:
 
-1. Keep file data on the device and only metadata in memory. This removes the RAM bound, the second copy during a checkpoint, and the replay of data at mount. It is the largest change and the one the rest of the design was planned around.
-2. Commit without stalling operations, by handing the pending buffer to a committer. The invariant then has three histories: durable, in flight, and pending.
-3. Checksums on the head and on log frames, so recovery detects corruption the device model does not cover.
-4. Prove the assumed specifications in `tree/names.rs`, or drop them when vstd gains ordering laws for byte strings.
-5. Prove the namespace acyclic, then allow renaming a directory into another parent.
-6. Per-file `fsync`: a partial order on durable operations, so `fsync(file)` flushes only what that file depends on.
+1. Commit without stalling operations, by handing the pending buffer to a committer. The invariant then has three histories: durable, in flight, and pending.
+2. A faster path to the kernel and to the device: FUSE over io_uring, and direct I/O for data blocks.
+3. Incremental checkpoints, so the cost follows what changed and not the size of the tree.
+4. Prove the shell's widening of unaligned writes, or move it into the store.
+5. Checksums on data blocks, kept in the write record.
+6. A bitmap allocator with per-group summaries in place of one byte per block.
 7. Extended attributes and hard links, if real workloads need them.
 
 ## Name

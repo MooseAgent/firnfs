@@ -25,16 +25,6 @@ dependencies = [
 
 [[package]]
 name = "firn-fuse"
-<<<<<<< Updated upstream
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "firnfs"
-=======
->>>>>>> Stashed changes
 version = "0.1.0"
 dependencies = [
  "libc",

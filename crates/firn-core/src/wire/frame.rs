@@ -105,6 +105,27 @@ pub proof fn dec_inverts_enc(f: SpecFrame, rest: Seq<u8>)
     assert(b.subrange(FIXED + f.s.len(), FIXED + f.s.len() + f.t.len()) =~= f.t);
 }
 
+/// Decoding reads only the frame's own bytes.
+pub proof fn dec_ignores_rest(b: Seq<u8>, rest: Seq<u8>)
+    requires
+        dec_frame(b) is Some,
+    ensures
+        dec_frame(b + rest) == dec_frame(b),
+{
+    let c = b + rest;
+    let (f, end) = dec_frame(b).unwrap();
+    assert(c.subrange(1, 9) =~= b.subrange(1, 9));
+    assert(c.subrange(9, 17) =~= b.subrange(9, 17));
+    assert(c.subrange(17, 25) =~= b.subrange(17, 25));
+    assert(c.subrange(25, 33) =~= b.subrange(25, 33));
+    assert(c.subrange(33, 41) =~= b.subrange(33, 41));
+    assert(c.subrange(41, 49) =~= b.subrange(41, 49));
+    assert(c.subrange(49, 57) =~= b.subrange(49, 57));
+    assert(c.subrange(57, 65) =~= b.subrange(57, 65));
+    assert(c.subrange(FIXED as int, FIXED + f.s.len()) =~= f.s);
+    assert(c.subrange(FIXED + f.s.len(), end) =~= f.t);
+}
+
 pub fn put_frame(out: &mut Vec<u8>, f: &Frame<&[u8]>)
     ensures
         final(out)@ == old(out)@ + enc_frame(f@),

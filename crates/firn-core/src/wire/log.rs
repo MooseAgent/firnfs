@@ -1,5 +1,5 @@
 #[cfg(verus_keep_ghost)]
-use super::op::*;
+use super::{frame::dec_ignores_rest, op::*};
 #[cfg(verus_keep_ghost)]
 use crate::model::SpecOp;
 use vstd::prelude::*;
@@ -69,6 +69,27 @@ pub proof fn dec_log_inverts_enc(ops: Seq<SpecOp>)
         dec_inverts_enc_op(head, enc_log(tail));
         assert((enc_op(head) + enc_log(tail)).skip(enc_op(head).len() as int) =~= enc_log(tail));
         dec_log_inverts_enc(tail);
+    }
+}
+
+pub proof fn dec_log_concat(a: Seq<u8>, b: Seq<u8>)
+    requires
+        dec_log(a) is Some,
+        dec_log(b) is Some,
+    ensures
+        dec_log(a + b) == Some(dec_log(a).unwrap() + dec_log(b).unwrap()),
+    decreases a.len(),
+{
+    if a.len() == 0 {
+        assert(a + b =~= b);
+        assert(dec_log(a).unwrap() + dec_log(b).unwrap() =~= dec_log(b).unwrap());
+    } else {
+        let (op, len) = dec_op(a).unwrap();
+        dec_ignores_rest(a, b);
+        assert((a + b).skip(len) =~= a.skip(len) + b);
+        dec_log_concat(a.skip(len), b);
+        let (x, y) = (dec_log(a.skip(len)).unwrap(), dec_log(b).unwrap());
+        assert(seq![op] + (x + y) =~= (seq![op] + x) + y);
     }
 }
 

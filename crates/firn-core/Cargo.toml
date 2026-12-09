@@ -1,0 +1,18 @@
+[package]
+name = "firn-core"
+version = "0.1.0"
+description = "Verified core of firnfs: abstract model, in-memory tree, log format, commit and recovery."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vstd = "=0.0.0-2026-12-06-0432"
+verus_builtin = "=0.0.0-2026-11-22-0344"
+verus_builtin_macros = "=0.0.0-2026-12-06-0432"
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

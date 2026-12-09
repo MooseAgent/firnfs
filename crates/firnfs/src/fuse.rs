@@ -1,33 +1,25 @@
 //! FUSE requests in, core operations out.
 
-use crate::attr::{attr, errno, kind, nanos, now, PERM_MASK};
+use crate::attr::{attr, errno, file_type, nanos, now, PERM_MASK};
 use crate::engine::{link, Engine, State};
-use firn_core::model::{Ino, Meta, Op, BLOCK, NAME_MAX, ROOT};
+use firn_core::model::{Ino, Meta, Op as CoreOp, BLOCK, NAME_MAX, ROOT};
 use firn_core::tree::Body;
-use fuser::{
-    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags,
-    KernelConfig, LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
-    WriteFlags,
+use firn_fuse::abi::{
+    AttrOut, EntryOut, InHeader, OpenOut, SetattrIn, StatfsOut, WriteOut, FATTR_GID, FATTR_MODE,
+    FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE,
 };
+use firn_fuse::{forgets, Errno, Op, Out, Serve};
 use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
 
-/// This process is the only writer, so the kernel may cache for as long as
-/// it likes.
-const TTL: Duration = Duration::from_secs(3600);
-const MAX_WRITE: u32 = 1 << 20;
-
-const GENERATION: Generation = Generation(0);
+/// Seconds the kernel may cache an entry or its attributes. This process
+/// is the only writer, so any length is safe.
+const TTL: u64 = 3600;
 
 struct Listed {
     ino: Ino,
-    kind: FileType,
+    file_type: u32,
     name: Vec<u8>,
 }
 
@@ -36,7 +28,38 @@ pub struct Mount {
     /// Directory listings, snapshotted at `opendir` so paging through one is
     /// stable under concurrent changes.
     listings: Mutex<HashMap<u64, Arc<[Listed]>>>,
-    next_handle: Mutex<u64>,
+    next_handle: AtomicU64,
+}
+
+fn checked(name: &[u8]) -> Result<&[u8], Errno> {
+    if name.len() > NAME_MAX {
+        return Err(libc::ENAMETOOLONG);
+    }
+    Ok(name)
+}
+
+fn child(state: &State, dir: Ino, name: &[u8]) -> Result<Ino, Errno> {
+    state.store().lookup(dir, checked(name)?).map_err(errno)
+}
+
+fn entry(state: &State, ino: Ino) -> Result<EntryOut, Errno> {
+    let node = state.node(ino).ok_or(libc::ENOENT)?;
+    Ok(EntryOut {
+        nodeid: ino,
+        entry_valid: TTL,
+        attr_valid: TTL,
+        attr: attr(ino, node),
+        ..Default::default()
+    })
+}
+
+fn attr_out(state: &State, ino: Ino) -> Result<AttrOut, Errno> {
+    let node = state.node(ino).ok_or(libc::ENOENT)?;
+    Ok(AttrOut {
+        attr_valid: TTL,
+        attr: attr(ino, node),
+        ..Default::default()
+    })
 }
 
 impl Mount {
@@ -44,67 +67,124 @@ impl Mount {
         Mount {
             engine,
             listings: Mutex::default(),
-            next_handle: Mutex::new(1),
+            next_handle: AtomicU64::new(1),
         }
     }
 
-    fn create_node(
+    fn listings(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<[Listed]>>> {
+        self.listings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn create(
         &self,
-        parent: INodeNo,
-        name: &OsStr,
+        header: &InHeader,
+        name: &[u8],
         dir: bool,
         mode: u32,
-        owner: Owner,
         content: &[u8],
-    ) -> Result<FileAttr, Errno> {
-        let name = checked(name)?;
+    ) -> Result<EntryOut, Errno> {
+        let at = link(header.nodeid, checked(name)?);
         let mut state = self.engine.lock();
         let ino = state.alloc_ino();
         let meta = Meta {
             mode,
-            uid: owner.uid,
-            gid: owner.gid,
+            uid: header.uid,
+            gid: header.gid,
             mtime: now(),
         };
-        state
-            .mutate(Op::Create {
-                at: link(parent.0, name),
-                ino,
-                dir,
-                meta,
-            })
-            .map_err(errno)?;
-        state.write(ino, 0, content, meta.mtime).map_err(errno)?;
-        state.remember(ino);
+        let create = CoreOp::Create {
+            at: at.clone(),
+            ino,
+            dir,
+            meta,
+        };
+        state.mutate(create).map_err(errno)?;
+        if let Err(e) = state.write(ino, 0, content, meta.mtime) {
+            // A symlink without its target must not stay behind.
+            let _ = state.mutate(CoreOp::Unlink { at });
+            self.engine.reap_if_unreferenced(&mut state, ino);
+            return Err(errno(e));
+        }
+        self.engine.remember(ino);
         entry(&state, ino)
     }
 
-    fn remove(&self, parent: INodeNo, name: &OsStr, dir: bool) -> Result<(), Errno> {
-        let name = checked(name)?;
+    fn remove(&self, parent: Ino, name: &[u8], dir: bool) -> Result<(), Errno> {
         let mut state = self.engine.lock();
-        let child = child(&state, parent.0, name)?;
+        let child = child(&state, parent, name)?;
         let is_dir = state
             .node(child)
             .is_some_and(|node| matches!(node.body, Body::Dir(_)));
         match (dir, is_dir) {
-            (true, false) => return Err(Errno::ENOTDIR),
-            (false, true) => return Err(Errno::EISDIR),
+            (true, false) => return Err(libc::ENOTDIR),
+            (false, true) => return Err(libc::EISDIR),
             _ => {}
         }
-        state
-            .mutate(Op::Unlink {
-                at: link(parent.0, name),
-            })
-            .map_err(errno)?;
-        state.reap_if_unreferenced(child);
+        let at = link(parent, name);
+        state.mutate(CoreOp::Unlink { at }).map_err(errno)?;
+        self.engine.reap_if_unreferenced(&mut state, child);
         Ok(())
     }
 
+    fn rename(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        newparent: Ino,
+        newname: &[u8],
+        flags: u32,
+    ) -> Result<(), Errno> {
+        let (name, newname) = (checked(name)?, checked(newname)?);
+        if flags & !libc::RENAME_NOREPLACE != 0 {
+            return Err(libc::EINVAL);
+        }
+        let mut state = self.engine.lock();
+        let replaced = child(&state, newparent, newname).ok();
+        if flags & libc::RENAME_NOREPLACE != 0 && replaced.is_some() {
+            return Err(libc::EEXIST);
+        }
+        let (from, to) = (link(parent, name), link(newparent, newname));
+        state.mutate(CoreOp::Rename { from, to }).map_err(errno)?;
+        if let Some(replaced) = replaced {
+            self.engine.reap_if_unreferenced(&mut state, replaced);
+        }
+        Ok(())
+    }
+
+    fn setattr(&self, ino: Ino, set: &SetattrIn) -> Result<AttrOut, Errno> {
+        let has = |bit| set.valid & bit != 0;
+        let mut state = self.engine.lock();
+        if has(FATTR_SIZE) {
+            state.truncate(ino, set.size, now()).map_err(errno)?;
+        }
+        let old = state.node(ino).ok_or(libc::ENOENT)?.meta;
+        let meta = Meta {
+            mode: match has(FATTR_MODE) {
+                true => old.mode & !PERM_MASK | set.mode & PERM_MASK,
+                false => old.mode,
+            },
+            uid: if has(FATTR_UID) { set.uid } else { old.uid },
+            gid: if has(FATTR_GID) { set.gid } else { old.gid },
+            mtime: match (has(FATTR_MTIME), has(FATTR_MTIME_NOW)) {
+                (true, true) => now(),
+                (true, false) => nanos(set.mtime, set.mtimensec),
+                (false, _) => old.mtime,
+            },
+        };
+        if meta != old {
+            let set = CoreOp::SetMeta { ino, meta };
+            state.mutate(set).map_err(errno)?;
+        }
+        attr_out(&state, ino)
+    }
+
     fn list(&self, ino: Ino) -> Result<Arc<[Listed]>, Errno> {
-        let state = self.engine.lock();
-        let node = state.node(ino).ok_or(Errno::ENOENT)?;
+        let state = self.engine.view();
+        let node = state.node(ino).ok_or(libc::ENOENT)?;
         let Body::Dir(names) = &node.body else {
-            return Err(Errno::ENOTDIR);
+            return Err(libc::ENOTDIR);
         };
         let parent = node.link.as_ref().map_or(ROOT, |link| link.dir);
         let dots = [(&b"."[..], ino), (&b".."[..], parent)];
@@ -114,407 +194,149 @@ impl Mount {
             .filter_map(|(name, ino)| {
                 Some(Listed {
                     ino,
-                    kind: kind(state.node(ino)?),
+                    file_type: file_type(state.node(ino)?),
                     name: name.to_vec(),
                 })
             });
         Ok(listed.collect())
     }
-}
-
-fn checked(name: &OsStr) -> Result<&[u8], Errno> {
-    let name = name.as_bytes();
-    if name.len() > NAME_MAX {
-        return Err(Errno::ENAMETOOLONG);
-    }
-    Ok(name)
-}
-
-fn child(state: &State, dir: Ino, name: &[u8]) -> Result<Ino, Errno> {
-    state.store().lookup(dir, name).map_err(errno)
-}
-
-fn entry(state: &State, ino: Ino) -> Result<FileAttr, Errno> {
-    state
-        .node(ino)
-        .map(|node| attr(ino, node))
-        .ok_or(Errno::ENOENT)
-}
-
-fn reply_entry(reply: ReplyEntry, result: Result<FileAttr, Errno>) {
-    match result {
-        Ok(attr) => reply.entry(&TTL, &attr, GENERATION),
-        Err(e) => reply.error(e),
-    }
-}
-
-fn reply_attr(reply: ReplyAttr, result: Result<FileAttr, Errno>) {
-    match result {
-        Ok(attr) => reply.attr(&TTL, &attr),
-        Err(e) => reply.error(e),
-    }
-}
-
-fn reply_empty(reply: ReplyEmpty, result: Result<(), Errno>) {
-    match result {
-        Ok(()) => reply.ok(),
-        Err(e) => reply.error(e),
-    }
-}
-
-impl Filesystem for Mount {
-    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        // Every change goes through this mount, so the kernel may cache
-        // freely. Capabilities an old kernel lacks are skipped.
-        for wanted in [
-            InitFlags::FUSE_WRITEBACK_CACHE,
-            InitFlags::FUSE_PARALLEL_DIROPS,
-            InitFlags::FUSE_CACHE_SYMLINKS,
-        ] {
-            let _ = config.add_capabilities(wanted);
-        }
-        let _ = config.set_max_write(MAX_WRITE);
-        let _ = config.set_max_readahead(MAX_WRITE);
-        Ok(())
-    }
-
-    fn destroy(&mut self) {
-        // Nowhere to report failure; the next mount recovers the last commit.
-        let _ = self.engine.commit();
-    }
-
-    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let mut state = self.engine.lock();
-        let found = checked(name)
-            .and_then(|name| child(&state, parent.0, name))
-            .and_then(|ino| {
-                state.remember(ino);
-                entry(&state, ino)
-            });
-        reply_entry(reply, found);
-    }
-
-    fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
-        self.engine.lock().forget(ino.0, nlookup);
-    }
-
-    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        reply_attr(reply, entry(&self.engine.lock(), ino.0));
-    }
-
-    fn setattr(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
-        _fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<fuser::BsdFileFlags>,
-        _kill_suid_gid: bool,
-        reply: ReplyAttr,
-    ) {
-        let ino = ino.0;
-        let mut state = self.engine.lock();
-        let result = (|| {
-            if let Some(len) = size {
-                state.truncate(ino, len, now()).map_err(errno)?;
-            }
-            let old = state.node(ino).ok_or(Errno::ENOENT)?.meta;
-            let meta = Meta {
-                mode: mode.map_or(old.mode, |mode| old.mode & !PERM_MASK | mode & PERM_MASK),
-                uid: uid.unwrap_or(old.uid),
-                gid: gid.unwrap_or(old.gid),
-                mtime: match mtime {
-                    Some(TimeOrNow::SpecificTime(time)) => nanos(time),
-                    Some(TimeOrNow::Now) => now(),
-                    None => old.mtime,
-                },
-            };
-            if meta != old {
-                state.mutate(Op::SetMeta { ino, meta }).map_err(errno)?;
-            }
-            entry(&state, ino)
-        })();
-        reply_attr(reply, result);
-    }
-
-    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        let state = self.engine.lock();
-        match state.read(ino.0, 0, usize::MAX) {
-            Ok(target) => reply.data(&target),
-            Err(e) => reply.error(errno(e)),
-        }
-    }
-
-    fn mknod(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        mode: u32,
-        umask: u32,
-        _rdev: u32,
-        owner: Owner,
-        reply: ReplyEntry,
-    ) {
-        if mode & libc::S_IFMT != libc::S_IFREG {
-            return reply.error(Errno::EPERM);
-        }
-        let mode = libc::S_IFREG | mode & !umask & PERM_MASK;
-        reply_entry(
-            reply,
-            self.create_node(parent, name, false, mode, owner, &[]),
-        );
-    }
-
-    fn mkdir(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        mode: u32,
-        umask: u32,
-        owner: Owner,
-        reply: ReplyEntry,
-    ) {
-        let mode = libc::S_IFDIR | mode & !umask & PERM_MASK;
-        reply_entry(
-            reply,
-            self.create_node(parent, name, true, mode, owner, &[]),
-        );
-    }
-
-    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        reply_empty(reply, self.remove(parent, name, false));
-    }
-
-    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        reply_empty(reply, self.remove(parent, name, true));
-    }
-
-    fn symlink(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        link_name: &OsStr,
-        target: &Path,
-        owner: Owner,
-        reply: ReplyEntry,
-    ) {
-        let mode = libc::S_IFLNK | 0o777;
-        let target = target.as_os_str().as_bytes();
-        reply_entry(
-            reply,
-            self.create_node(parent, link_name, false, mode, owner, target),
-        );
-    }
-
-    fn rename(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        newparent: INodeNo,
-        newname: &OsStr,
-        flags: RenameFlags,
-        _owner: Option<Owner>,
-        reply: ReplyEmpty,
-    ) {
-        let mut state = self.engine.lock();
-        let result = (|| {
-            let (name, newname) = (checked(name)?, checked(newname)?);
-            let replaced = child(&state, newparent.0, newname).ok();
-            if !(flags - RenameFlags::RENAME_NOREPLACE).is_empty() {
-                return Err(Errno::EINVAL);
-            }
-            if flags.contains(RenameFlags::RENAME_NOREPLACE) && replaced.is_some() {
-                return Err(Errno::EEXIST);
-            }
-            let (from, to) = (link(parent.0, name), link(newparent.0, newname));
-            state.mutate(Op::Rename { from, to }).map_err(errno)?;
-            if let Some(replaced) = replaced {
-                state.reap_if_unreferenced(replaced);
-            }
-            Ok(())
-        })();
-        reply_empty(reply, result);
-    }
-
-    /// The kernel stops sending open and release once open is refused
-    /// this way, and keeps its page cache across opens.
-    fn open(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _flags: OpenFlags,
-        _kill_suid_gid: bool,
-        reply: ReplyOpen,
-    ) {
-        reply.error(Errno::ENOSYS);
-    }
-
-    fn read(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        offset: u64,
-        size: u32,
-        _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
-        reply: ReplyData,
-    ) {
-        let state = self.engine.lock();
-        match state.read(ino.0, offset, size as usize) {
-            Ok(data) => reply.data(&data),
-            Err(e) => reply.error(errno(e)),
-        }
-    }
-
-    fn write(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        offset: u64,
-        data: &[u8],
-        _write_flags: WriteFlags,
-        _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
-        reply: ReplyWrite,
-    ) {
-        match self.engine.lock().write(ino.0, offset, data, now()) {
-            Ok(()) => reply.written(data.len() as u32),
-            Err(e) => reply.error(errno(e)),
-        }
-    }
-
-    fn fsync(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
-        _datasync: bool,
-        reply: ReplyEmpty,
-    ) {
-        reply_empty(reply, self.engine.fsync().map_err(errno));
-    }
-
-    fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        match self.list(ino.0) {
-            Ok(listing) => {
-                let mut next = self.next_handle.lock().unwrap();
-                let handle = *next;
-                *next += 1;
-                self.listings.lock().unwrap().insert(handle, listing);
-                reply.opened(FileHandle(handle), FopenFlags::empty());
-            }
-            Err(e) => reply.error(e),
-        }
-    }
 
     fn readdir(
         &self,
-        _req: &Request,
-        ino: INodeNo,
-        fh: FileHandle,
+        ino: Ino,
+        handle: u64,
         offset: u64,
-        mut reply: ReplyDirectory,
-    ) {
+        size: u32,
+        out: &mut Out<'_>,
+    ) -> Result<(), Errno> {
         // Offset zero is a rewind, which must see the directory as it is now.
         let listing = if offset == 0 {
-            match self.list(ino.0) {
-                Ok(listing) => {
-                    self.listings.lock().unwrap().insert(fh.0, listing.clone());
-                    listing
-                }
-                Err(e) => return reply.error(e),
-            }
+            let listing = self.list(ino)?;
+            self.listings().insert(handle, listing.clone());
+            listing
         } else {
-            match self.listings.lock().unwrap().get(&fh.0) {
-                Some(listing) => listing.clone(),
-                None => return reply.error(Errno::EBADF),
-            }
+            self.listings().get(&handle).cloned().ok_or(libc::EBADF)?
         };
         for (index, listed) in listing.iter().enumerate().skip(offset as usize) {
-            let name = OsStr::from_bytes(&listed.name);
-            if reply.add(INodeNo(listed.ino), index as u64 + 1, listed.kind, name) {
+            let kind = listed.file_type >> 12;
+            if !out.dirent(
+                size as usize,
+                listed.ino,
+                index as u64 + 1,
+                kind,
+                &listed.name,
+            ) {
                 break;
             }
         }
-        reply.ok();
+        Ok(())
     }
 
-    fn releasedir(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        fh: FileHandle,
-        _flags: OpenFlags,
-        reply: ReplyEmpty,
-    ) {
-        self.listings.lock().unwrap().remove(&fh.0);
-        reply.ok();
-    }
-
-    fn fsyncdir(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
-        _datasync: bool,
-        reply: ReplyEmpty,
-    ) {
-        reply_empty(reply, self.engine.fsync().map_err(errno));
-    }
-
-    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        let state = self.engine.lock();
+    fn statfs(&self) -> StatfsOut {
+        let state = self.engine.view();
         let store = state.store();
         let free = store.free_blocks();
         let files = store.fs().nodes().len() as u64;
-        reply.statfs(
-            store.data_blocks(),
-            free,
-            free,
+        StatfsOut {
+            blocks: store.data_blocks(),
+            bfree: free,
+            bavail: free,
             files,
-            u64::MAX - files,
-            BLOCK as u32,
-            NAME_MAX as u32,
-            BLOCK as u32,
-        );
+            ffree: u64::MAX - files,
+            bsize: BLOCK as u32,
+            namelen: NAME_MAX as u32,
+            frsize: BLOCK as u32,
+            ..Default::default()
+        }
     }
+}
 
-    fn create(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        mode: u32,
-        umask: u32,
-        _flags: i32,
-        _kill_suid_gid: bool,
-        owner: Owner,
-        reply: ReplyCreate,
-    ) {
-        let mode = libc::S_IFREG | mode & !umask & PERM_MASK;
-        match self.create_node(parent, name, false, mode, owner, &[]) {
-            Ok(attr) => reply.created(
-                &TTL,
-                &attr,
-                GENERATION,
-                FileHandle(0),
-                FopenFlags::FOPEN_KEEP_CACHE,
-            ),
-            Err(e) => reply.error(e),
+impl Serve for Mount {
+    fn serve(&self, header: &InHeader, op: Op<'_>, out: &mut Out<'_>) -> Result<(), Errno> {
+        let ino = header.nodeid;
+        let regular = |mode: u32, umask: u32| libc::S_IFREG | mode & !umask & PERM_MASK;
+        match op {
+            Op::Lookup { name } => {
+                let state = self.engine.view();
+                let found = child(&state, ino, name)?;
+                self.engine.remember(found);
+                out.put(&entry(&state, found)?)
+            }
+            Op::Forget { nlookup } => {
+                self.engine.forget(ino, nlookup);
+                Ok(())
+            }
+            Op::BatchForget { items } => {
+                forgets(items).for_each(|one| self.engine.forget(one.nodeid, one.nlookup));
+                Ok(())
+            }
+            Op::Getattr => out.put(&attr_out(&self.engine.view(), ino)?),
+            Op::Setattr(set) => out.put(&self.setattr(ino, &set)?),
+            Op::Readlink => {
+                let target = self.engine.view().read(ino, 0, usize::MAX);
+                out.bytes(&target.map_err(errno)?)
+            }
+            Op::Symlink { name, target } => {
+                out.put(&self.create(header, name, false, libc::S_IFLNK | 0o777, target)?)
+            }
+            Op::Mknod { args, name } => {
+                if args.mode & libc::S_IFMT != libc::S_IFREG {
+                    return Err(libc::EPERM);
+                }
+                out.put(&self.create(header, name, false, regular(args.mode, args.umask), &[])?)
+            }
+            Op::Mkdir { args, name } => {
+                let mode = libc::S_IFDIR | args.mode & !args.umask & PERM_MASK;
+                out.put(&self.create(header, name, true, mode, &[])?)
+            }
+            Op::Unlink { name } => self.remove(ino, name, false),
+            Op::Rmdir { name } => self.remove(ino, name, true),
+            Op::Rename {
+                args,
+                name,
+                newname,
+            } => self.rename(ino, name, args.newdir, newname, args.flags),
+            // The kernel stops sending open and release once open is
+            // refused this way, and keeps its page cache across opens.
+            Op::Open => Err(libc::ENOSYS),
+            Op::Read(args) => {
+                let data = self
+                    .engine
+                    .view()
+                    .read(ino, args.offset, args.size as usize);
+                out.bytes(&data.map_err(errno)?)
+            }
+            Op::Write { args, data } => {
+                let mut state = self.engine.lock();
+                state.write(ino, args.offset, data, now()).map_err(errno)?;
+                out.put(&WriteOut {
+                    size: data.len() as u32,
+                    padding: 0,
+                })
+            }
+            Op::Statfs => out.put(&self.statfs()),
+            Op::Fsync | Op::Fsyncdir => self.engine.fsync().map_err(errno),
+            Op::Opendir => {
+                let fh = self.next_handle.fetch_add(1, Ordering::Relaxed);
+                self.listings().insert(fh, self.list(ino)?);
+                out.put(&OpenOut {
+                    fh,
+                    ..Default::default()
+                })
+            }
+            Op::Readdir(args) => self.readdir(ino, args.fh, args.offset, args.size, out),
+            Op::Releasedir(args) => {
+                self.listings().remove(&args.fh);
+                Ok(())
+            }
+            Op::Create { args, name } => {
+                out.put(&self.create(header, name, false, regular(args.mode, args.umask), &[])?)?;
+                out.put(&OpenOut {
+                    open_flags: FOPEN_KEEP_CACHE,
+                    ..Default::default()
+                })
+            }
+            Op::Other => Err(libc::ENOSYS),
         }
     }
 }

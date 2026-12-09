@@ -26,6 +26,9 @@ impl Rng {
     }
 }
 
+/// Extra `firnfs mount` options, so CI can run the suite once per transport.
+const MOUNT_OPTIONS: Option<&str> = option_env!("FIRNFS_MOUNT_OPTIONS");
+
 /// A scratch directory holding the image, the mountpoint and the reference
 /// tree. Unmounts and removes everything on drop.
 struct Bench {
@@ -64,7 +67,8 @@ impl Bench {
         server
             .arg("mount")
             .arg(self.root.join("img"))
-            .arg(self.mnt());
+            .arg(self.mnt())
+            .args(MOUNT_OPTIONS.unwrap_or_default().split_whitespace());
         self.server = Some(server.spawn().unwrap());
         let device = fs::metadata(&self.root).unwrap().dev();
         let deadline = Instant::now() + Duration::from_secs(10);

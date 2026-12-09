@@ -1,12 +1,14 @@
 //! Verified core of firnfs.
 //!
-//! `model` is the specification. Everything else is executable code proved
-//! against it.
+//! `model` is the specification. The rest is executable code proved against
+//! it, except the device model in `disk` and the planner in `tree`, which
+//! say why they need no proof.
 
 use vstd::prelude::*;
 
 pub mod digest;
 pub mod disk;
+pub mod hash;
 pub mod model;
 pub mod store;
 pub mod stored;

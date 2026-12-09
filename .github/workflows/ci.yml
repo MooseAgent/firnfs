@@ -31,3 +31,13 @@ jobs:
       - run: cargo fmt --check
       - run: cargo build --workspace --all-targets
       - run: cargo test --workspace
+      - name: Test the io_uring transport
+        run: |
+          sudo modprobe fuse
+          flag=/sys/module/fuse/parameters/enable_uring
+          if [ ! -e "$flag" ]; then
+            echo "::warning::kernel $(uname -r) has no FUSE over io_uring; transport not tested"
+            exit 0
+          fi
+          echo Y | sudo tee "$flag"
+          FIRNFS_MOUNT_OPTIONS=--io-uring cargo test -p firnfs

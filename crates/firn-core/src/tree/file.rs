@@ -439,7 +439,6 @@ impl File {
         }
     }
 
-    /// Up to `len` bytes at `off`, fewer at the end of the file.
     pub fn read<D: Disk>(&self, disk: &D, off: u64, len: usize) -> (data: Result<Vec<u8>, IoError>)
         requires
             self.inv(),

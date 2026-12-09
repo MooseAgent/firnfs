@@ -8,9 +8,7 @@ verus! {
 pub struct Layout {
     /// Size of each log half.
     pub room: u64,
-    /// Where data blocks start.
     pub data_at: u64,
-    /// Number of data blocks.
     pub blocks: u64,
 }
 
@@ -58,7 +56,6 @@ impl Layout {
         Layout { room, data_at: 2 * room, blocks: (cap - 2 * room) / BLOCK }
     }
 
-    /// Where log half `half` starts.
     pub open spec fn log_at(self, half: u64) -> int {
         if half == 0 {
             0

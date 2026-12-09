@@ -1,5 +1,6 @@
-//! One lock around the store, plus what FUSE needs and the model does not
-//! have: inode allocation and kernel reference counts.
+//! One lock around the store, shared by requests that only read, plus
+//! what FUSE needs and the model does not have: inode allocation and
+//! kernel reference counts.
 
 use firn_core::disk::FileDisk;
 use firn_core::model::{Error, Ino, Link, Op, BLOCK, ROOT};
@@ -7,7 +8,7 @@ use firn_core::store::{Store, StoreError};
 use firn_core::stored::StoredOp;
 use firn_core::tree::{Body, Node};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -22,16 +23,20 @@ pub enum Durability {
 }
 
 pub struct Engine {
-    state: Mutex<State>,
+    state: RwLock<State>,
+    /// Lookups the kernel holds per inode. An orphan is reaped when its
+    /// count reaches zero. Taken only while `state` is held, so a count
+    /// cannot rise between an unlink and the reap that follows it.
+    lookups: Mutex<HashMap<Ino, u64>>,
+    /// Held for a whole commit, so that one batch is in flight at a time.
+    /// `state` is taken only for the short steps between flushes.
+    committing: Mutex<()>,
     durability: Durability,
 }
 
 pub struct State {
     store: Store<FileDisk>,
     next_ino: Ino,
-    /// Lookups the kernel holds per inode. An orphan is reaped when its
-    /// count reaches zero.
-    lookups: HashMap<Ino, u64>,
     /// Log size right after the last checkpoint.
     compact: u64,
 }
@@ -52,36 +57,89 @@ impl Engine {
         let mut state = State {
             store,
             next_ino,
-            lookups: HashMap::new(),
             compact: 0,
         };
         state.reap_orphans()?;
         state.checkpoint()?;
         Ok(Arc::new(Engine {
-            state: Mutex::new(state),
+            state: RwLock::new(state),
+            lookups: Mutex::default(),
+            committing: Mutex::default(),
             durability,
         }))
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, State> {
+    /// For requests that change something.
+    pub fn lock(&self) -> RwLockWriteGuard<'_, State> {
         self.state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// For requests that only read. They run in parallel.
+    pub fn view(&self) -> RwLockReadGuard<'_, State> {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lookups(&self) -> MutexGuard<'_, HashMap<Ino, u64>> {
+        self.lookups
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The caller holds `state`, either way.
+    pub fn remember(&self, ino: Ino) {
+        *self.lookups().entry(ino).or_insert(0) += 1;
+    }
+
+    pub fn forget(&self, ino: Ino, count: u64) {
+        let mut state = self.lock();
+        let mut lookups = self.lookups();
+        let Some(held) = lookups.get_mut(&ino) else {
+            return;
+        };
+        *held = held.saturating_sub(count);
+        if *held == 0 {
+            lookups.remove(&ino);
+            state.reap_if_orphan(ino);
+        }
+    }
+
+    /// Call after an operation that may have orphaned `ino`.
+    pub fn reap_if_unreferenced(&self, state: &mut State, ino: Ino) {
+        if !self.lookups().contains_key(&ino) {
+            state.reap_if_orphan(ino);
+        }
+    }
+
     pub fn fsync(&self) -> Result<(), StoreError> {
         match self.durability {
-            Durability::Strict => self.lock().store.commit(),
+            Durability::Strict => self.commit(),
             Durability::Relaxed => Ok(()),
         }
     }
 
-    /// Commits, and compacts the log once it has doubled since the last
+    /// Makes everything applied before the call durable. The flush runs
+    /// without `state`, so other requests go on meanwhile. A request that
+    /// needs the batch out of the way finishes it itself; the steps here
+    /// then find nothing left to do.
+    ///
+    /// Afterwards compacts the log once it has doubled since the last
     /// checkpoint. That keeps the log within a constant factor of the tree
     /// at amortized constant cost per byte logged.
     pub fn commit(&self) -> Result<(), StoreError> {
+        let _turn = self
+            .committing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sealed = self.lock().store.seal()?;
+        if let Some(ticket) = sealed {
+            let flushed = ticket.wait();
+            self.lock().store.settle(flushed)?;
+        }
         let mut state = self.lock();
-        state.store.commit()?;
         if state.store.committed() > 2 * state.compact + SMALL_LOG {
             state.checkpoint()?;
         }
@@ -216,25 +274,8 @@ impl State {
         ino
     }
 
-    pub fn remember(&mut self, ino: Ino) {
-        *self.lookups.entry(ino).or_insert(0) += 1;
-    }
-
-    pub fn forget(&mut self, ino: Ino, count: u64) {
-        let Some(held) = self.lookups.get_mut(&ino) else {
-            return;
-        };
-        *held = held.saturating_sub(count);
-        if *held == 0 {
-            self.lookups.remove(&ino);
-            self.reap_if_unreferenced(ino);
-        }
-    }
-
-    /// Call after an operation that may have orphaned `ino`.
-    pub fn reap_if_unreferenced(&mut self, ino: Ino) {
-        let orphan = ino != ROOT && self.node(ino).is_some_and(|node| node.link.is_none());
-        if orphan && !self.lookups.contains_key(&ino) {
+    fn reap_if_orphan(&mut self, ino: Ino) {
+        if ino != ROOT && self.node(ino).is_some_and(|node| node.link.is_none()) {
             // Failure leaves the orphan for the next mount to reap.
             let _ = self.store.mutate(&Op::Reap { ino });
         }

@@ -16,57 +16,33 @@ use vstd::prelude::*;
 /// unlinked.
 const SCRATCH: &[u8] = b"\0";
 
-/// Writes that point a fresh file at the blocks `file` already has. Runs of
-/// whole blocks stored back to back become one write.
+/// Writes that point a fresh file at the blocks `file` already has. Whole
+/// blocks that follow each other both in the file and on the device become
+/// one write.
 fn refill(ops: &mut Vec<StoredOp>, ino: Ino, file: &File, mtime: u64) {
-    let mut run: Option<(u64, Extent)> = None;
-    let mut end = 0;
+    let mut runs: Vec<(u64, Extent)> = Vec::new();
     for (k, block) in file.extents().iter().enumerate() {
         let off = k as u64 * BLOCK;
-        match &mut run {
-            Some((_, at))
-                if at.len % BLOCK == 0 && at.addr + at.len == block.addr && block.len > 0 =>
+        match runs.last_mut() {
+            _ if block.len == 0 => {}
+            Some((start, run))
+                if run.len % BLOCK == 0
+                    && *start + run.len == off
+                    && run.addr + run.len == block.addr =>
             {
-                at.len += block.len;
+                run.len += block.len;
             }
-            _ => {
-                if let Some((off, data)) = run.take() {
-                    ops.push(StoredOp::Write {
-                        ino,
-                        off,
-                        data,
-                        mtime,
-                    });
-                }
-                if block.len > 0 {
-                    run = Some((off, *block));
-                }
-            }
-        }
-        if block.len > 0 {
-            end = off + block.len;
-        }
-        // A hole ends the run: the next block does not follow in the file.
-        if block.len == 0 {
-            if let Some((off, data)) = run.take() {
-                ops.push(StoredOp::Write {
-                    ino,
-                    off,
-                    data,
-                    mtime,
-                });
-            }
+            _ => runs.push((off, *block)),
         }
     }
-    if let Some((off, data)) = run {
-        ops.push(StoredOp::Write {
-            ino,
-            off,
-            data,
-            mtime,
-        });
-    }
-    if file.len() != end {
+    let stored = runs.last().map_or(0, |(off, run)| off + run.len);
+    ops.extend(runs.into_iter().map(|(off, data)| StoredOp::Write {
+        ino,
+        off,
+        data,
+        mtime,
+    }));
+    if file.len() != stored {
         ops.push(StoredOp::Truncate {
             ino,
             len: file.len(),

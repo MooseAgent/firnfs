@@ -8,5 +8,5 @@ repository.workspace = true
 
 [dependencies]
 firn-core = { path = "../firn-core" }
-fuser = { version = "0.19", default-features = false }
+firn-fuse = { path = "../firn-fuse" }
 libc = "0.2"

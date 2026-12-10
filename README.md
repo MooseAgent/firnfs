@@ -1,168 +1,205 @@
 # firnfs
 
-A Linux filesystem whose volumes fork in microseconds and share everything until they differ. Its core is proved correct with [Verus](https://github.com/verus-lang/verus), crash recovery included.
-
-It is early. It runs through FUSE and passes the tests described below, and it has not held anyone's real data yet. Keep a copy of anything you put on it. The on-disk format still changes between versions.
-
-## What it does
-
-### A fork costs what it changes
-
-One device holds many volumes. Seal a volume and it is read-only for good. Fork a sealed volume and you get a new writable volume with the same contents.
-
-A fork copies nothing. Forking a volume of 30,000 files took 75 microseconds here, made durable, and 1,000 such forks added no memory we could measure. A write in a fork copies one 8 KiB piece of the file's block map and none of its data: the first 4 KiB write into an inherited 4 GiB file took about 0.3 milliseconds.
-
-Forks also share the kernel's page cache. A file that no fork has changed is cached once, however many forks read it.
-
-### A crash leaves a state that existed
-
-After a crash or a `kill -9`, the filesystem comes back to a state it passed through. Recent work may be lost. What survives is never a mix of operations that did not exist together.
-
-- Every operation is atomic, multi-block writes included.
-- Write-then-rename is safe without `fsync`, and nobody has to `fsync` a directory.
-- All volumes recover to the same moment, so a fork and the volume it came from never disagree about when the crash happened.
-
-### The core is proved
-
-The core is a Rust library checked by Verus against a short model of what a filesystem does. `cargo verus verify -p firn-core` proves, with no `assume` or `admit` in the crate:
-
-- A sealed volume never changes, and a file a fork inherited and has not changed is, byte for byte, the file its owner has.
-- Every operation does what the model says: the same new state on success, the same error and an unchanged state on failure. File contents are part of this.
-- A commit is atomic under every crash the device model allows, and recovery returns the committed history.
-- A write or a truncation at any offset does what `pwrite` and `ftruncate` do.
-- The log decodes to what was encoded.
-
-The proof stops at the library's edge. The FUSE layer that turns kernel requests into operations is ordinary tested code. The device model and the assumption that BLAKE3 has no collisions are trusted. [docs/proof.md](docs/proof.md) lists everything proved, trusted and unproved.
-
-## What it is for
-
-### Containers
-
-An image layer is a sealed volume and a container is a fork of one. A containerd snapshotter is included: Prepare is a fork, Commit a seal, Remove a drop.
-
-A container's root is then one filesystem with nothing stacked on it. A lookup costs the same whatever the number of layers. The first write to a large file copies a piece of its block map, where overlayfs copies the whole file up. Containers from one image share its cached pages. After a crash, an image and its containers are at one moment.
-
-How far this has been taken: containerd's snapshotter test suite passes, and containerd 2.4.2 unpacked an Alpine image through it that matched a plain extraction. No container has been run on it yet, and nothing has been measured against overlayfs.
-
-### Workspaces to throw away
-
-Prepare a tree once, such as a checkout with its dependencies, a test fixture or a database directory. Seal it, then give every CI job, test or agent its own fork. Each starts from the same state in microseconds, cannot disturb the others, and is dropped when it is done.
-
-`git`, `cargo`, SQLite in WAL mode, shared writable mappings, file locks and `tar` were run on a volume and on a fork of it, and all passed.
-
-### Snapshots of a working tree
-
-Seal a volume and carry on in a fork of it. The sealed volume stays as it was and can be forked again later. The working tree moves to the fork's directory when you do this.
-
-### What it is not for yet
-
-- Work where metadata speed matters. Through FUSE, creating and removing files is several times slower than on ext4.
-- Trees whose metadata does not fit in memory. A file costs about 575 bytes, and 16 more per 4 KiB of data.
-- Data with no other copy.
-
-## Try it
-
-You need Linux, Rust and `fusermount3`. The build leaves the binary at `target/release/firnfs`.
+firnfs is a copy-on-write filesystem for Linux built around one operation, fork.
 
 ```
-cargo build --release
+$ firnfs fork /mnt/firn 1
+2
+$ ls /mnt/firn
+0  1  2
+```
+
+Volume 2 is now a writable copy of volume 1. Making it took about 75 microseconds and no disk space. The two share every file, on disk and in the page cache, until one of them is written to. After that they differ only in the blocks that were written.
+
+That is the shape of a container image and its containers, of a CI job and its checkout, of a test and its fixture. firnfs is built for those. It runs in user space through FUSE and comes with a containerd snapshotter.
+
+## Features
+
+- Fork a volume in 75 µs, durably. The time does not depend on what the volume holds. 1,000 forks of a 30,000-file volume added no measurable memory.
+- Write into a forked 4 GiB file in 0.3 ms. The write copies 8 KiB of the file's block map and none of its data. overlayfs took 7.2 s for the same write on the same machine, because it copies the file first.
+- One page cache for all forks. A file read through one fork is already in memory when another fork opens it.
+- Lookups that do not slow down with layers. Looking up a missing name ran at 184,000 per second in a fork 30 layers deep, about the same as 1 layer deep. overlayfs went from 262,000 to 15,000.
+- No half-done state after a crash. Every operation is atomic, including a write that spans many blocks. Write-then-rename is safe without `fsync`. All volumes come back at the same moment in time.
+- The file types and calls programs expect: hard links, symlinks, FIFOs, sockets, device nodes, extended attributes, `mmap`, file locks. `git`, `cargo`, SQLite in WAL mode and `tar` run on it.
+- Proofs for the storage engine, checked in CI. See [What the proofs cover](#what-the-proofs-cover).
+- FUSE over io_uring on Linux 6.14 and later, with a fallback to `/dev/fuse`.
+
+## Quick start
+
+You need Linux 5.17 or later, Rust, and `fusermount3`.
+
+```
+cargo build --release                # leaves target/release/firnfs
 firnfs mkfs disk.img 4G
 firnfs mount disk.img /mnt/firn      # stays in the foreground
 ```
 
-The mount point is the directory of volumes, each named by its number. `mkfs` makes volume 1. In another terminal:
+The mount point lists the volumes by number. `mkfs` makes volume 1, so `/mnt/firn/1` is an ordinary directory tree. In another terminal:
 
 ```
 cp -a ~/project /mnt/firn/1/
 firnfs seal /mnt/firn 1              # volume 1 is read-only from here on
 firnfs fork /mnt/firn 1              # prints 2
 firnfs fork /mnt/firn 1              # prints 3
+
 echo draft > /mnt/firn/2/project/notes
-ls /mnt/firn/3/project/notes         # no such file
+ls /mnt/firn/3/project/notes         # No such file or directory
+
 firnfs drop /mnt/firn 3
 fusermount3 -u /mnt/firn
 ```
 
-With containerd, run the snapshotter beside the mount and name it in `/etc/containerd/config.toml`:
+Only a sealed volume can be forked. Sealing is what lets a fork rely on the files it shares: they cannot change under it.
+
+## Use cases
+
+### Container images
+
+An image layer is a sealed volume. A container is a fork of one. The snapshotter in `snapshotter/` maps containerd's Prepare, Commit and Remove to fork, seal and drop.
 
 ```
 go build -o firnfs-snapshotter ./snapshotter
-firnfs-snapshotter -mount /mnt/firn -root /var/lib/firnfs-snapshotter -address /run/firnfs-snapshotter.sock
+firnfs-snapshotter -mount /mnt/firn -root /var/lib/firnfs-snapshotter \
+    -address /run/firnfs-snapshotter.sock
+```
 
+```
+# /etc/containerd/config.toml
 [proxy_plugins.firnfs]
   type = "snapshot"
   address = "/run/firnfs-snapshotter.sock"
+```
 
+```
 ctr run --snapshotter firnfs docker.io/library/alpine:latest demo sh
 ```
 
-[docs/usage.md](docs/usage.md) has the options: durability, io_uring, tuning, and mounting without page sharing.
+A container's root is one filesystem with nothing stacked on it, and containers from the same image share its cached pages. The snapshotter passes containerd's own snapshotter test suite. An Alpine image unpacked through containerd 2.4.2 matched a plain extraction file for file.
 
-## Numbers
+### Workspaces for CI jobs, tests and agents
 
-From one 2-core cloud VM, where runs vary by up to a factor of two. [docs/performance.md](docs/performance.md) has the rest and how each was measured.
+Set a tree up once: a checkout with its dependencies installed, a test fixture, a database directory. Seal it. Every job then gets a fork, which starts in microseconds from the same state, cannot touch the others, and is dropped at the end.
 
-| Measure | firnfs | ext4 |
+### Snapshots
+
+Seal a volume and keep working in a fork of it. The sealed volume stays as it was, and can be forked again at any time.
+
+## Compared with overlayfs
+
+Measured on one 2-core VM, one run each, with overlayfs on ext4 and firnfs over io_uring.
+
+| | firnfs | overlayfs |
 | --- | --- | --- |
-| Fork a volume of 30,000 files, durable | 75 µs | |
-| Mount with 1,000 forks of it | 0.14 s | |
-| First 4 KiB write to an inherited 4 GiB file | 0.3 ms | |
-| Copy `/usr` in (7.1 GiB, 166,656 entries), then `sync` | 38 to 41 s | 25 to 29 s |
+| First 4 KiB write to a 4 GiB file from the layer below | 0.3 ms | 7.2 s |
+| Look up a missing name, 1 layer | 164,000 /s | 262,000 /s |
+| Look up a missing name, 30 layers | 184,000 /s | 15,000 /s |
+| Open and read a 4 KiB file for the first time, 1 layer | 34,000 /s | 150,000 /s |
+| Open and read a 4 KiB file for the first time, 30 layers | 33,000 /s | 27,000 /s |
+| Open and read it again | 94,000 to 104,000 /s | 262,000 to 302,000 /s |
+| Create a 4 KiB file | 13,000 /s | 55,000 /s |
+
+firnfs does not copy files and does not get slower with depth. overlayfs is faster at plain metadata work on shallow stacks: it runs in the kernel, and firnfs pays a round trip to user space for each request.
+
+## What the proofs cover
+
+`firn-core` is the library that holds the trees, writes the log, and recovers after a crash. It is about 12,700 lines of Rust, in which the code and statements about the code sit side by side. [Verus](https://github.com/verus-lang/verus) checks the statements when it builds the code, and CI runs it on every push:
+
+```
+$ cargo verus verify -p firn-core
+verification results:: 410 verified, 0 errors
+```
+
+Some of what those 410 items say, in plain words:
+
+- If the machine stops at any instant during a commit, the next mount sees all of that commit's operations or none of them (`store/commit.rs`).
+- After any crash, recovery returns exactly the operations that were committed, in order (`store/recover.rs`).
+- A sealed volume never changes. A file that a fork has not written to is byte for byte the file in the volume it came from (`model/lineage.rs`).
+- A write at any offset and length leaves the file as `pwrite` would. The same holds for `ftruncate` (`store/posix.rs`).
+- No rename can make a directory its own ancestor (`model/acyclic.rs`).
+- A write never touches a block that any file, in any volume, still refers to (`store/image.rs`).
+
+The reference for what a filesystem should do is a model of about 1,600 lines in `crates/firn-core/src/model`. It is the part to read if you want to judge the proofs.
+
+The proofs do not cover the FUSE layer in `crates/firnfs` and `crates/firn-fuse`, about 3,200 lines that are tested but not verified. They assume that the device behaves as `disk/mod.rs` describes and that nobody can find two inputs with the same BLAKE3 digest. [docs/proof.md](docs/proof.md) has the full list.
+
+Besides the proofs, the tests crash a simulated device at random points and check what recovery returns, and run thousands of random operations against firnfs and a plain directory side by side.
+
+## Performance
+
+Against ext4 on the same disk, on the same 2-core VM. Runs there vary by up to a factor of two.
+
+| | firnfs | ext4 |
+| --- | --- | --- |
 | Write 1 GiB, then `fsync` | 910 to 1,510 MiB/s | 1,060 to 2,070 MiB/s |
+| Read it back from the page cache | 5,000 to 6,700 MiB/s | 5,900 to 8,400 MiB/s |
+| Overwrite random 4 KiB blocks | 28,600 to 51,700 /s | 33,600 to 53,600 /s |
 | Append 512 bytes, then `fsync` | 8,700 to 9,300 /s | 5,500 to 11,700 /s |
 | Create a 4 KiB file | 12,600 to 13,900 /s | 96,000 to 107,000 /s |
-| Open and read a 4 KiB file | 113,000 to 132,000 /s | 382,000 to 450,000 /s |
+| Unlink | 10,800 to 28,600 /s | 180,000 to 235,000 /s |
+| Copy `/usr` in (7.1 GiB, 166,656 entries), then `sync` | 38 to 41 s | 25 to 29 s |
 
-Every entry of the `/usr` copy matched the ext4 copy in type, mode, owner, size, mtime, links, extended attributes and content, before and after a remount.
+Reading and writing data is close to ext4. Creating and removing files is several times slower, which is the cost of FUSE. Every entry of the `/usr` copy matched the ext4 copy in type, mode, owner, size, mtime, links, extended attributes and content, before and after a remount.
 
-## What sharing the page cache costs
+[docs/performance.md](docs/performance.md) has the method, more workloads, and where the time goes.
 
-The kernel caches pages per inode, so forks share pages only if they share inodes. firnfs gives an unchanged file one inode in every fork, and gives a fork its own inode for a file on the first change. The kernel was not built for that, and it shows in a few places:
+## Status
 
-- Opening a file costs one more round trip to the server. This is the difference in the last row above.
-- A descriptor opened before a file's first change in its fork keeps reading the file as it was.
-- `fchmod` and similar calls on a read-only or `O_PATH` descriptor fail with `ESTALE` on a file the fork has not changed yet. systemd does this. The same calls by path work.
-- Two forks that lock an unchanged file through read-only descriptors lock each other.
+firnfs is young. It passes its tests and the workloads above, and nobody has run it in production. Things to know before you rely on it:
 
-`firnfs mount --unshared` gives every fork its own inodes and has none of these. Forks then cache the same file once each. [docs/design.md](docs/design.md#sharing-between-forks) explains the mechanism.
-
-## Limits
-
-The ones most likely to matter. [docs/limits.md](docs/limits.md) has all of them, with the differences from POSIX.
-
-- Metadata is held in memory and a mount replays a log of it. Copying `/usr` in left the server at 335 MiB, and mounting it again took 1.1 seconds.
-- One lock orders all changes on all volumes. A busy fork slows the others.
-- `fsync` on any file commits every pending operation of every volume.
+- The on-disk format is at version 7 and will change again. An older image is refused, not converted.
+- Running a container on the snapshotter is untested. Image unpack and the snapshotter test suite are as far as it has been taken.
+- Metadata is kept in memory, about 575 bytes per file, and a mount replays a log of it. With the 166,656 entries of `/usr` the server used 335 MiB and a mount took 1.1 s.
+- One lock orders all changes across all volumes, and `fsync` on any file commits everything pending. A busy fork slows the others.
 - There is one copy of the metadata. An unreadable sector in the log can lose every volume.
-- If the server process dies, everything mounted from it goes with it until it is mounted again.
 - No access times and no POSIX ACLs.
+
+Sharing one page cache between forks is something the kernel was not designed for, and it has side effects:
+
+- Opening a file costs an extra round trip to the server.
+- A file descriptor opened before its fork first wrote to the file keeps reading the old contents.
+- `fchmod` and similar calls on a read-only descriptor fail with `ESTALE` if the fork has not changed the file yet. systemd changes modes this way. The same calls by path work.
+
+`firnfs mount --unshared` turns sharing off and removes all three. [docs/design.md](docs/design.md#sharing-between-forks) explains why they happen.
+
+[docs/limits.md](docs/limits.md) has the complete list, and [docs/roadmap.md](docs/roadmap.md) what is planned.
 
 ## How it works
 
-Memory holds the trees and the block maps. The device holds file data and a log of operations. A write puts its bytes into free blocks and appends a small record that names them. Nothing is overwritten in place. A commit appends the pending records to the log and writes a head that carries digests of the log and of the new data, then flushes once. Recovery takes the newest head whose digests match the device and replays the log.
+Memory holds the directory trees and each file's block map. The device holds file data and a log of operations.
 
-A volume's tree is a 64-way trie behind shared pointers, and a file's block map is a vector in shared chunks. A fork takes a reference to its parent's root, and a change copies one path. Each node records the volume that last changed it. That record is what the proof uses to show that an inherited file cannot change, and what the mount uses to decide which forks may share an inode.
+A write puts its bytes into free blocks and appends a small record to the log that says where they are. Nothing is overwritten in place. A commit writes the pending records and a header with checksums of the records and the new data, then flushes once. After a crash, recovery picks the newest header whose checksums match the device and replays the log up to it.
 
-[docs/design.md](docs/design.md) has the format, the model and the reasons.
+A volume's tree is a 64-way trie with reference-counted nodes. A fork takes a reference to its parent's root, which is why it costs the same at any size. A change copies the path from the root to the changed node, at most eleven levels.
 
-## Verify
+[docs/design.md](docs/design.md) has the on-disk format, the model, and the reasoning behind the choices.
 
-Verification needs Verus `0.2026.12.06.d8ac11a`, which matches the pinned `vstd`. With `verus` and `cargo-verus` on `PATH`:
+## Documentation
+
+- [docs/usage.md](docs/usage.md): commands, mount options, durability, tuning
+- [docs/design.md](docs/design.md): format, data structures, how forks share pages
+- [docs/proof.md](docs/proof.md): what is proved, what is assumed, what is not covered
+- [docs/performance.md](docs/performance.md): all measurements and how they were taken
+- [docs/limits.md](docs/limits.md): limits and differences from POSIX
+- [docs/roadmap.md](docs/roadmap.md): what comes next
+
+## Building and testing
 
 ```
-cargo verus verify -p firn-core
+cargo build --release
 cargo test --workspace
 ```
 
-A plain `cargo build` erases all proof code. The tests include crash runs against a simulated device and mount tests that compare firnfs with a plain directory, operation by operation.
+Checking the proofs needs Verus `0.2026.12.06.d8ac11a` with `verus` and `cargo-verus` on `PATH`:
 
-## Where it is going
+```
+cargo verus verify -p firn-core
+```
 
-The aim is a filesystem you can put data you care about on, and a good one to run containers from. It is neither yet. Next: metadata stored on the device so that memory and mount time stop growing with the tree, real container workloads measured against overlayfs, and a lock per volume. [docs/roadmap.md](docs/roadmap.md) has the list.
+A plain `cargo build` ignores the proofs, so Verus is not needed to build or run firnfs.
 
 ## Name
 
-Firn is snow that has survived a melt season and is compacting into glacier ice. Fresh snow is memory, each layer is a commit, and the ice below is the durable state, laid down in order. A sealed volume is ice too.
+Firn is snow that has survived a melt season and is compacting into glacier ice. Fresh snow is memory, each layer is a commit, and the ice below is the durable state, laid down in order.
 
 ## License
 

@@ -1,6 +1,6 @@
 # Roadmap
 
-The aim is a filesystem you can put data you care about on, and a good one to run containers from. It is neither yet. Until it is, the on-disk format and every interface may change, and this is the time to change them: what is listed first is what is cheap to fix now and hard to fix later.
+firnfs should become a filesystem you can put data you care about on, and a good one to run containers from. The on-disk format and the interfaces may still change, so the items that are cheap to fix now and hard to fix later come first.
 
 ## Before the format is fixed
 

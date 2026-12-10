@@ -79,7 +79,23 @@ Run by hand here, not in CI, on a volume and then on a fork of it after sealing,
 
 ## Against overlayfs
 
-Nothing has been measured against overlayfs on ext4, which is what containers use today. What follows from the design: a lookup costs the same whatever the number of layers, and the first write to a large file copies one chunk of its block map, not the file. Create and unlink will be slower, as they are against ext4.
+overlayfs on ext4 is what containers use today. One run each, on the same VM, firnfs over io_uring. For the layered rows, 20,000 files of 4 KiB sit in the bottom layer, and the caches are dropped first.
+
+| Measure | firnfs | overlayfs |
+| --- | --- | --- |
+| First 4 KiB write to a 4 GiB file from the layer below | 0.3 ms | 7.2 s |
+| Look up a missing name, 1 layer | 164,000 /s | 262,000 /s |
+| Look up a missing name, 30 layers | 184,000 /s | 15,000 /s |
+| Open and read a file for the first time, 1 layer | 34,000 /s | 150,000 /s |
+| Open and read a file for the first time, 30 layers | 33,000 /s | 27,000 /s |
+| Open and read it again | 94,000 to 104,000 /s | 262,000 to 302,000 /s |
+| Create a 4 KiB file in the top layer | 13,000 /s | 55,000 /s |
+| Unlink in the top layer | 10,800 to 28,600 /s | 161,000 /s |
+| Write 1 GiB in the top layer, then `fsync` | 910 to 1,510 MiB/s | 2,000 MiB/s |
+
+overlayfs copies a file to the top layer before the first write to it, and looks a name up in each layer in turn. firnfs does neither: a fork is one tree, however many forks deep it is. On a shallow stack overlayfs is faster at everything else, because it runs in the kernel on top of ext4 and firnfs answers each request from user space.
+
+A firnfs "layer" here is a sealed volume with a fork on top, 1 or 29 times over.
 
 ## Where the time goes
 

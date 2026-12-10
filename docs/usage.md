@@ -1,15 +1,23 @@
 # Usage
 
-## Build and verify
-
-Verification needs Verus `0.2026.12.06.d8ac11a`, which matches the pinned `vstd`. Put `verus` and `cargo-verus` on `PATH`, then:
+## Build
 
 ```
-cargo verus verify -p firn-core
 cargo build --release
 ```
 
-A plain `cargo build` erases all proof code.
+The binary is `target/release/firnfs`. Running it needs `fusermount3` on `PATH`. Checking the proofs is separate and optional: see [proof.md](proof.md).
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `firnfs mkfs <image> <size>[K\|M\|G] [--sparse]` | Creates an image holding volume 1, empty |
+| `firnfs mount <image> <mountpoint> [options]` | Serves the image until it is unmounted |
+| `firnfs fork <mountpoint> <volume> [<new>]` | Makes a volume that starts as a copy of a sealed one, and prints its number |
+| `firnfs seal <mountpoint> <volume>` | Makes a volume read-only for good |
+| `firnfs drop <mountpoint> <volume>` | Removes a volume. Its forks have to go first |
+| `firnfs probe <image>` | Measures the device and prints values for the tuning options |
 
 ## Volumes
 
@@ -51,35 +59,50 @@ ctr run --snapshotter firnfs docker.io/library/alpine:latest demo sh
 
 Prepare is a fork, Commit is a seal, Remove is a drop, and a snapshot reaches the runtime as a bind mount of its volume's directory. A container's root is then one filesystem with nothing stacked on it, and every container is served from one mount. containerd's snapshotter suite passes. Here containerd 2.4.2 imported and unpacked an Alpine image through it and the result matched a plain extraction. Running a container on it has not been tried here.
 
-## Image files
+## Mount options
 
-`mkfs` writes every byte of the image once, which took 7 seconds for 4 GiB here. A host filesystem is slow the first time a block of a file is written, and firnfs never overwrites in place, so without this every write would pay that cost. `mkfs --sparse` skips the writing.
+| Option | Effect |
+| --- | --- |
+| `--unshared` | Forks do not share cached pages, and opening a file costs no round trip |
+| `--relaxed` | `fsync` returns at once |
+| `--writeback-cache` | The kernel batches small writes |
+| `--io-uring` | Fail unless requests travel over io_uring |
+| `--commit-ms <n>` | Commit pending work every `n` milliseconds. Default 50 |
+| `--hash-budget <size>` | Data a commit hashes to save a second flush. Default 128K |
 
-## io_uring
+### Page sharing
 
-Requests travel over `/dev/fuse` by default. On Linux 6.14 or later the kernel can deliver them over io_uring, one queue per CPU, and firnfs then answers each request on the core its caller runs on. This is off in the kernel by default. To turn it on, as root, before mounting:
+By default forks share the kernel's cached pages for files they have not changed. `--unshared` gives every fork its own inodes. Forks then cache the same file once each, and opening a file costs no round trip. Use it for a filesystem that is not forked, or where [what sharing costs](design.md#what-sharing-costs) gets in the way.
 
-```
-echo Y > /sys/module/fuse/parameters/enable_uring
-```
-
-If the kernel does not offer it, or a queue cannot be set up, firnfs stays on `/dev/fuse`.
-
-## Page sharing
-
-`--unshared` gives every fork its own inodes. Forks then cache the same file once each, and opening a file costs no round trip. Use it for a filesystem that is not forked, or where [what sharing costs](design.md#sharing-between-forks) gets in the way.
-
-## Durability
+### Durability
 
 - Pending work is committed every 50 ms. `--commit-ms <n>` changes that.
 - By default `fsync` commits before it returns.
 - With `--relaxed`, `fsync` returns at once. A crash can lose up to one commit interval of acknowledged work. Ordering still holds. This is unsafe for programs that acknowledge something to another machine after `fsync`.
 
-## Tuning
+### Writeback cache
 
-Two options depend on what the device costs, and `firnfs probe disk.img` measures that and prints values for them. It writes a scratch file beside the image and removes it.
+With `--writeback-cache` the kernel batches small writes before sending them. Many small overwrites get faster. Create, unlink and `fsync` get slower, because the kernel then owns file times and sends them in requests of their own.
+
+### io_uring
+
+Requests travel over `/dev/fuse` by default. On Linux 6.14 or later the kernel can deliver them over io_uring, one queue per CPU, and firnfs then answers each request on the core its caller runs on. The kernel has this off by default. To turn it on, as root, before mounting:
+
+```
+echo Y > /sys/module/fuse/parameters/enable_uring
+```
+
+firnfs uses io_uring when the kernel offers it. If the kernel does not, or a queue cannot be set up, it stays on `/dev/fuse`. With `--io-uring` it fails instead.
+
+### Tuning
+
+Two options depend on what the device costs. `firnfs probe disk.img` measures that and prints values for them. It writes a scratch file beside the image and removes it.
 
 - `--commit-ms <n>`: time between timed commits.
 - `--hash-budget <size>`: how much data a commit hashes to save a second flush. Raise it where a flush is slow, as on a drive without power-loss protection. Set it to 0 where a flush is free.
 
 A cost gets an option only if it differs between devices by more than the code can find out or absorb. Everything else is fixed.
+
+## Image files
+
+`mkfs` writes every byte of the image once, which took 7 seconds for 4 GiB here. A host filesystem is slow the first time a block of a file is written, and firnfs never overwrites in place, so without this every write would pay that cost. `mkfs --sparse` skips the writing and leaves writes slower.

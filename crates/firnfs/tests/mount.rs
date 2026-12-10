@@ -120,8 +120,9 @@ impl Bench {
         }
     }
 
-    /// The kernel may still hold the mount for a moment after the last
-    /// file on it is closed, so a refused unmount is tried again.
+    /// A refused unmount is tried again. Tests run side by side, and a
+    /// child one of them has forked holds a copy of every open descriptor
+    /// until it execs, which can keep a mount busy for a moment.
     fn unmount(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(10);
         let unmount = || {

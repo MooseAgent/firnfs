@@ -1,3 +1,5 @@
+#[cfg(verus_keep_ghost)]
+use super::privilege::*;
 use super::state::*;
 use vstd::prelude::*;
 
@@ -15,6 +17,8 @@ pub enum Error {
     ReadOnly,
     Busy,
     NoXattr,
+    /// The file lends an identity the caller may not keep.
+    Privileged,
 }
 
 /// A change to one tree. `N` is how names are held and `D` how written data is: bytes in the
@@ -132,7 +136,7 @@ pub open spec fn with_data(n: Node, data: Seq<u8>, mtime: u64, by: Vol) -> Node 
 
 pub open spec fn fresh(at: Entry, dir: bool, meta: Meta, by: Vol) -> Node {
     Node {
-        meta,
+        meta: born(meta, dir),
         owner: by,
         links: set![at],
         xattrs: Map::empty(),
@@ -284,7 +288,7 @@ pub open spec fn set_meta(t: Tree, by: Vol, ino: Ino, meta: Meta) -> Result<Tree
     if !t.contains_key(ino) {
         Err(Error::NotFound)
     } else {
-        Ok(t.insert(ino, Node { meta, owner: by, ..t[ino] }))
+        Ok(t.insert(ino, Node { meta: reset(t[ino].meta, meta), owner: by, ..t[ino] }))
     }
 }
 

@@ -6,7 +6,7 @@ use crate::disk::below;
 use crate::disk::{Disk, Extent};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
-    apply, file_at, init, lookup, read, replay, tree_of, Link, Space, SpecOp, BLOCK,
+    apply, file_at, init, lends, lookup, read, replay, tree_of, Link, Space, SpecOp, BLOCK,
 };
 use crate::model::{Error, Ino, Vol};
 #[cfg(verus_keep_ghost)]
@@ -328,6 +328,16 @@ impl Image {
             },
     {
         self.vols.size(vol, ino, Ghost(body))
+    }
+
+    pub fn lends(&self, vol: Vol, ino: Ino, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (yes:
+        bool)
+        requires
+            self.inv(ops, body),
+        ensures
+            yes == lends(self.space(body), vol, ino),
+    {
+        self.vols.lends(vol, ino, Ghost(body))
     }
 
     pub closed spec fn same_vols(&self, other: &Image) -> bool {

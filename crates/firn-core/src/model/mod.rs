@@ -7,6 +7,7 @@ mod history;
 mod laws;
 mod lineage;
 mod posix;
+mod privilege;
 mod query;
 mod space;
 mod state;
@@ -22,6 +23,7 @@ pub use laws::*;
 pub use lineage::*;
 #[cfg(verus_keep_ghost)]
 pub use posix::*;
+pub use privilege::*;
 #[cfg(verus_keep_ghost)]
 pub use query::*;
 pub use space::*;

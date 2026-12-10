@@ -309,11 +309,17 @@ fn edit(
         },
     );
     let key = name();
+    // Half the modes are a regular file's, set-id bits and all, and owners
+    // change, so the rules for the identity a file lends come into play.
+    let mode = match rng.below(2) {
+        0 => 0o100000 | rng.next() as u32 & 0o7777,
+        _ => rng.next() as u32,
+    };
     let meta = Meta {
-        mode: rng.next() as u32,
+        mode,
         rdev: rng.next() as u32,
-        uid: 1,
-        gid: 2,
+        uid: rng.below(2) as u32,
+        gid: rng.below(2) as u32,
         mtime: rng.next(),
         ctime: rng.next(),
     };
@@ -353,9 +359,9 @@ fn edit(
         4 => Edit::Rename { from, to, time },
         5..=6 => {
             let data: Vec<u8> = (0..size.max(1)).map(|_| rng.next() as u8).collect();
-            return store.pwrite(vol, a, off, &data, meta.mtime);
+            return store.pwrite(vol, a, off, &data, meta.mtime, rng.below(2) == 0);
         }
-        7 => return store.ptruncate(vol, a, size, meta.mtime),
+        7 => return store.ptruncate(vol, a, size, meta.mtime, rng.below(2) == 0),
         8 => Edit::SetMeta { ino: a, meta },
         _ => Edit::Reap { ino: a },
     };
@@ -594,7 +600,7 @@ fn a_checkpoint_restates_a_big_file_by_what_changed() {
         store.mutate(&Op::Edit { vol, edit: create }).unwrap();
         let len = (1100 + rng.below(200)) * BLOCK + rng.below(BLOCK);
         store
-            .pwrite(vol, file, 0, &bytes(&mut rng, len), 0)
+            .pwrite(vol, file, 0, &bytes(&mut rng, len), 0, true)
             .unwrap();
         for round in 0..5 {
             store.mutate(&Op::Seal { vol }).unwrap();
@@ -619,10 +625,10 @@ fn a_checkpoint_restates_a_big_file_by_what_changed() {
                 };
                 let off = block * BLOCK + ragged;
                 let done = match rng.below(4) {
-                    0 => store.ptruncate(vol, file, off, 0),
+                    0 => store.ptruncate(vol, file, off, 0, true),
                     _ => {
                         let len = 1 + rng.below(3 * BLOCK);
-                        store.pwrite(vol, file, off, &bytes(&mut rng, len), 0)
+                        store.pwrite(vol, file, off, &bytes(&mut rng, len), 0, true)
                     }
                 };
                 done.unwrap();

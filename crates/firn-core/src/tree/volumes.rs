@@ -189,6 +189,18 @@ impl Volumes {
         }
     }
 
+    pub fn lends(&self, vol: Vol, ino: Ino, Ghost(body): Ghost<Seq<u8>>) -> (yes: bool)
+        requires
+            self.inv(body),
+        ensures
+            yes == model::lends(self.space(body), vol, ino),
+    {
+        match self.get(vol, Ghost(body)) {
+            Some(v) => v.fs.set_id(Ghost(body), ino),
+            None => false,
+        }
+    }
+
     pub fn read<D: Disk>(&self, disk: &D, vol: Vol, ino: Ino, off: u64, len: usize) -> (data: Result<
         Vec<u8>,
         ReadError,
@@ -498,6 +510,36 @@ impl Volumes {
         Some(same)
     }
 
+    /// Whether `other` has volume `id` as `self` has it, if `self` has it.
+    /// A volume found the same joins `equal`.
+    fn agrees(&self, other: &Volumes, id: Vol, equal: &mut BTreeMap<Vol, ()>, Ghost(body): Ghost<Seq<u8>>) -> (yes: bool)
+        requires
+            self.inv(body),
+            other.inv(body),
+            btree_map_inv(old(equal)),
+            forall|v: Vol| #[trigger]
+                old(equal)@.contains_key(v) ==> self.space(body).contains_key(v) && other.space(body).contains_key(v)
+                    && self.space(body)[v] == other.space(body)[v],
+        ensures
+            btree_map_inv(final(equal)),
+            forall|v: Vol| #[trigger]
+                final(equal)@.contains_key(v) ==> self.space(body).contains_key(v) && other.space(body).contains_key(v)
+                    && self.space(body)[v] == other.space(body)[v],
+            yes && self.space(body).contains_key(id) ==> other.space(body).contains_key(id) && self.space(body)[id]
+                == other.space(body)[id],
+    {
+        let ghost known = equal@;
+        match self.same_volume(other, id, equal, Ghost(body)) {
+            Some(false) => false,
+            Some(true) => {
+                equal.insert(id, ());
+                assert forall|v: Vol| #[trigger] equal@.contains_key(v) implies v == id || known.contains_key(v) by {}
+                true
+            },
+            None => true,
+        }
+    }
+
     /// Whether `other` has every volume `self` has, equal to it. A fork
     /// whose parent has already been found equal is compared by what
     /// sets it apart from that parent.
@@ -528,20 +570,9 @@ impl Volumes {
                         && a[self.ids@[j]] == b[self.ids@[j]]),
             decreases self.ids.len() - k,
         {
-            let id = self.ids[k];
-            let ghost known = equal@;
-            let same = self.same_volume(other, id, &equal, Ghost(body));
-            if same == Some(false) {
+            if !self.agrees(other, self.ids[k], &mut equal, Ghost(body)) {
                 return false;
             }
-            if same == Some(true) {
-                equal.insert(id, ());
-                assert forall|v: Vol| #[trigger] equal@.contains_key(v) implies a.contains_key(v) && b.contains_key(v)
-                    && a[v] == b[v] by {
-                    assert(v == id || known.contains_key(v));
-                }
-            }
-            assert(a.contains_key(id) ==> b.contains_key(id) && a[id] == b[id]);
             k += 1;
         }
         proof {

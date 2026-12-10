@@ -41,3 +41,25 @@ jobs:
           fi
           echo Y | sudo tee "$flag"
           FIRNFS_MOUNT_OPTIONS=--io-uring cargo test -p firnfs
+
+  snapshotter:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: snapshotter/go.mod
+          cache-dependency-path: snapshotter/go.sum
+      - run: cargo build -p firnfs
+      - name: Vet and build
+        working-directory: snapshotter
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go build ./...
+      - name: Run containerd's snapshotter suite as root
+        working-directory: snapshotter
+        run: |
+          sudo modprobe fuse
+          go test -c -o snapshotter.test .
+          sudo env FIRNFS="$GITHUB_WORKSPACE/target/debug/firnfs" ./snapshotter.test -test.root -test.v

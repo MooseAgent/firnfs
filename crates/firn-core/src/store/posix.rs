@@ -2,14 +2,13 @@
 
 use super::error::StoreError;
 #[cfg(verus_keep_ghost)]
-use super::store::recovered;
+use super::recovered::recovered;
 use super::store::Store;
 use crate::disk::{Crashed, Disk};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
     block_floor, cut_is_aligned_cut_and_write, file_at, ptruncate, pwrite, spliced,
-    spliced_in_pieces, wide_stop, widened, widened_is_aligned_and_same, with_data, zeros, SpecOp,
-    Tree,
+    spliced_in_pieces, widened, widened_is_aligned_and_same, with_data, zeros, Tree,
 };
 use crate::model::{Error, Ino, Op, BLOCK, FILE_MAX};
 use vstd::prelude::*;

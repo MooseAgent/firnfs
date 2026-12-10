@@ -7,15 +7,23 @@
 //! commit appends to the live half. A checkpoint writes a fresh, shorter log
 //! to the other half and switches.
 
+mod checkpoint;
+mod commit;
+mod crash;
 mod error;
+mod frame;
 mod image;
 mod layout;
 mod marks;
 mod posix;
+mod recover;
+mod recovered;
 mod store;
 
 pub use error::*;
 pub use image::*;
 pub use layout::*;
 pub use marks::*;
+#[cfg(verus_keep_ghost)]
+pub use recovered::*;
 pub use store::*;

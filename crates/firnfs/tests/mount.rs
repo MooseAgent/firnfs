@@ -120,11 +120,20 @@ impl Bench {
         }
     }
 
+    /// The kernel may still hold the mount for a moment after the last
+    /// file on it is closed, so a refused unmount is tried again.
     fn unmount(&mut self) {
-        let _ = Command::new("fusermount3")
-            .arg("-u")
-            .arg(self.top())
-            .status();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let unmount = || {
+            Command::new("fusermount3")
+                .arg("-u")
+                .arg(self.top())
+                .status()
+        };
+        while !unmount().unwrap().success() {
+            assert!(Instant::now() < deadline, "mount stayed busy");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         if let Some(mut server) = self.server.take() {
             let _ = server.wait();
         }

@@ -40,7 +40,8 @@ pub struct Volumes {
     ids: Vec<Vol>,
 }
 
-/// Takes one `vol` out of `ids`.
+/// Takes one `vol` out of `ids` and keeps the order of the rest, so a
+/// parent stays ahead of its forks.
 fn forget(ids: &mut Vec<Vol>, vol: Vol)
     ensures
         forall|v: Vol| v != vol && old(ids)@.contains(v) ==> #[trigger] final(ids)@.contains(v),
@@ -54,13 +55,13 @@ fn forget(ids: &mut Vec<Vol>, vol: Vol)
     {
         if ids[k] == vol {
             let ghost before = ids@;
-            ids.swap_remove(k);
+            ids.remove(k);
             assert forall|v: Vol| v != vol && before.contains(v) implies #[trigger] ids@.contains(v) by {
                 let j = choose|j: int| 0 <= j < before.len() && before[j] == v;
-                if j == before.len() - 1 {
-                    assert(ids@[k as int] == v);
-                } else {
+                if j < k {
                     assert(ids@[j] == v);
+                } else {
+                    assert(ids@[j - 1] == v);
                 }
             }
             return ;
@@ -215,6 +216,21 @@ impl Volumes {
         }
     }
 
+    fn parent(&self, vol: Vol, Ghost(body): Ghost<Seq<u8>>) -> (parent: Option<Vol>)
+        requires
+            self.inv(body),
+        ensures
+            match parent {
+                Some(parent) => self.space(body).contains_key(vol) && self.space(body)[vol].parent == parent,
+                None => !self.space(body).contains_key(vol),
+            },
+    {
+        match self.vols.get(&vol) {
+            Some(v) => Some(v.parent),
+            None => None,
+        }
+    }
+
     fn has_fork(&self, vol: Vol, Ghost(body): Ghost<Seq<u8>>) -> (yes: bool)
         requires
             self.inv(body),
@@ -234,13 +250,8 @@ impl Volumes {
             decreases self.ids.len() - k,
         {
             let id = self.ids[k];
-            if id != vol {
-                if let Some(v) = self.vols.get(&id) {
-                    if v.parent == vol {
-                        assert(space.contains_key(id) && space[id].parent == vol);
-                        return true;
-                    }
-                }
+            if id != vol && self.parent(id, Ghost(body)) == Some(vol) {
+                return true;
             }
             k += 1;
         }
@@ -441,7 +452,55 @@ impl Volumes {
         }
     }
 
-    /// Whether `other` has every volume `self` has, equal to it.
+    /// Whether volume `id` is the same in both: `None` if `self` has no
+    /// such volume. `equal` holds volumes already found the same.
+    fn same_volume(&self, other: &Volumes, id: Vol, equal: &BTreeMap<Vol, ()>, Ghost(body): Ghost<Seq<u8>>) -> (same:
+        Option<bool>)
+        requires
+            self.inv(body),
+            other.inv(body),
+            btree_map_inv(equal),
+            forall|v: Vol| #[trigger]
+                equal@.contains_key(v) ==> self.space(body).contains_key(v) && other.space(body).contains_key(v)
+                    && self.space(body)[v] == other.space(body)[v],
+        ensures
+            match same {
+                Some(true) => self.space(body).contains_key(id) && other.space(body).contains_key(id)
+                    && self.space(body)[id] == other.space(body)[id],
+                Some(false) => true,
+                None => !self.space(body).contains_key(id),
+            },
+    {
+        let Some(mine) = self.vols.get(&id) else {
+            return None;
+        };
+        let Some(theirs) = other.vols.get(&id) else {
+            return Some(false);
+        };
+        if mine.sealed != theirs.sealed || mine.parent != theirs.parent {
+            return Some(false);
+        }
+        let parents = if equal.contains_key(&mine.parent) {
+            match (self.vols.get(&mine.parent), other.vols.get(&mine.parent)) {
+                (Some(mine), Some(theirs)) => Some((mine, theirs)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let same = match parents {
+            Some((was, their_was)) => {
+                assert(self.space(body)[mine.parent] == other.space(body)[mine.parent]);
+                mine.fs.equals_since(&was.fs, &theirs.fs, &their_was.fs, Ghost(body))
+            },
+            None => mine.fs.equals(Ghost(body), &theirs.fs),
+        };
+        Some(same)
+    }
+
+    /// Whether `other` has every volume `self` has, equal to it. A fork
+    /// whose parent has already been found equal is compared by what
+    /// sets it apart from that parent.
     fn within(&self, other: &Volumes, Ghost(body): Ghost<Seq<u8>>) -> (yes: bool)
         requires
             self.inv(body),
@@ -452,6 +511,7 @@ impl Volumes {
                     == other.space(body)[v],
     {
         let ghost (a, b) = (self.space(body), other.space(body));
+        let mut equal: BTreeMap<Vol, ()> = BTreeMap::new();
         let mut k = 0;
         while k < self.ids.len()
             invariant
@@ -460,22 +520,21 @@ impl Volumes {
                 other.inv(body),
                 a == self.space(body),
                 b == other.space(body),
+                btree_map_inv(&equal),
+                forall|v: Vol| #[trigger]
+                    equal@.contains_key(v) ==> a.contains_key(v) && b.contains_key(v) && a[v] == b[v],
                 forall|j: int|
                     0 <= j < k ==> (a.contains_key(#[trigger] self.ids@[j]) ==> b.contains_key(self.ids@[j])
                         && a[self.ids@[j]] == b[self.ids@[j]]),
             decreases self.ids.len() - k,
         {
             let id = self.ids[k];
-            if let Some(mine) = self.vols.get(&id) {
-                let Some(theirs) = other.vols.get(&id) else {
-                    return false;
-                };
-                if mine.sealed != theirs.sealed || mine.parent != theirs.parent || !mine.fs.equals(
-                    Ghost(body),
-                    &theirs.fs,
-                ) {
-                    return false;
-                }
+            match self.same_volume(other, id, &equal, Ghost(body)) {
+                Some(true) => {
+                    equal.insert(id, ());
+                },
+                Some(false) => return false,
+                None => {},
             }
             k += 1;
         }

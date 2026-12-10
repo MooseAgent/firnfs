@@ -8,7 +8,7 @@ use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::{
     lemma_div_by_multiple_is_strongly_ordered, lemma_div_multiples_vanish,
-    lemma_fundamental_div_mod,
+    lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse,
 };
 use vstd::prelude::*;
 
@@ -391,6 +391,176 @@ fn levels_alike(a: &Level, b: &Level, span: u64) -> (yes: bool)
     true
 }
 
+/// `alike`, on a device holding `body`.
+spec fn alike_on(a: Option<Node>, b: Option<Node>, body: Seq<u8>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => crate::model::same_but_names(a.model(body), b.model(body)),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// `levels_alike` for two levels that each came from another by a few
+/// changes, when those two others are known to be alike. Where `a` still
+/// shares with `was_a` and `b` with `was_b`, nothing is walked: the time
+/// taken follows what changed, not what the levels hold.
+fn levels_alike_since(
+    a: &Level,
+    was_a: &Level,
+    b: &Level,
+    was_b: &Level,
+    span: u64,
+    Ghost(body): Ghost<Seq<u8>>,
+) -> (yes: bool)
+    requires
+        wf(*a, span as nat),
+        wf(*was_a, span as nat),
+        wf(*b, span as nat),
+        wf(*was_b, span as nat),
+        forall|key: nat|
+            key < 64 * span ==> alike_on(
+                #[trigger] find(*was_a, span as nat, key),
+                find(*was_b, span as nat, key),
+                body,
+            ),
+    ensures
+        yes ==> forall|key: nat|
+            key < 64 * span ==> alike_on(#[trigger] find(*a, span as nat, key), find(*b, span as nat, key), body),
+    decreases span,
+{
+    let mut i = 0;
+    while i < FAN
+        invariant
+            i <= FAN,
+            wf(*a, span as nat),
+            wf(*was_a, span as nat),
+            wf(*b, span as nat),
+            wf(*was_b, span as nat),
+            forall|key: nat|
+                key < 64 * span ==> alike_on(
+                    #[trigger] find(*was_a, span as nat, key),
+                    find(*was_b, span as nat, key),
+                    body,
+                ),
+            forall|key: nat|
+                key < 64 * span && key / (span as nat) < i ==> alike_on(
+                    #[trigger] find(*a, span as nat, key),
+                    find(*b, span as nat, key),
+                    body,
+                ),
+        decreases FAN - i,
+    {
+        let same = if span == 1 {
+            match (&a.vals[i], &b.vals[i]) {
+                (Some(x), Some(y)) => {
+                    let kept = match (&was_a.vals[i], &was_b.vals[i]) {
+                        (Some(was_x), Some(was_y)) => shared(x, was_x) && shared(y, was_y),
+                        _ => false,
+                    };
+                    proof {
+                        x.alike_itself();
+                        assert(alike_on(find(*was_a, 1, i as nat), find(*was_b, 1, i as nat), body));
+                    }
+                    kept || shared(x, y) || x.same_but_names(y.as_ref())
+                },
+                (None, None) => true,
+                _ => false,
+            }
+        } else {
+            match (&a.kids[i], &b.kids[i]) {
+                (Some(x), Some(y)) => match (&was_a.kids[i], &was_b.kids[i]) {
+                    (Some(was_x), Some(was_y)) => {
+                        proof {
+                            let below = (span / 64) as nat;
+                            assert forall|key: nat| key < 64 * below implies alike_on(
+                                #[trigger] find(**was_x, below, key),
+                                find(**was_y, below, key),
+                                body,
+                            ) by {
+                                let up = i as nat * span as nat + key;
+                                lemma_fundamental_div_mod_converse(up as int, span as int, i as int, key as int);
+                                assert(up < 64 * span) by (nonlinear_arith)
+                                    requires
+                                        up == i * span + key,
+                                        key < span,
+                                        i < 64,
+                                ;
+                                assert(find(*was_a, span as nat, up) == find(**was_x, below, key));
+                                assert(find(*was_b, span as nat, up) == find(**was_y, below, key));
+                            }
+                        }
+                        (shared(x, was_x) && shared(y, was_y)) || levels_alike_since(
+                            x.as_ref(),
+                            was_x.as_ref(),
+                            y.as_ref(),
+                            was_y.as_ref(),
+                            span / 64,
+                            Ghost(body),
+                        )
+                    },
+                    _ => shared(x, y) || levels_alike(x.as_ref(), y.as_ref(), span / 64),
+                },
+                (None, None) => true,
+                _ => false,
+            }
+        };
+        if !same {
+            return false;
+        }
+        proof {
+            assert forall|key: nat| key < 64 * span && key / (span as nat) < i + 1 implies alike_on(
+                #[trigger] find(*a, span as nat, key),
+                find(*b, span as nat, key),
+                body,
+            ) by {
+                if key / (span as nat) == i {
+                    if span == 1 {
+                        assert(key == i);
+                        assert(alike_on(find(*was_a, 1, key), find(*was_b, 1, key), body));
+                        if let (Some(x), Some(y)) = (a.vals@[i as int], b.vals@[i as int]) {
+                            x.alike_itself();
+                        }
+                        assert(alike_on(find(*a, 1, key), find(*b, 1, key), body));
+                    } else {
+                        let below = key % (span as nat);
+                        assert(below < 64 * (span / 64));
+                        assert(alike_on(find(*was_a, span as nat, key), find(*was_b, span as nat, key), body));
+                        if let (Some(x), Some(y)) = (a.kids@[i as int], b.kids@[i as int]) {
+                            assert(find(*a, span as nat, key) == find(*x, (span / 64) as nat, below));
+                            assert(find(*b, span as nat, key) == find(*y, (span / 64) as nat, below));
+                            if let Some(node) = find(*x, (span / 64) as nat, below) {
+                                node.alike_itself();
+                            }
+                            assert(alike(find(*x, (span / 64) as nat, below), find(*y, (span / 64) as nat, below))
+                                ==> alike_on(
+                                find(*x, (span / 64) as nat, below),
+                                find(*y, (span / 64) as nat, below),
+                                body,
+                            ));
+                            assert(alike_on(
+                                find(*x, (span / 64) as nat, below),
+                                find(*y, (span / 64) as nat, below),
+                                body,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    proof {
+        assert forall|key: nat| key < 64 * span implies alike_on(
+            #[trigger] find(*a, span as nat, key),
+            find(*b, span as nat, key),
+            body,
+        ) by {
+            slot_in_range(span as nat, key);
+        }
+    }
+    true
+}
+
 pub struct Nodes {
     root: Arc<Level>,
     count: usize,
@@ -410,6 +580,7 @@ impl Nodes {
     pub closed spec fn inv(&self) -> bool {
         &&& wf(*self.root, TOP as nat)
         &&& forall|ino: Ino| #[trigger] find(*self.root, TOP as nat, ino as nat) == self.map@.get(ino)
+        &&& forall|key: nat| u64::MAX < key < 64 * TOP ==> #[trigger] find(*self.root, TOP as nat, key) is None
     }
 
     pub fn new() -> (nodes: Nodes)
@@ -507,6 +678,80 @@ impl Nodes {
                     &other@[ino],
                 ) by {
                     assert(alike(self@.get(ino), other@.get(ino)));
+                }
+            }
+        }
+        yes
+    }
+
+    /// `alike` on a device holding `body`, for two maps that each came
+    /// from another by a few changes, when those two others are alike.
+    /// Takes time in what changed.
+    pub fn alike_since(&self, was: &Nodes, other: &Nodes, other_was: &Nodes, Ghost(body): Ghost<Seq<u8>>) -> (yes:
+        bool)
+        requires
+            self.inv(),
+            was.inv(),
+            other.inv(),
+            other_was.inv(),
+            was@.dom() == other_was@.dom(),
+            forall|ino: Ino|
+                was@.contains_key(ino) ==> crate::model::same_but_names(
+                    (#[trigger] was@[ino]).model(body),
+                    other_was@[ino].model(body),
+                ),
+        ensures
+            yes ==> self@.dom() == other@.dom() && forall|ino: Ino|
+                self@.contains_key(ino) ==> crate::model::same_but_names(
+                    (#[trigger] self@[ino]).model(body),
+                    other@[ino].model(body),
+                ),
+    {
+        proof {
+            assert forall|key: nat| key < 64 * TOP implies alike_on(
+                #[trigger] find(*was.root, TOP as nat, key),
+                find(*other_was.root, TOP as nat, key),
+                body,
+            ) by {
+                if key > u64::MAX {
+                    assert(find(*was.root, TOP as nat, key) is None);
+                    assert(find(*other_was.root, TOP as nat, key) is None);
+                }
+                let ino = key as Ino;
+                assert(find(*was.root, TOP as nat, ino as nat) == was@.get(ino));
+                assert(find(*other_was.root, TOP as nat, ino as nat) == other_was@.get(ino));
+                assert(was@.contains_key(ino) == other_was@.contains_key(ino));
+                if was@.contains_key(ino) {
+                    assert(crate::model::same_but_names(was@[ino].model(body), other_was@[ino].model(body)));
+                }
+            }
+        }
+        let yes = levels_alike_since(
+            self.root.as_ref(),
+            was.root.as_ref(),
+            other.root.as_ref(),
+            other_was.root.as_ref(),
+            TOP,
+            Ghost(body),
+        );
+        proof {
+            if yes {
+                assert forall|ino: Ino| alike_on(#[trigger] self@.get(ino), other@.get(ino), body) by {
+                    assert(alike_on(
+                        find(*self.root, TOP as nat, ino as nat),
+                        find(*other.root, TOP as nat, ino as nat),
+                        body,
+                    ));
+                }
+                assert forall|ino: Ino| self@.contains_key(ino) == other@.contains_key(ino) by {
+                    assert(alike_on(self@.get(ino), other@.get(ino), body));
+                }
+                assert(self@.dom() =~= other@.dom());
+                assert forall|ino: Ino| self@.contains_key(ino) implies crate::model::same_but_names(
+                    (#[trigger] self@[ino]).model(body),
+                    other@[ino].model(body),
+                ) by {
+                    assert(alike_on(self@.get(ino), other@.get(ino), body));
                 }
             }
         }

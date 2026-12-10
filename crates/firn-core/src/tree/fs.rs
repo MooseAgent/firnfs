@@ -645,6 +645,44 @@ impl Fs {
         eq
     }
 
+    /// `equals`, for two trees that each came from another by a few
+    /// changes, when those two others are equal. Takes time in what
+    /// changed.
+    pub fn equals_since(&self, was: &Fs, other: &Fs, other_was: &Fs, Ghost(body): Ghost<Seq<u8>>) -> (eq: bool)
+        requires
+            self.inv(body),
+            was.inv(body),
+            other.inv(body),
+            other_was.inv(body),
+            was.tree(body) == other_was.tree(body),
+        ensures
+            eq ==> self.tree(body) == other.tree(body),
+    {
+        proof {
+            let (x, y) = (was.tree(body), other_was.tree(body));
+            assert(was.nodes@.dom() =~= x.dom());
+            assert(other_was.nodes@.dom() =~= y.dom());
+            assert forall|i: Ino| was.nodes@.contains_key(i) implies model::same_but_names(
+                (#[trigger] was.nodes@[i]).model(body),
+                other_was.nodes@[i].model(body),
+            ) by {
+                assert(x[i] == y[i]);
+            }
+        }
+        let eq = self.nodes.alike_since(&was.nodes, &other.nodes, &other_was.nodes, Ghost(body));
+        proof {
+            if eq {
+                let (a, b) = (self.tree(body), other.tree(body));
+                assert(a.dom() =~= b.dom());
+                assert forall|i: Ino| a.contains_key(i) implies model::same_but_names(#[trigger] a[i], b[i]) by {
+                    assert(model::same_but_names(self.nodes@[i].model(body), other.nodes@[i].model(body)));
+                }
+                model::links_determine_names(a, b);
+            }
+        }
+        eq
+    }
+
     /// Applies `e` as volume `by`.
     pub fn apply(&mut self, e: &StoredEdit, by: Vol, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires

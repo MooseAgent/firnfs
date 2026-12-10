@@ -315,7 +315,9 @@ fn edit(
         uid: 1,
         gid: 2,
         mtime: rng.next(),
+        ctime: rng.next(),
     };
+    let time = rng.next();
     // Offsets and sizes land on block edges about half the time.
     let ragged = |rng: &mut Rng| {
         rng.below(4) * BLOCK
@@ -327,11 +329,16 @@ fn edit(
     };
     let (size, off, dir) = (ragged(rng), ragged(rng), rng.below(3) == 0);
     let edit = match rng.below(13) {
-        10 => Edit::Link { ino: a, at: to },
+        10 => Edit::Link {
+            ino: a,
+            at: to,
+            time,
+        },
         11..=12 => Edit::SetXattr {
             ino: a,
             name: key,
             value: (rng.below(3) > 0).then(|| vec![rng.next() as u8; rng.below(3) as usize]),
+            time,
         },
         0..=2 => {
             fresh.ino += 1;
@@ -342,8 +349,8 @@ fn edit(
                 meta,
             }
         }
-        3 => Edit::Unlink { at: from },
-        4 => Edit::Rename { from, to },
+        3 => Edit::Unlink { at: from, time },
+        4 => Edit::Rename { from, to, time },
         5..=6 => {
             let data: Vec<u8> = (0..size.max(1)).map(|_| rng.next() as u8).collect();
             return store.pwrite(vol, a, off, &data, meta.mtime);

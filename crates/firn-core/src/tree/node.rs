@@ -143,7 +143,7 @@ impl Node {
     {
         let meta = self.meta.mode == other.meta.mode && self.meta.uid == other.meta.uid
             && self.meta.gid == other.meta.gid && self.meta.mtime == other.meta.mtime
-            && self.meta.rdev == other.meta.rdev;
+            && self.meta.rdev == other.meta.rdev && self.meta.ctime == other.meta.ctime;
         let link = all_held(&self.links, &other.links) && all_held(&other.links, &self.links);
         proof {
             entries(self.links@).to_set_ensures();
@@ -201,12 +201,13 @@ impl Node {
         }
     }
 
-    pub fn add_link(&mut self, at: Link<Vec<u8>>, by: Vol, Ghost(body): Ghost<Seq<u8>>)
+    pub fn add_link(&mut self, at: Link<Vec<u8>>, time: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         ensures
-            final(self).model(body) == model::linked(old(self).model(body), at@, by),
+            final(self).model(body) == model::linked(old(self).model(body), at@, time, by),
             final(self).body == old(self).body,
     {
         self.links.push(at);
+        self.meta.ctime = time;
         self.owner = by;
         proof {
             let (was, now) = (entries(old(self).links@), entries(self.links@));
@@ -226,9 +227,9 @@ impl Node {
         }
     }
 
-    pub fn remove_link(&mut self, at: &Link<Vec<u8>>, by: Vol, Ghost(body): Ghost<Seq<u8>>)
+    pub fn remove_link(&mut self, at: &Link<Vec<u8>>, time: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         ensures
-            final(self).model(body) == model::unlinked(old(self).model(body), at@, by),
+            final(self).model(body) == model::unlinked(old(self).model(body), at@, time, by),
             final(self).body == old(self).body,
     {
         let ghost was = entries(old(self).links@);
@@ -283,6 +284,7 @@ impl Node {
             }
         }
         self.links = kept;
+        self.meta.ctime = time;
         self.owner = by;
         proof {
             let now = entries(self.links@);
@@ -308,7 +310,7 @@ impl Node {
         }
     }
 
-    pub fn insert_name(&mut self, name: Vec<u8>, ino: Ino, by: Vol, Ghost(body): Ghost<Seq<u8>>)
+    pub fn insert_name(&mut self, name: Vec<u8>, ino: Ino, time: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
             old(self).body is Dir,
@@ -318,6 +320,7 @@ impl Node {
             final(self).model(body) == with_names(
                 old(self).model(body),
                 old(self).model(body).names().insert(name@, ino),
+                time,
                 by,
             ),
     {
@@ -325,10 +328,12 @@ impl Node {
             Body::Dir(names) => names.insert(name, ino),
             Body::File(_) => {},
         }
+        self.meta.mtime = time;
+        self.meta.ctime = time;
         self.owner = by;
     }
 
-    pub fn remove_name(&mut self, name: &[u8], by: Vol, Ghost(body): Ghost<Seq<u8>>)
+    pub fn remove_name(&mut self, name: &[u8], time: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
             old(self).body is Dir,
@@ -338,6 +343,7 @@ impl Node {
             final(self).model(body) == with_names(
                 old(self).model(body),
                 old(self).model(body).names().remove(name@),
+                time,
                 by,
             ),
     {
@@ -345,6 +351,8 @@ impl Node {
             Body::Dir(names) => names.remove(name),
             Body::File(_) => {},
         }
+        self.meta.mtime = time;
+        self.meta.ctime = time;
         self.owner = by;
     }
 
@@ -380,6 +388,7 @@ impl Node {
             Body::Dir(_) => {},
         }
         self.meta.mtime = mtime;
+        self.meta.ctime = mtime;
         self.owner = by;
     }
 
@@ -410,6 +419,7 @@ impl Node {
             Body::Dir(_) => {},
         }
         self.meta.mtime = mtime;
+        self.meta.ctime = mtime;
         self.owner = by;
     }
 }

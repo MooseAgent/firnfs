@@ -27,7 +27,10 @@ pub struct Meta {
     pub rdev: u32,
     pub uid: u32,
     pub gid: u32,
+    /// When the content last changed: a file's bytes, a directory's names.
     pub mtime: u64,
+    /// When anything about the node last changed.
+    pub ctime: u64,
 }
 
 /// Address of a directory entry. `B` is `Vec<u8>` in code and `Seq<u8>` in
@@ -129,7 +132,7 @@ pub open spec fn wf(t: Tree) -> bool {
 }
 
 pub open spec fn root_meta() -> Meta {
-    Meta { mode: 0o40755, rdev: 0, uid: 0, gid: 0, mtime: 0 }
+    Meta { mode: 0o40755, rdev: 0, uid: 0, gid: 0, mtime: 0, ctime: 0 }
 }
 
 /// A tree with nothing but its root.

@@ -67,13 +67,13 @@ proof fn create_wf(t: Tree, by: Vol, at: Entry, ino: Ino, dir: bool, meta: Meta)
     }
 }
 
-proof fn link_wf(t: Tree, by: Vol, ino: Ino, at: Entry)
+proof fn link_wf(t: Tree, by: Vol, ino: Ino, at: Entry, time: u64)
     requires
         wf(t),
     ensures
-        link(t, by, ino, at) matches Ok(u) ==> wf(u),
+        link(t, by, ino, at, time) matches Ok(u) ==> wf(u),
 {
-    if let Ok(u) = link(t, by, ino, at) {
+    if let Ok(u) = link(t, by, ino, at, time) {
         assert forall|e: Entry| #[trigger] has_entry(u, e) implies u.contains_key(target(u, e))
             && u[target(u, e)].links.contains(e) by {
             if e != at {
@@ -99,13 +99,13 @@ proof fn link_wf(t: Tree, by: Vol, ino: Ino, at: Entry)
     }
 }
 
-proof fn unlink_wf(t: Tree, by: Vol, at: Entry)
+proof fn unlink_wf(t: Tree, by: Vol, at: Entry, time: u64)
     requires
         wf(t),
     ensures
-        unlink(t, by, at) matches Ok(u) ==> wf(u),
+        unlink(t, by, at, time) matches Ok(u) ==> wf(u),
 {
-    if let Ok(u) = unlink(t, by, at) {
+    if let Ok(u) = unlink(t, by, at, time) {
         let child = target(t, at);
         assert(has_entry(t, at));
         assert forall|e: Entry| #[trigger] has_entry(u, e) implies u.contains_key(target(u, e))
@@ -130,13 +130,13 @@ proof fn unlink_wf(t: Tree, by: Vol, at: Entry)
     }
 }
 
-proof fn rename_wf(t: Tree, by: Vol, from: Entry, to: Entry)
+proof fn rename_wf(t: Tree, by: Vol, from: Entry, to: Entry, time: u64)
     requires
         wf(t),
     ensures
-        rename(t, by, from, to) matches Ok(u) ==> wf(u),
+        rename(t, by, from, to, time) matches Ok(u) ==> wf(u),
 {
-    if let Ok(u) = rename(t, by, from, to) {
+    if let Ok(u) = rename(t, by, from, to, time) {
         if u != t {
             let moved = target(t, from);
             assert(has_entry(t, from));
@@ -244,9 +244,9 @@ pub proof fn edit_preserves_wf(t: Tree, by: Vol, e: SpecEdit)
 {
     match e {
         Edit::Create { at, ino, dir, meta } => create_wf(t, by, at, ino, dir, meta),
-        Edit::Unlink { at } => unlink_wf(t, by, at),
-        Edit::Rename { from, to } => rename_wf(t, by, from, to),
-        Edit::Link { ino, at } => link_wf(t, by, ino, at),
+        Edit::Unlink { at, time } => unlink_wf(t, by, at, time),
+        Edit::Rename { from, to, time } => rename_wf(t, by, from, to, time),
+        Edit::Link { ino, at, time } => link_wf(t, by, ino, at, time),
         Edit::Write { ino, off, data, mtime } => if let Ok(u) = write(t, by, ino, off, data, mtime) {
             content_wf(t, ino, u[ino]);
         },
@@ -256,7 +256,7 @@ pub proof fn edit_preserves_wf(t: Tree, by: Vol, e: SpecEdit)
         Edit::SetMeta { ino, meta } => if let Ok(u) = set_meta(t, by, ino, meta) {
             content_wf(t, ino, u[ino]);
         },
-        Edit::SetXattr { ino, name, value } => if let Ok(u) = set_xattr(t, by, ino, name, value) {
+        Edit::SetXattr { ino, name, value, time } => if let Ok(u) = set_xattr(t, by, ino, name, value, time) {
             content_wf(t, ino, u[ino]);
         },
         Edit::Reap { ino } => reap_wf(t, ino),

@@ -23,14 +23,15 @@ impl View for StoredEdit {
     open spec fn view(&self) -> SpecStoredEdit {
         match *self {
             Edit::Create { at, ino, dir, meta } => Edit::Create { at: at@, ino, dir, meta },
-            Edit::Unlink { at } => Edit::Unlink { at: at@ },
-            Edit::Rename { from, to } => Edit::Rename { from: from@, to: to@ },
-            Edit::Link { ino, at } => Edit::Link { ino, at: at@ },
+            Edit::Unlink { at, time } => Edit::Unlink { at: at@, time },
+            Edit::Rename { from, to, time } => Edit::Rename { from: from@, to: to@, time },
+            Edit::Link { ino, at, time } => Edit::Link { ino, at: at@, time },
             Edit::Write { ino, off, data, mtime } => Edit::Write { ino, off, data, mtime },
             Edit::Truncate { ino, len, mtime } => Edit::Truncate { ino, len, mtime },
             Edit::SetMeta { ino, meta } => Edit::SetMeta { ino, meta },
-            Edit::SetXattr { ino, name, value } => Edit::SetXattr {
+            Edit::SetXattr { ino, name, value, time } => Edit::SetXattr {
                 ino,
+                time,
                 name: name@,
                 value: match value {
                     Some(value) => Some(value@),
@@ -74,13 +75,13 @@ pub open spec fn extent(op: SpecStoredOp) -> Extent {
 pub open spec fn resolve_edit(e: SpecStoredEdit, body: Seq<u8>) -> SpecEdit {
     match e {
         Edit::Create { at, ino, dir, meta } => Edit::Create { at, ino, dir, meta },
-        Edit::Unlink { at } => Edit::Unlink { at },
-        Edit::Rename { from, to } => Edit::Rename { from, to },
-        Edit::Link { ino, at } => Edit::Link { ino, at },
+        Edit::Unlink { at, time } => Edit::Unlink { at, time },
+        Edit::Rename { from, to, time } => Edit::Rename { from, to, time },
+        Edit::Link { ino, at, time } => Edit::Link { ino, at, time },
         Edit::Write { ino, off, data, mtime } => Edit::Write { ino, off, data: data.of(body), mtime },
         Edit::Truncate { ino, len, mtime } => Edit::Truncate { ino, len, mtime },
         Edit::SetMeta { ino, meta } => Edit::SetMeta { ino, meta },
-        Edit::SetXattr { ino, name, value } => Edit::SetXattr { ino, name, value },
+        Edit::SetXattr { ino, name, value, time } => Edit::SetXattr { ino, name, value, time },
         Edit::Reap { ino } => Edit::Reap { ino },
     }
 }

@@ -77,6 +77,7 @@ pub const FATTR_GID: u32 = 1 << 2;
 pub const FATTR_SIZE: u32 = 1 << 3;
 pub const FATTR_MTIME: u32 = 1 << 5;
 pub const FATTR_MTIME_NOW: u32 = 1 << 8;
+pub const FATTR_CTIME: u32 = 1 << 10;
 pub const FATTR_KILL_SUIDGID: u32 = 1 << 11;
 
 pub const WRITE_KILL_SUIDGID: u32 = 1 << 2;

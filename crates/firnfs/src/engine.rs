@@ -282,7 +282,13 @@ impl State {
     /// What a write, a truncate or a new owner takes from a file: its
     /// capabilities, and with `ids` the bits that lend it its owner's or
     /// group's identity. The kernel leaves this to the server.
-    pub fn unprivilege(&mut self, vol: Vol, ino: Ino, ids: bool) -> Result<(), StoreError> {
+    pub fn unprivilege(
+        &mut self,
+        vol: Vol,
+        ino: Ino,
+        ids: bool,
+        time: u64,
+    ) -> Result<(), StoreError> {
         let Some(node) = self.node(vol, ino) else {
             return Ok(());
         };
@@ -300,13 +306,19 @@ impl State {
             false => meta.mode,
         };
         if capable {
-            let name = CAPABILITY.to_vec();
-            let value = None;
-            self.edit(vol, Edit::SetXattr { ino, name, value })?;
+            let (name, value) = (CAPABILITY.to_vec(), None);
+            let drop = Edit::SetXattr {
+                ino,
+                name,
+                value,
+                time,
+            };
+            self.edit(vol, drop)?;
         }
         if plain != meta.mode {
             let meta = Meta {
                 mode: plain,
+                ctime: time,
                 ..meta
             };
             self.edit(vol, Edit::SetMeta { ino, meta })?;

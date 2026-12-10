@@ -40,7 +40,7 @@ pub const SET_XATTR: u8 = 13;
 pub const DROP_XATTR: u8 = 14;
 
 pub open spec fn stamp(mtime: u64) -> Meta {
-    Meta { mode: 0, rdev: 0, uid: 0, gid: 0, mtime }
+    Meta { mode: 0, rdev: 0, uid: 0, gid: 0, mtime, ctime: 0 }
 }
 
 pub open spec fn enc_extent(at: Extent) -> Seq<u8> {
@@ -82,17 +82,17 @@ pub open spec fn edit_frame(vol: Vol, e: SpecStoredEdit) -> SpecFrame {
             s: at.name,
             t: none,
         },
-        Edit::Unlink { at } => Frame { tag: UNLINK, vol, a: at.dir, b: 0, meta: stamp(0), s: at.name, t: none },
-        Edit::Rename { from, to } => Frame {
+        Edit::Unlink { at, time } => Frame { tag: UNLINK, vol, a: at.dir, b: 0, meta: stamp(time), s: at.name, t: none },
+        Edit::Rename { from, to, time } => Frame {
             tag: RENAME,
             vol,
             a: from.dir,
             b: to.dir,
-            meta: stamp(0),
+            meta: stamp(time),
             s: from.name,
             t: to.name,
         },
-        Edit::Link { ino, at } => Frame { tag: LINK, vol, a: at.dir, b: ino, meta: stamp(0), s: at.name, t: none },
+        Edit::Link { ino, at, time } => Frame { tag: LINK, vol, a: at.dir, b: ino, meta: stamp(time), s: at.name, t: none },
         Edit::Write { ino, off, data, mtime } => Frame {
             tag: WRITE,
             vol,
@@ -112,9 +112,9 @@ pub open spec fn edit_frame(vol: Vol, e: SpecStoredEdit) -> SpecFrame {
             t: none,
         },
         Edit::SetMeta { ino, meta } => Frame { tag: SET_META, vol, a: ino, b: 0, meta, s: none, t: none },
-        Edit::SetXattr { ino, name, value } => match value {
-            Some(value) => Frame { tag: SET_XATTR, vol, a: ino, b: 0, meta: stamp(0), s: name, t: value },
-            None => Frame { tag: DROP_XATTR, vol, a: ino, b: 0, meta: stamp(0), s: name, t: none },
+        Edit::SetXattr { ino, name, value, time } => match value {
+            Some(value) => Frame { tag: SET_XATTR, vol, a: ino, b: 0, meta: stamp(time), s: name, t: value },
+            None => Frame { tag: DROP_XATTR, vol, a: ino, b: 0, meta: stamp(time), s: name, t: none },
         },
         Edit::Reap { ino } => Frame { tag: REAP, vol, a: ino, b: 0, meta: stamp(0), s: none, t: none },
     }
@@ -137,11 +137,11 @@ pub open spec fn edit_of(f: SpecFrame) -> Option<SpecStoredEdit> {
     if f.tag == CREATE_FILE || f.tag == CREATE_DIR {
         Some(Edit::Create { at, ino: f.b, dir: f.tag == CREATE_DIR, meta: f.meta })
     } else if f.tag == UNLINK {
-        Some(Edit::Unlink { at })
+        Some(Edit::Unlink { at, time: f.meta.mtime })
     } else if f.tag == RENAME {
-        Some(Edit::Rename { from: at, to: Link { dir: f.b, name: f.t } })
+        Some(Edit::Rename { from: at, to: Link { dir: f.b, name: f.t }, time: f.meta.mtime })
     } else if f.tag == LINK {
-        Some(Edit::Link { ino: f.b, at })
+        Some(Edit::Link { ino: f.b, at, time: f.meta.mtime })
     } else if f.tag == WRITE {
         match dec_extent(f.s) {
             Some(data) => Some(Edit::Write { ino: f.a, off: f.b, data, mtime: f.meta.mtime }),
@@ -152,9 +152,9 @@ pub open spec fn edit_of(f: SpecFrame) -> Option<SpecStoredEdit> {
     } else if f.tag == SET_META {
         Some(Edit::SetMeta { ino: f.a, meta: f.meta })
     } else if f.tag == SET_XATTR {
-        Some(Edit::SetXattr { ino: f.a, name: f.s, value: Some(f.t) })
+        Some(Edit::SetXattr { ino: f.a, name: f.s, value: Some(f.t), time: f.meta.mtime })
     } else if f.tag == DROP_XATTR {
-        Some(Edit::SetXattr { ino: f.a, name: f.s, value: None })
+        Some(Edit::SetXattr { ino: f.a, name: f.s, value: None, time: f.meta.mtime })
     } else if f.tag == REAP {
         Some(Edit::Reap { ino: f.a })
     } else {
@@ -211,7 +211,7 @@ pub proof fn dec_inverts_enc_op(op: SpecStoredOp, rest: Seq<u8>)
 }
 
 /// Encoded size of any `Write`.
-pub const WRITE_LEN: usize = 81;
+pub const WRITE_LEN: usize = 89;
 
 pub proof fn write_has_fixed_len(op: SpecStoredOp)
     requires
@@ -242,7 +242,7 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
         put_u64(&mut extent, data.addr);
         put_u64(&mut extent, data.len);
     }
-    let zero = Meta { mode: 0, rdev: 0, uid: 0, gid: 0, mtime: 0 };
+    let zero = Meta { mode: 0, rdev: 0, uid: 0, gid: 0, mtime: 0, ctime: 0 };
     let f = match op {
         Op::Fork { from, to } => Frame { tag: FORK, vol: *to, a: *from, b: 0, meta: zero, s: none, t: none },
         Op::Seal { vol } => Frame { tag: SEAL, vol: *vol, a: 0, b: 0, meta: zero, s: none, t: none },
@@ -263,30 +263,30 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
                     s: at.name.as_slice(),
                     t: none,
                 },
-                Edit::Unlink { at } => Frame {
+                Edit::Unlink { at, time } => Frame {
                     tag: UNLINK,
                     vol,
                     a: at.dir,
                     b: 0,
-                    meta: zero,
+                    meta: Meta { mtime: *time, ..zero },
                     s: at.name.as_slice(),
                     t: none,
                 },
-                Edit::Rename { from, to } => Frame {
+                Edit::Rename { from, to, time } => Frame {
                     tag: RENAME,
                     vol,
                     a: from.dir,
                     b: to.dir,
-                    meta: zero,
+                    meta: Meta { mtime: *time, ..zero },
                     s: from.name.as_slice(),
                     t: to.name.as_slice(),
                 },
-                Edit::Link { ino, at } => Frame {
+                Edit::Link { ino, at, time } => Frame {
                     tag: LINK,
                     vol,
                     a: at.dir,
                     b: *ino,
-                    meta: zero,
+                    meta: Meta { mtime: *time, ..zero },
                     s: at.name.as_slice(),
                     t: none,
                 },
@@ -309,17 +309,25 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
                     t: none,
                 },
                 Edit::SetMeta { ino, meta } => Frame { tag: SET_META, vol, a: *ino, b: 0, meta: *meta, s: none, t: none },
-                Edit::SetXattr { ino, name, value } => match value {
+                Edit::SetXattr { ino, name, value, time } => match value {
                     Some(value) => Frame {
                         tag: SET_XATTR,
                         vol,
                         a: *ino,
                         b: 0,
-                        meta: zero,
+                        meta: Meta { mtime: *time, ..zero },
                         s: name.as_slice(),
                         t: value.as_slice(),
                     },
-                    None => Frame { tag: DROP_XATTR, vol, a: *ino, b: 0, meta: zero, s: name.as_slice(), t: none },
+                    None => Frame {
+                        tag: DROP_XATTR,
+                        vol,
+                        a: *ino,
+                        b: 0,
+                        meta: Meta { mtime: *time, ..zero },
+                        s: name.as_slice(),
+                        t: none,
+                    },
                 },
                 Edit::Reap { ino } => Frame { tag: REAP, vol, a: *ino, b: 0, meta: zero, s: none, t: none },
             }
@@ -336,9 +344,9 @@ pub fn op_len(op: &StoredOp) -> (len: Option<usize>)
 {
     let (s, t) = match op {
         Op::Edit { edit: Edit::Create { at, .. }, .. } => (at.name.len(), 0),
-        Op::Edit { edit: Edit::Unlink { at }, .. } => (at.name.len(), 0),
+        Op::Edit { edit: Edit::Unlink { at, .. }, .. } => (at.name.len(), 0),
         Op::Edit { edit: Edit::Link { at, .. }, .. } => (at.name.len(), 0),
-        Op::Edit { edit: Edit::Rename { from, to }, .. } => (from.name.len(), to.name.len()),
+        Op::Edit { edit: Edit::Rename { from, to, .. }, .. } => (from.name.len(), to.name.len()),
         Op::Edit { edit: Edit::Write { .. }, .. } => (16, 0),
         Op::Edit { edit: Edit::SetXattr { name, value, .. }, .. } => (
             name.len(),
@@ -378,11 +386,11 @@ fn op_of(f: Frame<Vec<u8>>) -> (op: Option<StoredOp>)
     let edit = if tag == CREATE_FILE || tag == CREATE_DIR {
         Edit::Create { at: Link { dir: f.a, name: f.s }, ino: f.b, dir: tag == CREATE_DIR, meta: f.meta }
     } else if tag == UNLINK {
-        Edit::Unlink { at: Link { dir: f.a, name: f.s } }
+        Edit::Unlink { at: Link { dir: f.a, name: f.s }, time: f.meta.mtime }
     } else if tag == RENAME {
-        Edit::Rename { from: Link { dir: f.a, name: f.s }, to: Link { dir: f.b, name: f.t } }
+        Edit::Rename { from: Link { dir: f.a, name: f.s }, to: Link { dir: f.b, name: f.t }, time: f.meta.mtime }
     } else if tag == LINK {
-        Edit::Link { ino: f.b, at: Link { dir: f.a, name: f.s } }
+        Edit::Link { ino: f.b, at: Link { dir: f.a, name: f.s }, time: f.meta.mtime }
     } else if tag == WRITE {
         if f.s.len() != 16 {
             return None;
@@ -395,9 +403,9 @@ fn op_of(f: Frame<Vec<u8>>) -> (op: Option<StoredOp>)
     } else if tag == SET_META {
         Edit::SetMeta { ino: f.a, meta: f.meta }
     } else if tag == SET_XATTR {
-        Edit::SetXattr { ino: f.a, name: f.s, value: Some(f.t) }
+        Edit::SetXattr { ino: f.a, name: f.s, value: Some(f.t), time: f.meta.mtime }
     } else if tag == DROP_XATTR {
-        Edit::SetXattr { ino: f.a, name: f.s, value: None }
+        Edit::SetXattr { ino: f.a, name: f.s, value: None, time: f.meta.mtime }
     } else if tag == REAP {
         Edit::Reap { ino: f.a }
     } else {

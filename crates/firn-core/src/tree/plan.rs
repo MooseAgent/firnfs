@@ -21,6 +21,24 @@ use crate::stored::{StoredEdit, StoredOp};
 use std::collections::{HashMap, HashSet};
 use vstd::prelude::*;
 
+/// Edits whose time does not matter: the plan ends by setting the times
+/// of every node it touched.
+mod unstamped {
+    use super::*;
+
+    pub fn unlink(at: Link<Vec<u8>>) -> StoredEdit {
+        Edit::Unlink { at, time: 0 }
+    }
+
+    pub fn link(ino: Ino, at: Link<Vec<u8>>) -> StoredEdit {
+        Edit::Link { ino, at, time: 0 }
+    }
+
+    pub fn rename(from: Link<Vec<u8>>, to: Link<Vec<u8>>) -> StoredEdit {
+        Edit::Rename { from, to, time: 0 }
+    }
+}
+
 /// A name no lookup can ask for: it starts with a zero byte.
 fn spare(ino: Ino) -> Vec<u8> {
     let mut name = vec![0];
@@ -46,6 +64,7 @@ fn restate(edits: &mut Vec<StoredEdit>, ino: Ino, old: Option<&Xattrs>, new: &Xa
         ino,
         name: name.to_vec(),
         value,
+        time: 0,
     }));
 }
 
@@ -125,13 +144,11 @@ struct Delta<'a> {
 impl Delta<'_> {
     fn park(&mut self, ino: Ino, at: &Link<Vec<u8>>) {
         self.parked.insert(ino, at.dir);
-        self.edits.push(Edit::Rename {
-            from: clone(at),
-            to: Link {
-                dir: at.dir,
-                name: spare(ino),
-            },
-        });
+        let to = Link {
+            dir: at.dir,
+            name: spare(ino),
+        };
+        self.edits.push(unstamped::rename(clone(at), to));
     }
 
     fn parked_at(&self, ino: Ino) -> Option<Link<Vec<u8>>> {
@@ -162,7 +179,7 @@ impl Delta<'_> {
                 continue;
             };
             match self.parked_at(ino) {
-                Some(from) => self.edits.push(Edit::Rename { from, to }),
+                Some(from) => self.edits.push(unstamped::rename(from, to)),
                 None => self.edits.push(Edit::Create {
                     at: to,
                     ino,
@@ -207,7 +224,7 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
         };
         let Some(new) = new else {
             d.edits
-                .extend(old.links.iter().map(|at| Edit::Unlink { at: clone(at) }));
+                .extend(old.links.iter().map(|at| unstamped::unlink(clone(at))));
             d.edits.push(Edit::Reap { ino });
             continue;
         };
@@ -217,16 +234,16 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
             .any(|at| new.links.iter().any(|to| same(at, to)));
         if let (false, Some(first), false) = (keeps_one, old.links.first(), new.links.is_empty()) {
             let at = spare_at(first.dir, ino);
-            d.edits.push(Edit::Link {
-                ino,
-                at: clone(&at),
-            });
+            d.edits.push(unstamped::link(ino, clone(&at)));
             held.insert(ino, at);
         }
         d.edits
-            .extend(missing(old, new).map(|at| Edit::Unlink { at: clone(at) }));
+            .extend(missing(old, new).map(|at| unstamped::unlink(clone(at))));
     }
 
+    // Every edit above leaves its time on what it touches. The times the
+    // nodes are to have go on last.
+    let mut settled: Vec<StoredEdit> = Vec::new();
     let mut leaving: Vec<(usize, Ino, bool)> = Vec::new();
     for &(ino, old, new) in &changes {
         let (old, new) = (old.filter(|n| is_dir(n)), new.filter(|n| is_dir(n)));
@@ -266,10 +283,9 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
         if let Body::File(file) = &new.body {
             match old {
                 Some(old) => {
-                    let gained = missing(new, old).map(|at| Edit::Link { ino, at: clone(at) });
+                    let gained = missing(new, old).map(|at| unstamped::link(ino, clone(at)));
                     d.edits.extend(gained);
-                    d.edits
-                        .extend(held.remove(&ino).map(|at| Edit::Unlink { at }));
+                    d.edits.extend(held.remove(&ino).map(unstamped::unlink));
                 }
                 None => {
                     let orphan = home.map(|home| spare_at(home, ino));
@@ -286,10 +302,10 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
                         .links
                         .iter()
                         .skip(1)
-                        .map(|at| Edit::Link { ino, at: clone(at) });
+                        .map(|at| unstamped::link(ino, clone(at)));
                     d.edits.extend(more);
                     if new.links.is_empty() {
-                        d.edits.push(Edit::Unlink { at: first });
+                        d.edits.push(unstamped::unlink(first));
                     }
                 }
             }
@@ -315,10 +331,10 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
                 dir: true,
                 meta: new.meta,
             });
-            d.edits.push(Edit::Unlink { at });
+            d.edits.push(unstamped::unlink(at));
         }
         restate(&mut d.edits, ino, old.map(|old| &old.xattrs), &new.xattrs);
-        d.edits.push(Edit::SetMeta {
+        settled.push(Edit::SetMeta {
             ino,
             meta: new.meta,
         });
@@ -326,12 +342,12 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
 
     leaving.sort_unstable_by(|a, b| b.cmp(a));
     for (_, ino, gone) in leaving {
-        d.edits
-            .extend(d.parked_at(ino).map(|at| Edit::Unlink { at }));
+        d.edits.extend(d.parked_at(ino).map(unstamped::unlink));
         if gone {
             d.edits.push(Edit::Reap { ino });
         }
     }
+    d.edits.extend(settled);
     d.edits
 }
 

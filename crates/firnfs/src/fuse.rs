@@ -10,8 +10,8 @@ use firn_core::tree::{Body, Xattrs};
 use firn_fuse::abi::ROOT_ID;
 use firn_fuse::abi::{
     AttrOut, EntryOut, GetxattrIn, InHeader, IoctlOut, OpenOut, SetattrIn, StatfsOut, WriteOut,
-    FATTR_GID, FATTR_KILL_SUIDGID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID,
-    FOPEN_KEEP_CACHE, WRITE_KILL_SUIDGID,
+    FATTR_CTIME, FATTR_GID, FATTR_KILL_SUIDGID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW,
+    FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE, WRITE_KILL_SUIDGID,
 };
 use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
 use std::collections::HashMap;
@@ -259,13 +259,14 @@ impl Mount {
         let (vol, parent) = within(self.key(header.nodeid)?)?;
         let at = link(parent, checked(name)?);
         let mut state = self.engine.lock();
-        let ino = state.alloc_ino();
+        let (ino, time) = (state.alloc_ino(), now());
         let meta = Meta {
             mode,
             rdev,
             uid: header.uid,
             gid: header.gid,
-            mtime: now(),
+            mtime: time,
+            ctime: time,
         };
         let create = Edit::Create {
             at: at.clone(),
@@ -276,7 +277,7 @@ impl Mount {
         state.edit(vol, create).map_err(errno)?;
         if let Err(e) = state.write(vol, ino, 0, content, meta.mtime) {
             // A symlink without its target must not stay behind.
-            let _ = state.edit(vol, Edit::Unlink { at });
+            let _ = state.edit(vol, Edit::Unlink { at, time });
             self.engine.reap_if_unreferenced(&mut state, vol, ino);
             return Err(errno(e));
         }
@@ -297,8 +298,8 @@ impl Mount {
             _ => {}
         }
         let before = self.engine.key(&state, vol, child);
-        let at = link(parent, name);
-        state.edit(vol, Edit::Unlink { at }).map_err(errno)?;
+        let (at, time) = (link(parent, name), now());
+        (state.edit(vol, Edit::Unlink { at, time })).map_err(errno)?;
         self.renamed_key(&state, vol, child, before, None);
         self.engine.reap_if_unreferenced(&mut state, vol, child);
         Ok(())
@@ -332,8 +333,8 @@ impl Mount {
             key(&state, moved),
             replaced.and_then(|ino| key(&state, ino)),
         );
-        let (from, to) = (link(parent, name), link(newparent, newname));
-        state.edit(vol, Edit::Rename { from, to }).map_err(errno)?;
+        let (from, to, time) = (link(parent, name), link(newparent, newname), now());
+        (state.edit(vol, Edit::Rename { from, to, time })).map_err(errno)?;
         self.renamed_key(&state, vol, moved, before.0, None);
         if let Some(replaced) = replaced {
             self.renamed_key(&state, vol, replaced, before.1, None);
@@ -354,9 +355,9 @@ impl Mount {
         if before != Some(self.key(target)?) {
             return Err(libc::EXDEV);
         }
-        let at = link(parent, name);
+        let (at, time) = (link(parent, name), now());
         state
-            .edit(vol, Edit::Link { ino, at })
+            .edit(vol, Edit::Link { ino, at, time })
             .map_err(|e| match e {
                 StoreError::Fs(Error::IsDir) => libc::EPERM,
                 e => errno(e),
@@ -372,11 +373,12 @@ impl Mount {
         let mut state = self.engine.lock();
         self.changeable(&state, header, key)?;
         let (vol, ino) = within(key)?;
+        let time = now();
         if has(FATTR_SIZE | FATTR_UID | FATTR_GID) {
-            (state.unprivilege(vol, ino, has(FATTR_KILL_SUIDGID))).map_err(errno)?;
+            (state.unprivilege(vol, ino, has(FATTR_KILL_SUIDGID), time)).map_err(errno)?;
         }
         if has(FATTR_SIZE) {
-            state.truncate(vol, ino, set.size, now()).map_err(errno)?;
+            state.truncate(vol, ino, set.size, time).map_err(errno)?;
         }
         let old = state.node(vol, ino).ok_or(libc::ENOENT)?.meta;
         let meta = Meta {
@@ -387,13 +389,19 @@ impl Mount {
             uid: if has(FATTR_UID) { set.uid } else { old.uid },
             gid: if has(FATTR_GID) { set.gid } else { old.gid },
             mtime: match (has(FATTR_MTIME), has(FATTR_MTIME_NOW)) {
-                (true, true) => now(),
+                (true, true) => time,
                 (true, false) => nanos(set.mtime, set.mtimensec),
                 (false, _) => old.mtime,
             },
+            // The kernel names a time of change only when it keeps the
+            // times itself, under its writeback cache.
+            ctime: match has(FATTR_CTIME) {
+                true => nanos(set.ctime, set.ctimensec),
+                false => time,
+            },
             ..old
         };
-        if meta != old {
+        if has(FATTR_MODE | FATTR_UID | FATTR_GID | FATTR_MTIME | FATTR_CTIME) {
             let set = Edit::SetMeta { ino, meta };
             state.edit(vol, set).map_err(errno)?;
         }
@@ -448,6 +456,7 @@ impl Mount {
             ino,
             name: name.to_vec(),
             value: value.map(<[u8]>::to_vec),
+            time: now(),
         };
         state.edit(vol, set).map_err(errno)
     }
@@ -669,8 +678,9 @@ impl Serve for Mount {
                 let (vol, ino) = within(self.key(id)?)?;
                 let mut state = self.engine.lock();
                 let ids = args.io_flags & WRITE_KILL_SUIDGID != 0;
-                state.unprivilege(vol, ino, ids).map_err(errno)?;
-                (state.write(vol, ino, args.offset, data, now())).map_err(errno)?;
+                let time = now();
+                state.unprivilege(vol, ino, ids, time).map_err(errno)?;
+                (state.write(vol, ino, args.offset, data, time)).map_err(errno)?;
                 out.put(&WriteOut {
                     size: data.len() as u32,
                     padding: 0,

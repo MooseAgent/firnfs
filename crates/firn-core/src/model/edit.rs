@@ -22,15 +22,15 @@ pub enum Error {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Edit<N, D> {
     Create { at: Link<N>, ino: Ino, dir: bool, meta: Meta },
-    Unlink { at: Link<N> },
-    Rename { from: Link<N>, to: Link<N> },
+    Unlink { at: Link<N>, time: u64 },
+    Rename { from: Link<N>, to: Link<N>, time: u64 },
     /// Gives the file `ino` one more name.
-    Link { ino: Ino, at: Link<N> },
+    Link { ino: Ino, at: Link<N>, time: u64 },
     Write { ino: Ino, off: u64, data: D, mtime: u64 },
     Truncate { ino: Ino, len: u64, mtime: u64 },
     SetMeta { ino: Ino, meta: Meta },
     /// Sets the extended attribute `name` of `ino`, or removes it.
-    SetXattr { ino: Ino, name: N, value: Option<N> },
+    SetXattr { ino: Ino, name: N, value: Option<N>, time: u64 },
     Reap { ino: Ino },
 }
 
@@ -104,20 +104,30 @@ pub open spec fn spliced(data: Seq<u8>, off: nat, src: Seq<u8>) -> Seq<u8> {
     resized(data, off) + src + tail
 }
 
-pub open spec fn with_names(n: Node, names: Map<Seq<u8>, Ino>, by: Vol) -> Node {
-    Node { body: Body::Dir(names), owner: by, ..n }
+/// The node as a change at `time` leaves it. Its content is as it was.
+pub open spec fn changed(n: Node, time: u64, by: Vol) -> Node {
+    Node { meta: Meta { ctime: time, ..n.meta }, owner: by, ..n }
 }
 
-pub open spec fn linked(n: Node, at: Entry, by: Vol) -> Node {
-    Node { links: n.links.insert(at), owner: by, ..n }
+/// The node as a change to its content at `time` leaves it.
+pub open spec fn modified(n: Node, time: u64, by: Vol) -> Node {
+    Node { meta: Meta { mtime: time, ctime: time, ..n.meta }, owner: by, ..n }
 }
 
-pub open spec fn unlinked(n: Node, at: Entry, by: Vol) -> Node {
-    Node { links: n.links.remove(at), owner: by, ..n }
+pub open spec fn with_names(n: Node, names: Map<Seq<u8>, Ino>, time: u64, by: Vol) -> Node {
+    Node { body: Body::Dir(names), ..modified(n, time, by) }
+}
+
+pub open spec fn linked(n: Node, at: Entry, time: u64, by: Vol) -> Node {
+    Node { links: n.links.insert(at), ..changed(n, time, by) }
+}
+
+pub open spec fn unlinked(n: Node, at: Entry, time: u64, by: Vol) -> Node {
+    Node { links: n.links.remove(at), ..changed(n, time, by) }
 }
 
 pub open spec fn with_data(n: Node, data: Seq<u8>, mtime: u64, by: Vol) -> Node {
-    Node { body: Body::File(data), meta: Meta { mtime, ..n.meta }, owner: by, ..n }
+    Node { body: Body::File(data), ..modified(n, mtime, by) }
 }
 
 pub open spec fn fresh(at: Entry, dir: bool, meta: Meta, by: Vol) -> Node {
@@ -147,14 +157,14 @@ pub open spec fn create(t: Tree, by: Vol, at: Entry, ino: Ino, dir: bool, meta: 
     } else if t.contains_key(ino) {
         Err(Error::Invalid)
     } else {
-        let parent = with_names(t[at.dir], t[at.dir].names().insert(at.name, ino), by);
+        let parent = with_names(t[at.dir], t[at.dir].names().insert(at.name, ino), meta.ctime, by);
         Ok(t.insert(at.dir, parent).insert(ino, fresh(at, dir, meta, by)))
     }
 }
 
 /// Removes the name only. A node left with no name stays as an orphan
 /// until `reap`, so open handles keep working.
-pub open spec fn unlink(t: Tree, by: Vol, at: Entry) -> Result<Tree, Error> {
+pub open spec fn unlink(t: Tree, by: Vol, at: Entry, time: u64) -> Result<Tree, Error> {
     if let Err(e) = dir_at(t, at.dir) {
         Err(e)
     } else if !has_entry(t, at) {
@@ -164,9 +174,9 @@ pub open spec fn unlink(t: Tree, by: Vol, at: Entry) -> Result<Tree, Error> {
         if !t[child].names().dom().is_empty() {
             Err(Error::NotEmpty)
         } else {
-            let parent = with_names(t[at.dir], t[at.dir].names().remove(at.name), by);
+            let parent = with_names(t[at.dir], t[at.dir].names().remove(at.name), time, by);
             let t = t.insert(at.dir, parent);
-            Ok(t.insert(child, unlinked(t[child], at, by)))
+            Ok(t.insert(child, unlinked(t[child], at, time, by)))
         }
     }
 }
@@ -186,7 +196,7 @@ pub open spec fn descends(t: Tree, top: Ino, ino: Ino) -> bool {
 /// A directory cannot move into itself or anything below it. A file may
 /// replace a file and a directory an empty directory; the replaced node
 /// loses that name. Two names of one file are left as they are.
-pub open spec fn rename(t: Tree, by: Vol, from: Entry, to: Entry) -> Result<Tree, Error> {
+pub open spec fn rename(t: Tree, by: Vol, from: Entry, to: Entry, time: u64) -> Result<Tree, Error> {
     if !valid_name(to.name) {
         Err(Error::Invalid)
     } else if let Err(e) = dir_at(t, from.dir) {
@@ -213,20 +223,20 @@ pub open spec fn rename(t: Tree, by: Vol, from: Entry, to: Entry) -> Result<Tree
             Err(Error::NotEmpty)
         } else {
             let t = if has_entry(t, to) {
-                t.insert(target(t, to), unlinked(t[target(t, to)], to, by))
+                t.insert(target(t, to), unlinked(t[target(t, to)], to, time, by))
             } else {
                 t
             };
-            let t = t.insert(from.dir, with_names(t[from.dir], t[from.dir].names().remove(from.name), by));
-            let t = t.insert(to.dir, with_names(t[to.dir], t[to.dir].names().insert(to.name, moved), by));
-            Ok(t.insert(moved, linked(unlinked(t[moved], from, by), to, by)))
+            let t = t.insert(from.dir, with_names(t[from.dir], t[from.dir].names().remove(from.name), time, by));
+            let t = t.insert(to.dir, with_names(t[to.dir], t[to.dir].names().insert(to.name, moved), time, by));
+            Ok(t.insert(moved, linked(unlinked(t[moved], from, time, by), to, time, by)))
         }
     }
 }
 
 /// One more name for a file that has one. A directory keeps to one name,
 /// and an orphan stays one.
-pub open spec fn link(t: Tree, by: Vol, ino: Ino, at: Entry) -> Result<Tree, Error> {
+pub open spec fn link(t: Tree, by: Vol, ino: Ino, at: Entry, time: u64) -> Result<Tree, Error> {
     if !valid_name(at.name) {
         Err(Error::Invalid)
     } else if let Err(e) = linked_dir_at(t, at.dir) {
@@ -238,8 +248,8 @@ pub open spec fn link(t: Tree, by: Vol, ino: Ino, at: Entry) -> Result<Tree, Err
     } else if t[ino].body is Dir {
         Err(Error::IsDir)
     } else {
-        let parent = with_names(t[at.dir], t[at.dir].names().insert(at.name, ino), by);
-        Ok(t.insert(at.dir, parent).insert(ino, linked(t[ino], at, by)))
+        let parent = with_names(t[at.dir], t[at.dir].names().insert(at.name, ino), time, by);
+        Ok(t.insert(at.dir, parent).insert(ino, linked(t[ino], at, time, by)))
     }
 }
 
@@ -278,7 +288,10 @@ pub open spec fn set_meta(t: Tree, by: Vol, ino: Ino, meta: Meta) -> Result<Tree
     }
 }
 
-pub open spec fn set_xattr(t: Tree, by: Vol, ino: Ino, name: Seq<u8>, value: Option<Seq<u8>>) -> Result<Tree, Error> {
+pub open spec fn set_xattr(t: Tree, by: Vol, ino: Ino, name: Seq<u8>, value: Option<Seq<u8>>, time: u64) -> Result<
+    Tree,
+    Error,
+> {
     if !t.contains_key(ino) {
         Err(Error::NotFound)
     } else if !valid_name(name) {
@@ -288,12 +301,12 @@ pub open spec fn set_xattr(t: Tree, by: Vol, ino: Ino, name: Seq<u8>, value: Opt
             Some(value) => if value.len() > XATTR_MAX {
                 Err(Error::TooBig)
             } else {
-                Ok(t.insert(ino, Node { xattrs: t[ino].xattrs.insert(name, value), owner: by, ..t[ino] }))
+                Ok(t.insert(ino, Node { xattrs: t[ino].xattrs.insert(name, value), ..changed(t[ino], time, by) }))
             },
             None => if !t[ino].xattrs.contains_key(name) {
                 Err(Error::NoXattr)
             } else {
-                Ok(t.insert(ino, Node { xattrs: t[ino].xattrs.remove(name), owner: by, ..t[ino] }))
+                Ok(t.insert(ino, Node { xattrs: t[ino].xattrs.remove(name), ..changed(t[ino], time, by) }))
             },
         }
     }
@@ -316,13 +329,13 @@ pub open spec fn reap(t: Tree, ino: Ino) -> Result<Tree, Error> {
 pub open spec fn edit(t: Tree, by: Vol, e: SpecEdit) -> Result<Tree, Error> {
     match e {
         Edit::Create { at, ino, dir, meta } => create(t, by, at, ino, dir, meta),
-        Edit::Unlink { at } => unlink(t, by, at),
-        Edit::Rename { from, to } => rename(t, by, from, to),
-        Edit::Link { ino, at } => link(t, by, ino, at),
+        Edit::Unlink { at, time } => unlink(t, by, at, time),
+        Edit::Rename { from, to, time } => rename(t, by, from, to, time),
+        Edit::Link { ino, at, time } => link(t, by, ino, at, time),
         Edit::Write { ino, off, data, mtime } => write(t, by, ino, off, data, mtime),
         Edit::Truncate { ino, len, mtime } => truncate(t, by, ino, len, mtime),
         Edit::SetMeta { ino, meta } => set_meta(t, by, ino, meta),
-        Edit::SetXattr { ino, name, value } => set_xattr(t, by, ino, name, value),
+        Edit::SetXattr { ino, name, value, time } => set_xattr(t, by, ino, name, value, time),
         Edit::Reap { ino } => reap(t, ino),
     }
 }

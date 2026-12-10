@@ -68,8 +68,10 @@ pub fn attr(ino: Ino, node: &Node) -> Attr {
         uid,
         gid,
         mtime,
+        ctime,
     } = node.meta;
-    let (secs, nsec) = (mtime / NANOS, (mtime % NANOS) as u32);
+    let split = |time: u64| (time / NANOS, (time % NANOS) as u32);
+    let ((secs, nsec), (csecs, cnsec)) = (split(mtime), split(ctime));
     let (size, nlink) = match &node.body {
         Body::File(file) => (file.len(), node.links.len() as u32),
         // One, as btrfs has it: nothing may infer the number of
@@ -82,10 +84,10 @@ pub fn attr(ino: Ino, node: &Node) -> Attr {
         blocks: size.div_ceil(512),
         atime: secs,
         mtime: secs,
-        ctime: secs,
+        ctime: csecs,
         atimensec: nsec,
         mtimensec: nsec,
-        ctimensec: nsec,
+        ctimensec: cnsec,
         mode: file_type(node) | mode & PERM_MASK,
         nlink,
         uid,

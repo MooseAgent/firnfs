@@ -119,7 +119,7 @@ One rule serves all three kinds: a commit is one wave of writes that do not wait
 ## Model
 
 ```
-Meta   = { mode, uid, gid, mtime }
+Meta   = { mode, rdev, uid, gid, mtime, ctime }
 Entry  = { dir: Ino, name }
 Node   = { meta, links: Set<Entry>, body: File(bytes) | Dir(name -> Ino), xattrs: name -> bytes, owner: Vol }
 Tree   = Ino -> Node
@@ -130,6 +130,8 @@ Space  = Vol -> Volume
 Well-formedness makes entries and links inverse: every entry names an existing node that lists the entry among its links, and every link is backed by its entry. A file may have many names. A directory has one at most.
 
 Edits change one tree: `Create`, `Unlink`, `Rename`, `Link`, `Write`, `Truncate`, `SetMeta`, `SetXattr`, `Reap`. `Unlink` removes a name. A node left with none is an orphan, and `Reap` removes it. The shell reaps once the kernel drops its last reference, so an unlinked file stays usable while it is open. Every node an edit touches becomes the editing volume's.
+
+Every edit carries its time. A node's `ctime` is the time of the last edit that touched it. Its `mtime` is the time its content last changed: a file's bytes, or a directory's names. There is no access time.
 
 Operations change the space: an edit in a volume that is not sealed, `Fork`, `Seal`, `Drop`. A fork's number has to be above its parent's, so every line of descent runs down to volume 0. `Drop` refuses a volume that still has forks, so an inherited node always has its owner to be read from.
 
@@ -297,8 +299,7 @@ This is not yet competitive with a mature in-kernel filesystem for metadata-heav
 - A descriptor opened before a file's first change in its fork keeps reading the file the fork inherited, and a change through a read-only descriptor to such a file fails with `ESTALE`. See [Sharing between forks](#sharing-between-forks). `--unshared` has neither.
 - Inode numbers are per volume. Two volumes show the same number for a file one was forked with, on one device number. Tools that walk several volumes at once and match files by device and inode will take a file and its fork's changed copy for one file.
 - No rename or hard link from one volume to another.
-- No atime, and ctime is reported as mtime.
-- No device nodes.
+- No atime: it is reported as mtime.
 - Extended attributes are stored for any name but the two POSIX ACL ones, which are refused: an ACL would be stored and not enforced. A value is at most 64 KiB and a node's names at most 64 KiB together.
 - No file locks beyond what the kernel does locally.
 - A directory's link count is 1.
@@ -339,7 +340,7 @@ The aim is a filesystem you can put data you care about on, and the best one to 
 Before the format is fixed:
 
 1. Stored metadata. Today everything volumes changed has to fit in memory and in one log half, a mount replays the log, and a checkpoint rewrites it with operations waiting. A sealed volume never changes, so what it holds should be written once and never again: a checkpoint would then cost what open volumes changed. This changes the format more than anything else here and needs a design first.
-2. The rest of what a node is: device numbers, change and access times. Each changes the model and the log records. Hard links and extended attributes are in.
+2. Access times, or a reasoned decision to stay without them. Hard links, extended attributes, device nodes and change times are in.
 3. A second copy of the metadata, or a reasoned decision against one. Today one unreadable sector in the log or under both heads loses every volume.
 4. Whether file data carries digests that are checked on read. They have to be per block and stored, at 32 bytes per 4 KiB.
 5. Growing a filesystem. The head records the size the layout was made for and a mount refuses any other, so a resized image is refused, not misread. Growing needs a tool that rewrites the layout.

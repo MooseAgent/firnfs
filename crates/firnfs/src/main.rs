@@ -126,6 +126,7 @@ fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
         uid,
         gid,
         mtime: attr::now(),
+        ctime: attr::now(),
     };
     let fork = Op::Fork {
         from: SCRATCH,

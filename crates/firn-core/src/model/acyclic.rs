@@ -141,14 +141,14 @@ proof fn links_only_shrink(t: Tree, u: Tree)
 
 /// Moving a subtree shifts its ranks to sit one above the new parent. The
 /// new parent keeps its rank because it is not in the subtree.
-proof fn rename_acyclic(t: Tree, by: Vol, from: Entry, to: Entry)
+proof fn rename_acyclic(t: Tree, by: Vol, from: Entry, to: Entry, time: u64)
     requires
         wf(t),
         acyclic(t),
     ensures
-        rename(t, by, from, to) matches Ok(u) ==> acyclic(u),
+        rename(t, by, from, to, time) matches Ok(u) ==> acyclic(u),
 {
-    if let Ok(u) = rename(t, by, from, to) {
+    if let Ok(u) = rename(t, by, from, to, time) {
         if u != t {
             let rank = choose|rank: spec_fn(Ino) -> nat| ranked(t, rank);
             let moved = target(t, from);
@@ -212,8 +212,8 @@ pub proof fn edit_preserves_acyclic(t: Tree, by: Vol, e: SpecEdit)
     if let Ok(u) = edit(t, by, e) {
         match e {
             Edit::Create { at, ino, dir, meta } => create_acyclic(t, by, at, ino, dir, meta),
-            Edit::Rename { from, to } => rename_acyclic(t, by, from, to),
-            Edit::Unlink { at } => {
+            Edit::Rename { from, to, time } => rename_acyclic(t, by, from, to, time),
+            Edit::Unlink { at, .. } => {
                 assert(has_entry(t, at));
                 links_only_shrink(t, u);
             },

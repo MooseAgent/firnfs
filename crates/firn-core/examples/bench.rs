@@ -20,6 +20,7 @@ const META: Meta = Meta {
     uid: 0,
     gid: 0,
     mtime: 0,
+    ctime: 0,
 };
 
 fn create(store: &mut Store<FileDisk>, dir: Ino, name: &str, ino: Ino, is_dir: bool) {
@@ -125,7 +126,7 @@ fn main() {
                 dir,
                 name: format!("f{n}").into_bytes(),
             };
-            edit(&mut store, Edit::Unlink { at }).unwrap();
+            edit(&mut store, Edit::Unlink { at, time: 0 }).unwrap();
             edit(&mut store, Edit::Reap { ino: first + n }).unwrap();
         }
         store.commit().unwrap();

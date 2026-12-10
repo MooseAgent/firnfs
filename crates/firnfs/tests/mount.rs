@@ -787,3 +787,97 @@ fn a_device_node_keeps_its_number() {
     bench.mount();
     check(&bench);
 }
+
+/// A directory's mtime moves when a name in it comes or goes, and a
+/// node's ctime when anything about it changes.
+#[test]
+fn times_follow_changes() {
+    let Some(mut bench) = Bench::new("times") else {
+        return;
+    };
+    bench.mount();
+    let (dir, file) = (bench.mnt().join("d"), bench.mnt().join("d/f"));
+    fs::create_dir(&dir).unwrap();
+    let times = |path: &Path| {
+        let meta = fs::symlink_metadata(path).unwrap();
+        let nanos = |secs: i64, nsec: i64| secs * 1_000_000_000 + nsec;
+        (
+            nanos(meta.mtime(), meta.mtime_nsec()),
+            nanos(meta.ctime(), meta.ctime_nsec()),
+        )
+    };
+    // Runs `change`, then says which of mtime and ctime moved on `path`.
+    let moved = |path: &Path, change: &dyn Fn()| {
+        let before = times(path);
+        std::thread::sleep(Duration::from_millis(2));
+        change();
+        let after = times(path);
+        (after.0 > before.0, after.1 > before.1)
+    };
+    let other = bench.mnt().join("d/g");
+    assert_eq!(
+        moved(&dir, &|| fs::write(&file, "x").unwrap()),
+        (true, true)
+    );
+    assert_eq!(
+        moved(&dir, &|| fs::write(&file, "y").unwrap()),
+        (false, false)
+    );
+    assert_eq!(
+        moved(&file, &|| fs::write(&file, "z").unwrap()),
+        (true, true)
+    );
+    let chmod = || fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(moved(&file, &chmod), (false, true));
+    assert_eq!(
+        moved(&file, &|| set_xattr(&file, "user.a", b"1", 0).unwrap()),
+        (false, true)
+    );
+    assert_eq!(
+        moved(&file, &|| fs::hard_link(&file, &other).unwrap()),
+        (false, true)
+    );
+    assert_eq!(
+        moved(&dir, &|| fs::remove_file(&other).unwrap()),
+        (true, true)
+    );
+    let before = times(&file);
+    std::thread::sleep(Duration::from_millis(2));
+    fs::rename(&file, &other).unwrap();
+    let after = times(&other);
+    assert!(
+        after.0 == before.0 && after.1 > before.1,
+        "a rename moves ctime alone"
+    );
+    assert_eq!(
+        moved(&dir, &|| fs::rename(&other, &file).unwrap()),
+        (true, true)
+    );
+    assert_eq!(
+        moved(&dir, &|| fs::create_dir(dir.join("sub")).unwrap()),
+        (true, true)
+    );
+    assert_eq!(
+        moved(&dir, &|| fs::remove_dir(dir.join("sub")).unwrap()),
+        (true, true)
+    );
+
+    bench.seal(1);
+    let fork = bench.fork(1);
+    let (forked_dir, forked) = (bench.vol(fork).join("d"), bench.vol(fork).join("d/f"));
+    assert_eq!(times(&forked_dir), times(&dir));
+    assert_eq!(times(&forked), times(&file));
+    let (kept_dir, kept) = (times(&dir), times(&file));
+    assert_eq!(
+        moved(&forked_dir, &|| fs::write(forked_dir.join("new"), "")
+            .unwrap()),
+        (true, true)
+    );
+    let chmod = || fs::set_permissions(&forked, Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(moved(&forked, &chmod), (false, true));
+    let now = (times(&forked_dir), times(&forked));
+    bench.unmount();
+    bench.mount();
+    assert_eq!((times(&dir), times(&file)), (kept_dir, kept));
+    assert_eq!((times(&forked_dir), times(&forked)), now);
+}

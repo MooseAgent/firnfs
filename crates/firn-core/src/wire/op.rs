@@ -35,6 +35,10 @@ pub const DROP: u8 = 11;
 
 pub const LINK: u8 = 12;
 
+pub const SET_XATTR: u8 = 13;
+
+pub const DROP_XATTR: u8 = 14;
+
 pub open spec fn stamp(mtime: u64) -> Meta {
     Meta { mode: 0, uid: 0, gid: 0, mtime }
 }
@@ -108,6 +112,10 @@ pub open spec fn edit_frame(vol: Vol, e: SpecStoredEdit) -> SpecFrame {
             t: none,
         },
         Edit::SetMeta { ino, meta } => Frame { tag: SET_META, vol, a: ino, b: 0, meta, s: none, t: none },
+        Edit::SetXattr { ino, name, value } => match value {
+            Some(value) => Frame { tag: SET_XATTR, vol, a: ino, b: 0, meta: stamp(0), s: name, t: value },
+            None => Frame { tag: DROP_XATTR, vol, a: ino, b: 0, meta: stamp(0), s: name, t: none },
+        },
         Edit::Reap { ino } => Frame { tag: REAP, vol, a: ino, b: 0, meta: stamp(0), s: none, t: none },
     }
 }
@@ -143,6 +151,10 @@ pub open spec fn edit_of(f: SpecFrame) -> Option<SpecStoredEdit> {
         Some(Edit::Truncate { ino: f.a, len: f.b, mtime: f.meta.mtime })
     } else if f.tag == SET_META {
         Some(Edit::SetMeta { ino: f.a, meta: f.meta })
+    } else if f.tag == SET_XATTR {
+        Some(Edit::SetXattr { ino: f.a, name: f.s, value: Some(f.t) })
+    } else if f.tag == DROP_XATTR {
+        Some(Edit::SetXattr { ino: f.a, name: f.s, value: None })
     } else if f.tag == REAP {
         Some(Edit::Reap { ino: f.a })
     } else {
@@ -297,6 +309,18 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
                     t: none,
                 },
                 Edit::SetMeta { ino, meta } => Frame { tag: SET_META, vol, a: *ino, b: 0, meta: *meta, s: none, t: none },
+                Edit::SetXattr { ino, name, value } => match value {
+                    Some(value) => Frame {
+                        tag: SET_XATTR,
+                        vol,
+                        a: *ino,
+                        b: 0,
+                        meta: zero,
+                        s: name.as_slice(),
+                        t: value.as_slice(),
+                    },
+                    None => Frame { tag: DROP_XATTR, vol, a: *ino, b: 0, meta: zero, s: name.as_slice(), t: none },
+                },
                 Edit::Reap { ino } => Frame { tag: REAP, vol, a: *ino, b: 0, meta: zero, s: none, t: none },
             }
         },
@@ -316,6 +340,13 @@ pub fn op_len(op: &StoredOp) -> (len: Option<usize>)
         Op::Edit { edit: Edit::Link { at, .. }, .. } => (at.name.len(), 0),
         Op::Edit { edit: Edit::Rename { from, to }, .. } => (from.name.len(), to.name.len()),
         Op::Edit { edit: Edit::Write { .. }, .. } => (16, 0),
+        Op::Edit { edit: Edit::SetXattr { name, value, .. }, .. } => (
+            name.len(),
+            match value {
+                Some(value) => value.len(),
+                None => 0,
+            },
+        ),
         _ => (0, 0),
     };
     proof {
@@ -363,6 +394,10 @@ fn op_of(f: Frame<Vec<u8>>) -> (op: Option<StoredOp>)
         Edit::Truncate { ino: f.a, len: f.b, mtime: f.meta.mtime }
     } else if tag == SET_META {
         Edit::SetMeta { ino: f.a, meta: f.meta }
+    } else if tag == SET_XATTR {
+        Edit::SetXattr { ino: f.a, name: f.s, value: Some(f.t) }
+    } else if tag == DROP_XATTR {
+        Edit::SetXattr { ino: f.a, name: f.s, value: None }
     } else if tag == REAP {
         Edit::Reap { ino: f.a }
     } else {

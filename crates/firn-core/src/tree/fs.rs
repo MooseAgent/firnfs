@@ -4,6 +4,7 @@ use super::names::Names;
 use super::node::entries;
 use super::node::{copy, same, Body, Node};
 use super::nodes::Nodes;
+use super::xattrs::Xattrs;
 #[cfg(verus_keep_ghost)]
 use crate::disk::below;
 use crate::disk::{Disk, Extent};
@@ -13,7 +14,9 @@ use crate::model::Tree;
 use crate::model::{
     self, acyclic, bare, bare_acyclic, bare_wf, edit_preserves_acyclic, edit_preserves_wf, wf,
 };
-use crate::model::{Edit, Error, Ino, Link, Meta, Vol, BLOCK, FILE_MAX, NAME_MAX, ROOT, SCRATCH};
+use crate::model::{
+    Edit, Error, Ino, Link, Meta, Vol, BLOCK, FILE_MAX, NAME_MAX, ROOT, SCRATCH, XATTR_MAX,
+};
 use crate::stored::StoredEdit;
 #[cfg(verus_keep_ghost)]
 use crate::stored::{edit_covered, resolve_edit};
@@ -118,6 +121,7 @@ impl Fs {
                 meta: Meta { mode: 0o40755, uid: 0, gid: 0, mtime: 0 },
                 links: Vec::new(),
                 body: Body::Dir(Names::new()),
+                xattrs: Xattrs::new(),
                 owner: SCRATCH,
             },
         );
@@ -353,7 +357,7 @@ impl Fs {
         let ghost linked = *self;
         let mut links = Vec::new();
         links.push(copy(at));
-        let node = Node { meta, links, body: content, owner: by };
+        let node = Node { meta, links, body: content, xattrs: Xattrs::new(), owner: by };
         proof {
             entries(node.links@).to_set_ensures();
             assert(entries(node.links@)[0] == at@);
@@ -608,6 +612,60 @@ impl Fs {
         Ok(())
     }
 
+    fn set_xattr(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, ino: Ino, name: &Vec<u8>, value: &Option<Vec<u8>>) -> (done:
+        Result<(), Error>)
+        requires
+            old(self).inv(body),
+        ensures
+            final(self).sound(),
+            Self::keeps(old(self), final(self)),
+            refines(
+                old(self).tree(body),
+                final(self).tree(body),
+                done,
+                model::set_xattr(
+                    old(self).tree(body),
+                    by,
+                    ino,
+                    name@,
+                    match value {
+                        Some(value) => Some(value@),
+                        None => None,
+                    },
+                ),
+            ),
+    {
+        let Some(node) = self.peek(Ghost(body), ino) else {
+            return Err(Error::NotFound);
+        };
+        if !valid_name(name) {
+            return Err(Error::Invalid);
+        }
+        match value {
+            Some(value) => {
+                if value.len() > XATTR_MAX {
+                    return Err(Error::TooBig);
+                }
+                let mut node = self.take(Ghost(body), ino);
+                node.xattrs.set(name.as_slice(), slice_to_vec(value.as_slice()));
+                node.owner = by;
+                self.put(Ghost(body), ino, node);
+                assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
+            },
+            None => {
+                if node.xattrs.get(name.as_slice()).is_none() {
+                    return Err(Error::NoXattr);
+                }
+                let mut node = self.take(Ghost(body), ino);
+                node.xattrs.remove(name.as_slice());
+                node.owner = by;
+                self.put(Ghost(body), ino, node);
+                assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
+            },
+        }
+        Ok(())
+    }
+
     fn reap(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
@@ -772,6 +830,7 @@ impl Fs {
             Edit::Write { ino, off, data, mtime } => self.write(Ghost(body), by, *ino, *off, *data, *mtime),
             Edit::Truncate { ino, len, mtime } => self.truncate(Ghost(body), by, *ino, *len, *mtime),
             Edit::SetMeta { ino, meta } => self.set_meta(Ghost(body), by, *ino, *meta),
+            Edit::SetXattr { ino, name, value } => self.set_xattr(Ghost(body), by, *ino, name, value),
             Edit::Reap { ino } => self.reap(Ghost(body), *ino),
         };
         proof {

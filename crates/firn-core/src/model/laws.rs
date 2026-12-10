@@ -256,6 +256,9 @@ pub proof fn edit_preserves_wf(t: Tree, by: Vol, e: SpecEdit)
         Edit::SetMeta { ino, meta } => if let Ok(u) = set_meta(t, by, ino, meta) {
             content_wf(t, ino, u[ino]);
         },
+        Edit::SetXattr { ino, name, value } => if let Ok(u) = set_xattr(t, by, ino, name, value) {
+            content_wf(t, ino, u[ino]);
+        },
         Edit::Reap { ino } => reap_wf(t, ino),
     }
 }
@@ -269,7 +272,7 @@ pub proof fn edit_stamps(t: Tree, by: Vol, e: SpecEdit)
 }
 
 pub open spec fn same_but_names(a: Node, b: Node) -> bool {
-    a.meta == b.meta && a.links == b.links && a.owner == b.owner && a.body is Dir == b.body is Dir && a.data() == b.data()
+    a.meta == b.meta && a.links == b.links && a.xattrs == b.xattrs && a.owner == b.owner && a.body is Dir == b.body is Dir && a.data() == b.data()
 }
 
 /// Entries and links are inverse, so two well-formed trees that agree on

@@ -195,6 +195,7 @@ type Nodes = Vec<(
     Meta,
     Vol,
     Vec<(Ino, Vec<u8>)>,
+    Vec<(Vec<u8>, Vec<u8>)>,
     Result<Vec<u8>, Vec<(Vec<u8>, Ino)>>,
 )>;
 
@@ -219,7 +220,11 @@ fn dump(store: &Store<SimDisk>) -> Dump {
                     Err(listed)
                 }
             };
-            (ino, node.meta, node.owner, links, body)
+            let mut xattrs: Vec<_> = (node.xattrs.iter())
+                .map(|(name, value)| (name.to_vec(), value.to_vec()))
+                .collect();
+            xattrs.sort();
+            (ino, node.meta, node.owner, links, xattrs, body)
         };
         let nodes = volume.fs.nodes().iter().map(node).collect();
         (vol, volume.sealed, volume.parent, nodes)
@@ -303,6 +308,7 @@ fn edit(
             name: name(),
         },
     );
+    let key = name();
     let meta = Meta {
         mode: rng.next() as u32,
         uid: 1,
@@ -319,8 +325,13 @@ fn edit(
             }
     };
     let (size, off, dir) = (ragged(rng), ragged(rng), rng.below(3) == 0);
-    let edit = match rng.below(11) {
+    let edit = match rng.below(13) {
         10 => Edit::Link { ino: a, at: to },
+        11..=12 => Edit::SetXattr {
+            ino: a,
+            name: key,
+            value: (rng.below(3) > 0).then(|| vec![rng.next() as u8; rng.below(3) as usize]),
+        },
         0..=2 => {
             fresh.ino += 1;
             Edit::Create {

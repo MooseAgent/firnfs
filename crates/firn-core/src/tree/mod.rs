@@ -8,6 +8,7 @@ mod node;
 mod nodes;
 mod plan;
 mod volumes;
+mod xattrs;
 
 pub use file::*;
 pub use fs::*;
@@ -16,3 +17,4 @@ pub use node::*;
 pub use nodes::*;
 pub use plan::*;
 pub use volumes::*;
+pub use xattrs::*;

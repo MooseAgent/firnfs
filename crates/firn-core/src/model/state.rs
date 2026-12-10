@@ -18,6 +18,8 @@ pub const FILE_MAX: u64 = 0x100_0000_0000;
 
 pub const BLOCK: u64 = 4096;
 
+pub const XATTR_MAX: usize = 0x1_0000;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Meta {
     pub mode: u32,
@@ -54,6 +56,8 @@ pub ghost struct Node {
     /// The entries that name this node. A directory has at most one.
     pub links: Set<Entry>,
     pub body: Body,
+    /// Extended attributes: names the node carries, each with a value.
+    pub xattrs: Map<Seq<u8>, Seq<u8>>,
     /// The volume that last changed this node. A fork inherits nodes with
     /// their owners, so a node another volume owns has not changed since
     /// it was inherited.
@@ -130,7 +134,13 @@ pub open spec fn root_meta() -> Meta {
 pub open spec fn bare() -> Tree {
     Map::empty().insert(
         ROOT,
-        Node { meta: root_meta(), links: Set::empty(), body: Body::Dir(Map::empty()), owner: SCRATCH },
+        Node {
+            meta: root_meta(),
+            links: Set::empty(),
+            body: Body::Dir(Map::empty()),
+            xattrs: Map::empty(),
+            owner: SCRATCH,
+        },
     )
 }
 

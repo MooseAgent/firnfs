@@ -14,6 +14,7 @@ use super::file::File;
 use super::fs::Fs;
 use super::node::{Body, Node};
 use super::volumes::Volumes;
+use super::xattrs::Xattrs;
 use crate::disk::Extent;
 use crate::model::{Edit, Ino, Link, Op, BLOCK, ROOT, SCRATCH};
 use crate::stored::{StoredEdit, StoredOp};
@@ -29,6 +30,25 @@ fn spare(ino: Ino) -> Vec<u8> {
 
 /// Writes that point a file at the blocks `file` has. Whole blocks that
 /// follow each other both in the file and on the device become one write.
+/// Edits that turn the attributes `old` into `new`.
+fn restate(edits: &mut Vec<StoredEdit>, ino: Ino, old: Option<&Xattrs>, new: &Xattrs) {
+    let was = |name: &[u8]| old.and_then(|old| old.get(name));
+    let gone = old
+        .into_iter()
+        .flat_map(Xattrs::iter)
+        .filter(|(name, _)| new.get(name).is_none())
+        .map(|(name, _)| (name, None));
+    let set = new
+        .iter()
+        .filter(|(name, value)| was(name) != Some(value))
+        .map(|(name, value)| (name, Some(value.to_vec())));
+    edits.extend(gone.chain(set).map(|(name, value)| Edit::SetXattr {
+        ino,
+        name: name.to_vec(),
+        value,
+    }));
+}
+
 fn refill(edits: &mut Vec<StoredEdit>, ino: Ino, file: &File, mtime: u64) {
     let mut runs: Vec<(u64, Extent)> = Vec::new();
     for (k, block) in file.extents().iter().enumerate() {
@@ -297,6 +317,7 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
             });
             d.edits.push(Edit::Unlink { at });
         }
+        restate(&mut d.edits, ino, old.map(|old| &old.xattrs), &new.xattrs);
         d.edits.push(Edit::SetMeta {
             ino,
             meta: new.meta,

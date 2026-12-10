@@ -529,13 +529,19 @@ impl Volumes {
             decreases self.ids.len() - k,
         {
             let id = self.ids[k];
-            match self.same_volume(other, id, &equal, Ghost(body)) {
-                Some(true) => {
-                    equal.insert(id, ());
-                },
-                Some(false) => return false,
-                None => {},
+            let ghost known = equal@;
+            let same = self.same_volume(other, id, &equal, Ghost(body));
+            if same == Some(false) {
+                return false;
             }
+            if same == Some(true) {
+                equal.insert(id, ());
+                assert forall|v: Vol| #[trigger] equal@.contains_key(v) implies a.contains_key(v) && b.contains_key(v)
+                    && a[v] == b[v] by {
+                    assert(v == id || known.contains_key(v));
+                }
+            }
+            assert(a.contains_key(id) ==> b.contains_key(id) && a[id] == b[id]);
             k += 1;
         }
         proof {

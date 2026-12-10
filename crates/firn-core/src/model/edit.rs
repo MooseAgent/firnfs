@@ -14,6 +14,7 @@ pub enum Error {
     TooBig,
     ReadOnly,
     Busy,
+    NoXattr,
 }
 
 /// A change to one tree. `N` is how names are held and `D` how written data is: bytes in the
@@ -28,6 +29,8 @@ pub enum Edit<N, D> {
     Write { ino: Ino, off: u64, data: D, mtime: u64 },
     Truncate { ino: Ino, len: u64, mtime: u64 },
     SetMeta { ino: Ino, meta: Meta },
+    /// Sets the extended attribute `name` of `ino`, or removes it.
+    SetXattr { ino: Ino, name: N, value: Option<N> },
     Reap { ino: Ino },
 }
 
@@ -122,6 +125,7 @@ pub open spec fn fresh(at: Entry, dir: bool, meta: Meta, by: Vol) -> Node {
         meta,
         owner: by,
         links: set![at],
+        xattrs: Map::empty(),
         body: if dir {
             Body::Dir(Map::empty())
         } else {
@@ -274,6 +278,27 @@ pub open spec fn set_meta(t: Tree, by: Vol, ino: Ino, meta: Meta) -> Result<Tree
     }
 }
 
+pub open spec fn set_xattr(t: Tree, by: Vol, ino: Ino, name: Seq<u8>, value: Option<Seq<u8>>) -> Result<Tree, Error> {
+    if !t.contains_key(ino) {
+        Err(Error::NotFound)
+    } else if !valid_name(name) {
+        Err(Error::Invalid)
+    } else {
+        match value {
+            Some(value) => if value.len() > XATTR_MAX {
+                Err(Error::TooBig)
+            } else {
+                Ok(t.insert(ino, Node { xattrs: t[ino].xattrs.insert(name, value), owner: by, ..t[ino] }))
+            },
+            None => if !t[ino].xattrs.contains_key(name) {
+                Err(Error::NoXattr)
+            } else {
+                Ok(t.insert(ino, Node { xattrs: t[ino].xattrs.remove(name), owner: by, ..t[ino] }))
+            },
+        }
+    }
+}
+
 pub open spec fn reap(t: Tree, ino: Ino) -> Result<Tree, Error> {
     if !t.contains_key(ino) {
         Err(Error::NotFound)
@@ -297,6 +322,7 @@ pub open spec fn edit(t: Tree, by: Vol, e: SpecEdit) -> Result<Tree, Error> {
         Edit::Write { ino, off, data, mtime } => write(t, by, ino, off, data, mtime),
         Edit::Truncate { ino, len, mtime } => truncate(t, by, ino, len, mtime),
         Edit::SetMeta { ino, meta } => set_meta(t, by, ino, meta),
+        Edit::SetXattr { ino, name, value } => set_xattr(t, by, ino, name, value),
         Edit::Reap { ino } => reap(t, ino),
     }
 }

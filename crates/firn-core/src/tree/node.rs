@@ -1,5 +1,6 @@
 use super::file::File;
 use super::names::Names;
+use super::xattrs::Xattrs;
 use crate::disk::Extent;
 #[cfg(verus_keep_ghost)]
 use crate::model::{self, block_aligned, with_data, with_names, Entry, BLOCK, FILE_MAX};
@@ -18,6 +19,7 @@ pub struct Node {
     pub meta: Meta,
     pub links: Vec<Link<Vec<u8>>>,
     pub body: Body,
+    pub xattrs: Xattrs,
     pub owner: Vol,
 }
 
@@ -93,6 +95,7 @@ impl Node {
                 Body::File(file) => model::Body::File(file.bytes(body)),
                 Body::Dir(names) => model::Body::Dir(names@),
             },
+            xattrs: self.xattrs@,
         }
     }
 
@@ -153,7 +156,7 @@ impl Node {
             (Body::Dir(_), Body::Dir(_)) => true,
             _ => false,
         };
-        meta && link && body && self.owner == other.owner
+        meta && link && body && self.xattrs.same(&other.xattrs) && self.owner == other.owner
     }
 
     /// Whether some entry names the node.
@@ -421,6 +424,7 @@ impl Clone for Node {
                 Body::File(file) => Body::File(file.clone()),
                 Body::Dir(names) => Body::Dir(names.clone()),
             },
+            xattrs: self.xattrs.clone(),
         }
     }
 }

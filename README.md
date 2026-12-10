@@ -106,16 +106,17 @@ firnfs does not copy files and does not get slower with depth. overlayfs is fast
 
 ```
 $ cargo verus verify -p firn-core
-verification results:: 410 verified, 0 errors
+verification results:: 435 verified, 0 errors
 ```
 
-Some of what those 410 items say, in plain words:
+Some of what those 435 items say, in plain words:
 
 - If the machine stops at any instant during a commit, the next mount sees all of that commit's operations or none of them (`store/commit.rs`).
 - After any crash, recovery returns exactly the operations that were committed, in order (`store/recover.rs`).
 - A sealed volume never changes. A file that a fork has not written to is byte for byte the file in the volume it came from (`model/lineage.rs`).
 - A write at any offset and length leaves the file as `pwrite` would. The same holds for `ftruncate` (`store/posix.rs`).
 - No rename can make a directory its own ancestor (`model/acyclic.rs`).
+- A set-uid file's bytes cannot be changed by a caller who lacks the privilege to keep the bit, and no write changes a file's mode or owner (`model/privilege.rs`).
 - A write never touches a block that any file, in any volume, still refers to (`store/image.rs`).
 
 The reference for what a filesystem should do is a model of about 1,600 lines in `crates/firn-core/src/model`. It is the part to read if you want to judge the proofs.
@@ -152,6 +153,7 @@ firnfs is young. It passes its tests and the workloads above, and nobody has run
 - One lock orders all changes across all volumes, and `fsync` on any file commits everything pending. A busy fork slows the others.
 - There is one copy of the metadata. An unreadable sector in the log can lose every volume.
 - No access times and no POSIX ACLs.
+- An unprivileged write to a set-uid or set-gid file fails with `ETXTBSY`, where Linux would drop the bits and write. Remove the bits first, or replace the file.
 
 Sharing one page cache between forks is something the kernel was not designed for, and it has side effects:
 

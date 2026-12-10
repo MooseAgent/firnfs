@@ -13,6 +13,8 @@ What firnfs does differently from other Linux filesystems, and what it cannot do
 
 - With page sharing on, a descriptor opened before a file's first change in its fork keeps reading the file the fork inherited, and a change through a read-only descriptor to such a file fails with `ESTALE`. See [Sharing between forks](design.md#sharing-between-forks). `--unshared` has neither.
 - Inode numbers are per volume. Two volumes show the same number for a file one was forked with, on one device number. Tools that walk several volumes at once and match files by device and inode will take a file and its fork's changed copy for one file.
+- A write or truncation of a set-uid or set-gid file by a caller without `CAP_FSETID` fails with `ETXTBSY`. Linux would clear the bits and go on. See [Set-id files](design.md#set-id-files).
+- A file created with set-id bits in its mode starts without them. Set them with `chmod` once the content is written.
 - No rename or hard link from one volume to another. Both fail with `EXDEV`.
 - No access time. `atime` is reported as `mtime`.
 - No POSIX ACLs. The two ACL attribute names are refused, because an ACL would be stored and not enforced. Other extended attributes are stored. A value is at most 64 KiB, and a node's names at most 64 KiB together.

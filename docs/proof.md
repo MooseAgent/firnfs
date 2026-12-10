@@ -4,7 +4,7 @@
 
 ```
 $ cargo verus verify -p firn-core
-verification results:: 410 verified, 0 errors
+verification results:: 435 verified, 0 errors
 ```
 
 The crate contains no `assume` and no `admit`. What it does take on trust is listed under [Assumptions](#assumptions).
@@ -25,6 +25,17 @@ A sealed volume never changes. A file that a fork inherited and has not changed 
 - No edit closes a loop of parent links. A ranking exists in which every linked directory sits one above its parent, and each edit keeps one (`model/acyclic.rs`). Removing the ancestor check from `rename` makes this proof fail.
 - Every set of volumes a history can build is sound (`model/lineage.rs`): each tree is well-formed, each volume but the first was forked from a sealed one, and a sealed volume stays as it is for as long as it exists.
 - An inherited file is its owner's file. Each node records its owner, the volume that last changed it, and a fork inherits nodes with their owners. A node equals the node its owner has at that inode, and an owner other than the volume itself is sealed (`owner_has_it`). So two volumes that hold a file with the same owner hold the same file, and nothing can change it. The mount relies on this to let forks share cached pages.
+
+### Set-id files
+
+A set-uid or set-gid file runs with its owner's or its group's identity, so its bytes and its bits have to change together or not at all (`model/privilege.rs`).
+
+- Only `SetMeta` changes a node's mode, owner or group. No write, truncate, link or rename does (`only_set_meta_resets`).
+- Only `Write` and `Truncate` change a file's bytes (`only_writes_rewrite`).
+- A new owner or group leaves a file without set-id bits (`new_owner_is_plain`), and a new file starts without them whatever mode it was created with (`born_plain`).
+- `Store::pwrite` and `Store::ptruncate` refuse a caller who may not keep set-id bits when the file has them, and change nothing (`set_id_bytes_are_kept`, and the two functions' contracts).
+
+Together: the bytes under a set-id bit change only at the hands of a caller the kernel trusts to keep it, and the mode the kernel was last told is the mode the file has.
 
 ### The code against the model
 
@@ -60,6 +71,11 @@ A sealed volume never changes. A file that a fork inherited and has not changed 
 - `disk/file.rs` implements that model over a file. It has no proof.
 - BLAKE3, in two ways (`hash.rs`). The `blake3` crate computes it, with no proof. And the proof assumes that two different inputs never have the same digest. That is false as mathematics and is the standard cryptographic assumption: nobody can find such a pair.
 - The specifications `vstd` assumes of the Rust standard library, and three of our own for `Arc` (`tree/arc.rs`): a value reached through a shared pointer is the value put there, whether it is borrowed in place, copied out, or found to be the same allocation.
+- The kernel's handling of set-id files, read from its source and tested in `crates/firnfs/tests/mount.rs`:
+  - exec reads a file's mode from the kernel's cached inode, after it has shut writers out, and reads capabilities from the server each time.
+  - A write or a truncation carries a flag when its caller lacks `CAP_FSETID`.
+  - The kernel takes a file's attributes from the reply to `SETATTR`, which is the only request that changes mode or owner.
+  - The kernel removes a file's capabilities itself before a write, a truncation or a change of owner.
 - The kernel retries by path after `ESTALE`. The first write through a fork depends on it. See [Sharing between forks](design.md#sharing-between-forks).
 
 ## Not covered
@@ -76,5 +92,5 @@ Properties with no proof:
 - Linearizability. One reader-writer lock orders everything: changes run alone, reads share. The lock and that split are trusted.
 - Progress and timing. The model lets any mutation fail with `ENOSPC`.
 - That the mount shares a file between forks only when the core says it may. The theorem is proved. The code that keys the kernel's inodes by owner is in the shell.
-- That a write, a truncate or a new owner takes away a file's capabilities and set-id bits. The kernel leaves that to the server (`FUSE_HANDLE_KILLPRIV_V2`), and the shell does it.
+- That the shell passes the kernel's flag on unchanged, and replies to `SETATTR` with the attributes the core now holds. Both are a line each in `crates/firnfs/src/fuse.rs`.
 - Detection of damage that is not a crash. The model has no bit rot. In practice the digests catch damage to a head, to the log, and to the hashed data of the newest commit. Damage to the newest commit looks like a crash that tore it, so recovery falls back to the commit before it. Damage to anything older in the log is reported. Data blocks of older commits are not checked.

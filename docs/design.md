@@ -100,6 +100,26 @@ FUSE passthrough to a backing file shares the backing file's cache, but the kern
 
 Extent maps for passthrough (FUSE 7.47) would share at block granularity with an inode per fork, which is the better answer. So far they work on DAX devices only.
 
+## Set-id files
+
+A set-uid file lends its owner's identity to whoever runs it. That is the owner's statement about those bytes, so it must not outlive a change to them that the owner did not make.
+
+On a filesystem in the kernel there is one copy of the mode. A write by an unprivileged caller clears the set-id bits in that copy before the data lands, and exec reads the same copy.
+
+Under FUSE there are two copies: the server's, and the inode the kernel caches. exec reads the kernel's. If the server cleared the bits during a write, the kernel would not hear of it: a write's reply carries no attributes. The kernel would go on running the changed bytes with the old bits until its copy expired.
+
+So firnfs never changes a mode in a write. The rules, all in `model/privilege.rs`:
+
+- Only a `SETATTR` changes mode, owner or group, and its reply tells the kernel the result. The kernel's copy is therefore never stale, and firnfs can let it live for an hour.
+- A write or truncation by a caller who lacks `CAP_FSETID` to a file with set-id bits is refused with `ETXTBSY`. The kernel marks such requests. A caller with the capability writes as usual and the bits stay, as on any Linux filesystem.
+- A change of owner or group clears the bits in the same operation.
+- A file is created without set-id bits, whatever mode was asked for. It has no bytes yet to vouch for. Tools set the mode after writing the content, so they lose nothing: `tar`, `cp -a`, `install` and Python's `shutil.copy2` were checked here, as root and as an ordinary user.
+- Capabilities need no rule here. The kernel reads them from the server at each exec and removes them itself before a write.
+
+This costs one test of the mode on a marked write, and no extra requests. What it gives up is Linux's behaviour for one case: an unprivileged write to a set-id file is an error, where Linux would write and drop the bits.
+
+A setgid directory passes its group to what is created in it, and the bit to directories created in it.
+
 ## Hardware assumed
 
 Three kinds of device, by what a durable write costs. The figures are from published measurements and vendor data, not ours, except the last row.

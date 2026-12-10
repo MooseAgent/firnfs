@@ -117,8 +117,13 @@ fn init(dev: RawFd, header: &InHeader, body: &[u8], options: Options) -> io::Res
         return Err(io::Error::other("kernel FUSE protocol is older than 7.36"));
     };
     let offered = asked.flags as u64 | (asked.flags2 as u64) << 32;
-    let mut wanted =
-        ASYNC_READ | BIG_WRITES | MAX_PAGES | CACHE_SYMLINKS | INIT_EXT | OVER_IO_URING;
+    let mut wanted = ASYNC_READ
+        | BIG_WRITES
+        | MAX_PAGES
+        | CACHE_SYMLINKS
+        | HANDLE_KILLPRIV_V2
+        | INIT_EXT
+        | OVER_IO_URING;
     if options.writeback_cache {
         wanted |= WRITEBACK_CACHE;
     }

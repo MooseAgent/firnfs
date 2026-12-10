@@ -4,13 +4,14 @@ use crate::attr::{attr, errno, file_type, nanos, now, top_attr, PERM_MASK, SPECI
 use crate::control;
 use crate::engine::{link, Engine, State};
 use crate::handles::Key;
-use firn_core::model::{Edit, Error, Ino, Meta, Vol, BLOCK, NAME_MAX, ROOT};
+use firn_core::model::{Edit, Error, Ino, Meta, Vol, BLOCK, NAME_MAX, ROOT, XATTR_MAX};
 use firn_core::store::StoreError;
-use firn_core::tree::Body;
+use firn_core::tree::{Body, Xattrs};
 use firn_fuse::abi::ROOT_ID;
 use firn_fuse::abi::{
     AttrOut, EntryOut, GetxattrIn, InHeader, IoctlOut, OpenOut, SetattrIn, StatfsOut, WriteOut,
-    FATTR_GID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE,
+    FATTR_GID, FATTR_KILL_SUIDGID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID,
+    FOPEN_KEEP_CACHE, WRITE_KILL_SUIDGID,
 };
 use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
 use std::collections::HashMap;
@@ -39,6 +40,24 @@ pub struct Mount {
     /// from a thread of its own: the kernel may make the sender wait for
     /// the very request that found the name stale.
     stale: OnceLock<Mutex<Sender<(u64, Vec<u8>)>>>,
+}
+
+/// The longest list of attribute names the kernel takes.
+const XATTR_LIST_MAX: usize = 1 << 16;
+
+/// Answers a request for an attribute or for the list of names: with
+/// `size` zero by how long the answer is, otherwise by the answer, if
+/// `size` has room for it.
+fn sized(out: &mut Out, size: u32, answer: &[u8]) -> Result<(), Errno> {
+    let len = answer.len() as u32;
+    match size {
+        0 => out.put(&GetxattrIn {
+            size: len,
+            padding: 0,
+        }),
+        size if size < len => Err(libc::ERANGE),
+        _ => out.bytes(answer),
+    }
 }
 
 fn checked(name: &[u8]) -> Result<&[u8], Errno> {
@@ -352,6 +371,9 @@ impl Mount {
         let mut state = self.engine.lock();
         self.changeable(&state, header, key)?;
         let (vol, ino) = within(key)?;
+        if has(FATTR_SIZE | FATTR_UID | FATTR_GID) {
+            (state.unprivilege(vol, ino, has(FATTR_KILL_SUIDGID))).map_err(errno)?;
+        }
         if has(FATTR_SIZE) {
             state.truncate(vol, ino, set.size, now()).map_err(errno)?;
         }
@@ -374,6 +396,58 @@ impl Mount {
             state.edit(vol, set).map_err(errno)?;
         }
         attr_out(&state, key)
+    }
+
+    /// The extended attributes of the node `id` names. The directory of
+    /// volumes has none.
+    fn xattrs<'a>(&self, state: &'a State, id: u64) -> Result<Option<&'a Xattrs>, Errno> {
+        let Key::Node { vol, ino } = self.key(id)? else {
+            return Ok(None);
+        };
+        let node = state.node(vol, ino).ok_or(libc::ENOENT)?;
+        Ok(Some(&node.xattrs))
+    }
+
+    /// Sets an extended attribute, or with no `value` removes it.
+    fn setxattr(
+        &self,
+        header: &InHeader,
+        flags: u32,
+        name: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<(), Errno> {
+        // Access control lists would be stored and not enforced.
+        if name.starts_with(b"system.posix_acl_") {
+            return Err(libc::EOPNOTSUPP);
+        }
+        if name.len() > NAME_MAX {
+            return Err(libc::ERANGE);
+        }
+        if value.is_some_and(|value| value.len() > XATTR_MAX) {
+            return Err(libc::E2BIG);
+        }
+        let key = self.key(header.nodeid)?;
+        let mut state = self.engine.lock();
+        self.changeable(&state, header, key)?;
+        let (vol, ino) = within(key)?;
+        let xattrs = &state.node(vol, ino).ok_or(libc::ENOENT)?.xattrs;
+        let had = xattrs.get(name).is_some();
+        match flags as i32 {
+            libc::XATTR_CREATE if had => return Err(libc::EEXIST),
+            libc::XATTR_REPLACE if !had => return Err(libc::ENODATA),
+            _ => {}
+        }
+        // The kernel takes no list of names longer than this.
+        let listed: usize = xattrs.iter().map(|(name, _)| name.len() + 1).sum();
+        if value.is_some() && !had && listed + name.len() + 1 > XATTR_LIST_MAX {
+            return Err(libc::ENOSPC);
+        }
+        let set = Edit::SetXattr {
+            ino,
+            name: name.to_vec(),
+            value: value.map(<[u8]>::to_vec),
+        };
+        state.edit(vol, set).map_err(errno)
     }
 
     fn list(&self, key: Key) -> Result<Arc<[Listed]>, Errno> {
@@ -590,6 +664,8 @@ impl Serve for Mount {
             Op::Write { args, data } => {
                 let (vol, ino) = within(self.key(id)?)?;
                 let mut state = self.engine.lock();
+                let ids = args.io_flags & WRITE_KILL_SUIDGID != 0;
+                state.unprivilege(vol, ino, ids).map_err(errno)?;
                 (state.write(vol, ino, args.offset, data, now())).map_err(errno)?;
                 out.put(&WriteOut {
                     size: data.len() as u32,
@@ -597,11 +673,21 @@ impl Serve for Mount {
                 })
             }
             Op::Statfs => out.put(&self.statfs()),
-            // No node has extended attributes yet. Saying so plainly lets
-            // tools that list them before copying a file carry on.
-            Op::Getxattr => Err(libc::ENODATA),
-            Op::Listxattr { size: 0 } => out.put(&GetxattrIn::default()),
-            Op::Listxattr { .. } => Ok(()),
+            Op::Setxattr { flags, name, value } => self.setxattr(header, flags, name, Some(value)),
+            Op::Removexattr { name } => self.setxattr(header, 0, name, None),
+            Op::Getxattr { size, name } => {
+                let state = self.engine.view();
+                let found = self.xattrs(&state, id)?.and_then(|xattrs| xattrs.get(name));
+                sized(out, size, found.ok_or(libc::ENODATA)?)
+            }
+            Op::Listxattr { size } => {
+                let state = self.engine.view();
+                let names = (self.xattrs(&state, id)?.into_iter())
+                    .flat_map(Xattrs::iter)
+                    .flat_map(|(name, _)| [name, &[0]])
+                    .flatten();
+                sized(out, size, &names.copied().collect::<Vec<u8>>())
+            }
             Op::Fsync | Op::Fsyncdir => self.engine.fsync().map_err(errno),
             Op::Opendir => {
                 let fh = self.next_handle.fetch_add(1, Ordering::Relaxed);

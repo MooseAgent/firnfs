@@ -45,8 +45,10 @@ pub const WRITE: u32 = 16;
 pub const STATFS: u32 = 17;
 pub const RELEASE: u32 = 18;
 pub const FSYNC: u32 = 20;
+pub const SETXATTR: u32 = 21;
 pub const GETXATTR: u32 = 22;
 pub const LISTXATTR: u32 = 23;
+pub const REMOVEXATTR: u32 = 24;
 pub const INIT: u32 = 26;
 pub const OPENDIR: u32 = 27;
 pub const READDIR: u32 = 28;
@@ -63,6 +65,7 @@ pub const BIG_WRITES: u64 = 1 << 5;
 pub const WRITEBACK_CACHE: u64 = 1 << 16;
 pub const MAX_PAGES: u64 = 1 << 22;
 pub const CACHE_SYMLINKS: u64 = 1 << 23;
+pub const HANDLE_KILLPRIV_V2: u64 = 1 << 28;
 pub const INIT_EXT: u64 = 1 << 30;
 pub const OVER_IO_URING: u64 = 1 << 41;
 
@@ -74,6 +77,9 @@ pub const FATTR_GID: u32 = 1 << 2;
 pub const FATTR_SIZE: u32 = 1 << 3;
 pub const FATTR_MTIME: u32 = 1 << 5;
 pub const FATTR_MTIME_NOW: u32 = 1 << 8;
+pub const FATTR_KILL_SUIDGID: u32 = 1 << 11;
+
+pub const WRITE_KILL_SUIDGID: u32 = 1 << 2;
 
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
 
@@ -186,7 +192,8 @@ pod!(NotifyInvalEntryOut (16) {
 });
 
 pod!(
-    /// Also the layout of `fuse_getxattr_out`.
+    /// Also the layout of `fuse_getxattr_out`, and of `fuse_setxattr_in`
+    /// with `padding` as its flags.
     GetxattrIn (8) {
     size: u32,
     padding: u32,
@@ -231,7 +238,8 @@ pod!(ReleaseIn (24) {
 });
 
 pod!(
-    /// Also the layout of `fuse_write_in`.
+    /// Also the layout of `fuse_write_in`, with `io_flags` as its
+    /// `write_flags`.
     ReadIn (40) {
     fh: u64,
     offset: u64,

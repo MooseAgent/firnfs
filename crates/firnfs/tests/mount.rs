@@ -4,11 +4,12 @@
 //!
 //! Skipped where FUSE is unavailable.
 
+use std::ffi::CString;
 use std::fs::{self, File, Permissions};
-use std::io::ErrorKind;
-use std::io::Write;
+use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{symlink, FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{chown, symlink, FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -528,4 +529,215 @@ fn concurrent_first_writes_stay_in_their_forks() {
     bench.unmount();
     bench.mount();
     check(&bench);
+}
+
+fn c_str(bytes: &[u8]) -> CString {
+    CString::new(bytes).unwrap()
+}
+
+fn set_xattr(path: &Path, name: &str, value: &[u8], flags: i32) -> io::Result<()> {
+    let (path, name) = (c_str(path.as_os_str().as_bytes()), c_str(name.as_bytes()));
+    // SAFETY: both strings end in a zero byte and `value` is as long as stated.
+    let done = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            flags,
+        )
+    };
+    (done == 0)
+        .then_some(())
+        .ok_or_else(io::Error::last_os_error)
+}
+
+fn remove_xattr(path: &Path, name: &str) -> io::Result<()> {
+    let (path, name) = (c_str(path.as_os_str().as_bytes()), c_str(name.as_bytes()));
+    // SAFETY: both strings end in a zero byte.
+    let done = unsafe { libc::removexattr(path.as_ptr(), name.as_ptr()) };
+    (done == 0)
+        .then_some(())
+        .ok_or_else(io::Error::last_os_error)
+}
+
+fn xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let (path, name) = (c_str(path.as_os_str().as_bytes()), c_str(name.as_bytes()));
+    let mut value = vec![0u8; 1 << 16];
+    // SAFETY: both strings end in a zero byte and `value` is as long as stated.
+    let len = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    value.truncate(usize::try_from(len).ok()?);
+    Some(value)
+}
+
+fn xattr_names(path: &Path) -> Vec<String> {
+    let path = c_str(path.as_os_str().as_bytes());
+    let mut list = vec![0u8; 1 << 16];
+    // SAFETY: the string ends in a zero byte and `list` is as long as stated.
+    let len = unsafe { libc::listxattr(path.as_ptr(), list.as_mut_ptr().cast(), list.len()) };
+    list.truncate(usize::try_from(len).unwrap());
+    let mut names: Vec<String> = list
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn errno(done: io::Result<()>) -> Option<i32> {
+    done.err().and_then(|e| e.raw_os_error())
+}
+
+#[test]
+fn extended_attributes_follow_their_file() {
+    extended_attributes("xattr", &[]);
+}
+
+#[test]
+fn unshared_extended_attributes_follow_their_file() {
+    extended_attributes("xattr-unshared", &["--unshared"]);
+}
+
+fn extended_attributes(name: &str, options: &'static [&'static str]) {
+    let Some(mut bench) = Bench::new(name) else {
+        return;
+    };
+    bench.options = options;
+    bench.mount();
+    let (file, dir) = (bench.mnt().join("f"), bench.mnt().join("d"));
+    fs::write(&file, "data").unwrap();
+    fs::create_dir(&dir).unwrap();
+    let big = vec![7u8; 1 << 16];
+
+    set_xattr(&file, "user.a", b"1", 0).unwrap();
+    set_xattr(&file, "user.big", &big, libc::XATTR_CREATE).unwrap();
+    set_xattr(&dir, "user.b", b"2", 0).unwrap();
+    assert_eq!(
+        errno(set_xattr(&file, "user.a", b"x", libc::XATTR_CREATE)),
+        Some(libc::EEXIST)
+    );
+    assert_eq!(
+        errno(set_xattr(&file, "user.no", b"x", libc::XATTR_REPLACE)),
+        Some(libc::ENODATA)
+    );
+    assert_eq!(errno(remove_xattr(&file, "user.no")), Some(libc::ENODATA));
+    assert!(set_xattr(&file, "system.posix_acl_access", b"x", 0).is_err());
+    set_xattr(&file, "user.a", b"one", libc::XATTR_REPLACE).unwrap();
+    set_xattr(&file, "user.gone", b"", 0).unwrap();
+    assert_eq!(xattr(&file, "user.gone").unwrap(), b"");
+    remove_xattr(&file, "user.gone").unwrap();
+
+    bench.seal(1);
+    let fork = bench.fork(1);
+    let (forked, forked_dir) = (bench.vol(fork).join("f"), bench.vol(fork).join("d"));
+    assert_eq!(
+        errno(set_xattr(&file, "user.a", b"x", 0)),
+        Some(libc::EROFS)
+    );
+    assert_eq!(xattr(&forked, "user.a").unwrap(), b"one");
+    set_xattr(&forked, "user.a", b"forked", 0).unwrap();
+    set_xattr(&forked, "user.new", b"3", 0).unwrap();
+    remove_xattr(&forked_dir, "user.b").unwrap();
+    fs::write(bench.vol(fork).join("g"), "g").unwrap();
+    set_xattr(&bench.vol(fork).join("g"), "user.g", b"4", 0).unwrap();
+
+    let check = |bench: &Bench| {
+        assert_eq!(xattr_names(&file), ["user.a", "user.big"]);
+        assert_eq!(xattr(&file, "user.a").unwrap(), b"one");
+        assert_eq!(xattr(&file, "user.big").unwrap(), big);
+        assert_eq!(xattr(&file, "user.no"), None);
+        assert_eq!(xattr(&dir, "user.b").unwrap(), b"2");
+        assert_eq!(xattr_names(&forked), ["user.a", "user.big", "user.new"]);
+        assert_eq!(xattr(&forked, "user.a").unwrap(), b"forked");
+        assert_eq!(xattr(&forked, "user.big").unwrap(), big);
+        assert_eq!(fs::read(&forked).unwrap(), b"data");
+        assert!(xattr_names(&forked_dir).is_empty());
+        assert_eq!(xattr(&bench.vol(fork).join("g"), "user.g").unwrap(), b"4");
+        assert!(xattr_names(&bench.top()).is_empty());
+    };
+    check(&bench);
+    bench.unmount();
+    bench.mount();
+    check(&bench);
+}
+
+/// A write, a truncate or a new owner takes a file's capabilities, and
+/// from anyone but a privileged writer its set-id bits. The kernel leaves
+/// that to the server.
+#[test]
+fn changes_take_privileges_from_a_file() {
+    let Some(mut bench) = Bench::new("privs") else {
+        return;
+    };
+    bench.mount();
+    // SAFETY: no arguments, cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    let file = bench.mnt().join("tool");
+    let set_id = |file: &Path| {
+        fs::set_permissions(file, Permissions::from_mode(0o6755)).unwrap();
+        assert_eq!(fs::metadata(file).unwrap().mode() & 0o7777, 0o6755);
+    };
+    let mode = |file: &Path| fs::metadata(file).unwrap().mode() & 0o7777;
+    fs::write(&file, "v1").unwrap();
+    set_id(&file);
+    if root {
+        // Version 2 capabilities, none set.
+        let caps = [0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let grant = |file: &Path| set_xattr(file, "security.capability", &caps, 0).unwrap();
+        let granted = |file: &Path| xattr(file, "security.capability").is_some();
+        grant(&file);
+        assert!(granted(&file));
+        File::options()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b"+")
+            .unwrap();
+        assert!(!granted(&file), "a write keeps capabilities");
+        assert_eq!(mode(&file), 0o6755, "a privileged write takes set-id bits");
+        grant(&file);
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(1)
+            .unwrap();
+        assert!(!granted(&file), "a truncate keeps capabilities");
+        grant(&file);
+        chown(&file, Some(1), Some(1)).unwrap();
+        assert!(!granted(&file), "a new owner keeps capabilities");
+        assert_eq!(mode(&file), 0o755, "a new owner keeps set-id bits");
+    } else {
+        File::options()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b"+")
+            .unwrap();
+        assert_eq!(mode(&file), 0o755, "a write keeps set-id bits");
+        set_id(&file);
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(1)
+            .unwrap();
+        assert_eq!(mode(&file), 0o755, "a truncate keeps set-id bits");
+    }
+    let dir = bench.mnt().join("dir");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, Permissions::from_mode(0o2775)).unwrap();
+    fs::write(dir.join("inside"), "x").unwrap();
+    assert_eq!(mode(&dir), 0o2775);
+    bench.unmount();
+    bench.mount();
+    assert_eq!(mode(&file), 0o755);
 }

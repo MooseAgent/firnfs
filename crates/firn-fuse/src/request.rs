@@ -58,10 +58,22 @@ pub enum Op<'a> {
         data: &'a [u8],
     },
     Statfs,
-    Getxattr,
-    /// `size` zero asks how long the list is. Anything else asks for it.
+    Setxattr {
+        flags: u32,
+        name: &'a [u8],
+        value: &'a [u8],
+    },
+    /// `size` zero asks how long the answer is. Anything else asks for it
+    /// and is the room it has.
+    Getxattr {
+        size: u32,
+        name: &'a [u8],
+    },
     Listxattr {
         size: u32,
+    },
+    Removexattr {
+        name: &'a [u8],
     },
     Fsync,
     Opendir,
@@ -113,7 +125,7 @@ pub fn fixed_len(opcode: u32) -> usize {
         RENAME => size_of::<RenameIn>(),
         RENAME2 => size_of::<Rename2In>(),
         READ | WRITE | READDIR => size_of::<ReadIn>(),
-        GETXATTR | LISTXATTR => size_of::<GetxattrIn>(),
+        SETXATTR | GETXATTR | LISTXATTR => size_of::<GetxattrIn>(),
         LINK => size_of::<LinkIn>(),
         OPEN | OPENDIR => size_of::<OpenIn>(),
         RELEASE | RELEASEDIR => size_of::<ReleaseIn>(),
@@ -193,7 +205,22 @@ pub fn decode<'a>(opcode: u32, fixed: &[u8], rest: &'a [u8]) -> Option<Op<'a>> {
             }
         }
         STATFS => Op::Statfs,
-        GETXATTR => Op::Getxattr,
+        SETXATTR => {
+            let args: GetxattrIn = read(fixed)?;
+            let (name, rest) = name(rest)?;
+            Op::Setxattr {
+                flags: args.padding,
+                name,
+                value: rest.get(..args.size as usize)?,
+            }
+        }
+        GETXATTR => Op::Getxattr {
+            size: read::<GetxattrIn>(fixed)?.size,
+            name: name(rest)?.0,
+        },
+        REMOVEXATTR => Op::Removexattr {
+            name: name(rest)?.0,
+        },
         LISTXATTR => Op::Listxattr {
             size: read::<GetxattrIn>(fixed)?.size,
         },

@@ -4,7 +4,7 @@
 
 use crate::handles::{Handles, Key};
 use firn_core::disk::FileDisk;
-use firn_core::model::{Edit, Ino, Link, Op, Vol, ROOT};
+use firn_core::model::{Edit, Ino, Link, Meta, Op, Vol, ROOT};
 use firn_core::store::{Store, StoreError};
 use firn_core::stored::StoredEdit;
 use firn_core::tree::{Body, Node, Volume};
@@ -66,6 +66,9 @@ impl Default for Tuning {
 
 /// A log below this size is not worth compacting.
 const SMALL_LOG: u64 = 1 << 20;
+
+/// The attribute that holds a file's capabilities.
+const CAPABILITY: &[u8] = b"security.capability";
 
 impl Engine {
     pub fn open(
@@ -274,6 +277,41 @@ impl State {
             return Ok(());
         }
         self.retrying(|state| state.store.pwrite(vol, ino, off, data, mtime))
+    }
+
+    /// What a write, a truncate or a new owner takes from a file: its
+    /// capabilities, and with `ids` the bits that lend it its owner's or
+    /// group's identity. The kernel leaves this to the server.
+    pub fn unprivilege(&mut self, vol: Vol, ino: Ino, ids: bool) -> Result<(), StoreError> {
+        let Some(node) = self.node(vol, ino) else {
+            return Ok(());
+        };
+        let meta = node.meta;
+        if meta.mode & libc::S_IFMT != libc::S_IFREG {
+            return Ok(());
+        }
+        let capable = node.xattrs.get(CAPABILITY).is_some();
+        let group = match meta.mode & libc::S_IXGRP {
+            0 => 0,
+            _ => libc::S_ISGID,
+        };
+        let plain = match ids {
+            true => meta.mode & !(libc::S_ISUID | group),
+            false => meta.mode,
+        };
+        if capable {
+            let name = CAPABILITY.to_vec();
+            let value = None;
+            self.edit(vol, Edit::SetXattr { ino, name, value })?;
+        }
+        if plain != meta.mode {
+            let meta = Meta {
+                mode: plain,
+                ..meta
+            };
+            self.edit(vol, Edit::SetMeta { ino, meta })?;
+        }
+        Ok(())
     }
 
     pub fn truncate(&mut self, vol: Vol, ino: Ino, len: u64, mtime: u64) -> Result<(), StoreError> {

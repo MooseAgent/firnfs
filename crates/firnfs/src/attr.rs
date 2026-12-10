@@ -101,6 +101,7 @@ pub fn errno(error: StoreError) -> Errno {
         StoreError::Fs(Error::TooBig) => libc::EFBIG,
         StoreError::Fs(Error::ReadOnly) => libc::EROFS,
         StoreError::Fs(Error::Busy) => libc::EBUSY,
+        StoreError::Fs(Error::NoXattr) => libc::ENODATA,
         StoreError::NoSpace => libc::ENOSPC,
         StoreError::Io
         | StoreError::Corrupt

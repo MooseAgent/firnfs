@@ -171,10 +171,12 @@ fn step(rng: &mut Rng, root: &Path) -> String {
     let bytes: Vec<u8> = (0..rng.below(5000)).map(|_| rng.next() as u8).collect();
     let offset = rng.below(8000);
     let key = format!("user.k{}", rng.below(2));
+    // A mode keeps its owner's bits: the run must still read every node
+    // when it is not root.
     let outcome = match rng.below(13) {
         12 => remove_xattr(&a, &key),
         11 => set_xattr(&a, &key, &bytes[..bytes.len().min(40)], 0),
-        10 => fs::set_permissions(&a, Permissions::from_mode(0o600 | rng.below(0o200) as u32)),
+        10 => fs::set_permissions(&a, Permissions::from_mode(0o700 | rng.below(0o100) as u32)),
         9 => fs::hard_link(&a, &b),
         0 => fs::create_dir(&a),
         1 => File::create(&a).and_then(|mut file| file.write_all(&bytes)),

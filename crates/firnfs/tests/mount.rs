@@ -170,7 +170,11 @@ fn step(rng: &mut Rng, root: &Path) -> String {
     let (a, b) = (path(), path());
     let bytes: Vec<u8> = (0..rng.below(5000)).map(|_| rng.next() as u8).collect();
     let offset = rng.below(8000);
-    let outcome = match rng.below(10) {
+    let key = format!("user.k{}", rng.below(2));
+    let outcome = match rng.below(13) {
+        12 => remove_xattr(&a, &key),
+        11 => set_xattr(&a, &key, &bytes[..bytes.len().min(40)], 0),
+        10 => fs::set_permissions(&a, Permissions::from_mode(0o600 | rng.below(0o200) as u32)),
         9 => fs::hard_link(&a, &b),
         0 => fs::create_dir(&a),
         1 => File::create(&a).and_then(|mut file| file.write_all(&bytes)),
@@ -206,12 +210,20 @@ fn snapshot(root: &Path) -> Vec<(PathBuf, String)> {
                 // Link counts of directories are not compared.
                 out.push((
                     path.strip_prefix(root).unwrap().to_path_buf(),
-                    format!("{:o} dir", meta.mode()),
+                    format!("{:o} dir {:?}", meta.mode(), xattr_names(&path)),
                 ));
                 walk(root, &path, out);
                 continue;
             } else {
                 format!("{:?}", fs::read(&path).unwrap())
+            };
+            let named = |path: &Path| -> Vec<_> {
+                let value = |name: String| (xattr(path, &name), name);
+                xattr_names(path).into_iter().map(value).collect()
+            };
+            let content = match meta.is_symlink() {
+                true => content,
+                false => format!("{content} {:?}", named(&path)),
             };
             out.push((
                 path.strip_prefix(root).unwrap().to_path_buf(),

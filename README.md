@@ -96,7 +96,8 @@ What this costs:
 
 - The server has to answer `open`, which it otherwise leaves to the kernel. That is one more round trip per open and one for the close. `--unshared` turns sharing off and gets them back. See [Performance](#performance).
 - A descriptor opened before a file's first change in its fork keeps reading the shared file. A file's first change behaves like a replacement by rename, with the inode number kept. overlayfs has the same property for memory maps, and had it for reads until Linux 4.19. Every later open sees the fork's file, and so does every other name of it: the kernel is told to drop them.
-- A change through a descriptor that was opened read-only, such as `fchmod`, fails with `ESTALE` on a file its fork has not changed. The kernel retries by path only.
+- A change through a descriptor that was opened read-only, such as `fchmod`, fails with `ESTALE` on a file its fork has not changed. The kernel retries by path only. The same goes for a path through `/proc/self/fd` to a descriptor opened with `O_PATH`, which is how systemd changes modes and owners. Changes to directories and to files the fork has already changed are not affected.
+- Two forks that lock an inherited file through read-only descriptors lock one kernel inode, and so each other. A lock taken through a descriptor opened for writing is the fork's own.
 - The server must run in a PID namespace that can see the callers, or it cannot match the two requests and the first write to a shared file fails.
 
 Other designs were considered. FUSE passthrough to a backing file shares the backing file's cache, but the kernel ties an inode to one backing file while it is open, so a writer cannot switch it under a reader. Extent maps for passthrough (FUSE 7.47) would share at block granularity with per-fork inodes, which is the right answer, but they target DAX devices only so far.
@@ -303,6 +304,8 @@ A real tree. `cp -a /usr` of this machine, 7.1 GiB in 166,656 entries with hard 
 
 Every entry of the copy matched the ext4 copy in type, mode, owner, size, mtime, link count and the names it shares, symlink target, extended attributes and content, before and after the remount.
 
+Tools. Run by hand here, not in CI, on a volume and then on a fork of it after sealing, with and without sharing: `git` clone, commit, `fsck` and `gc`; `cargo` building and testing a crate with its target directory on the volume; Python importing modules written after their directory was first listed; SQLite in WAL mode with 2,000-row transactions and an integrity check; a shared writable mapping; `flock` and `lockf`; and `tar` of `/usr/share/doc` out and back with every entry compared. All passed, and the sealed volume was unchanged afterwards. The Python step fails on the code as it was before directories had an mtime that moves.
+
 Against overlayfs on ext4, which is what containers use today, nothing has been measured. What follows from the design: a lookup costs the same whatever the number of layers, and the first write to a large file copies one block map, not the file. Create and unlink will be slower, as they are against ext4.
 
 Over `/dev/fuse` a round trip costs about 28 microseconds on this VM when the server wakes on another core, and about 3 on the same core. Over io_uring the server always answers on the caller's core. The cross-core cost is probably higher in a VM than on bare metal, so expect a smaller gain there.
@@ -365,7 +368,7 @@ The aim is a filesystem you can put data you care about on, and the best one to 
 
 Before the format is fixed:
 
-1. Stored metadata. Today everything volumes changed has to fit in memory and in one log half, a mount replays the log, and a checkpoint rewrites it with operations waiting. A sealed volume never changes, so what it holds should be written once and never again: a checkpoint would then cost what open volumes changed. This changes the format more than anything else here and needs a design first.
+1. Stored metadata. Today everything volumes changed has to fit in memory and in one log half, a mount replays the log, and a checkpoint rewrites it with operations waiting. A sealed volume never changes, so what it holds should be written once and never again: a checkpoint would then cost what open volumes changed. The shape memory already has suggests the shape for the device: the node trie and the block-map chunks written as blocks that name their children by address and digest, a checkpoint that writes the paths that changed, and a mount that reads the root and loads the rest when asked. What has to be proved is that reading such a block gives the level it was written from. This changes the format more than anything else here and needs a design first.
 2. Access times, or a reasoned decision to stay without them. Hard links, extended attributes, device nodes and change times are in.
 3. A second copy of the metadata, or a reasoned decision against one. Today one unreadable sector in the log or under both heads loses every volume.
 4. Whether file data carries digests that are checked on read. They have to be per block and stored, at 32 bytes per 4 KiB.

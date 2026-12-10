@@ -1,5 +1,5 @@
 //! The store: its state, its invariant, and the operations that change the
-//! tree without committing.
+//! volumes without committing.
 
 #[cfg(verus_keep_ghost)]
 use super::crash::*;
@@ -454,7 +454,7 @@ impl<D: Disk> Store<D> {
     }
 
     /// Writes the start of `data` into one run of free blocks and returns
-    /// where it went. No operation refers to the run yet, so the tree and
+    /// where it went. No operation refers to the run yet, so the volumes and
     /// every history read as before.
     pub(super) fn place(&mut self, data: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (run: Result<
         Extent,

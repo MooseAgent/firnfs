@@ -344,7 +344,7 @@ fn edit(
 }
 
 /// A failed commit may already have written its head, so a crash may
-/// recover the tree it was committing.
+/// recover the state it was committing.
 fn io(e: StoreError) {
     assert!(matches!(e, StoreError::Io), "{e:?}");
 }
@@ -352,8 +352,8 @@ fn io(e: StoreError) {
 /// A commit in steps, as the shell does it, with operations running during
 /// each flush. A batch that leaves operations out takes a second round.
 ///
-/// `trail` holds the trees a crash may recover: the durable one, then the
-/// tree at each seal since. Its last entry is the tree at this call.
+/// `trail` holds the states a crash may recover: the durable one, then the
+/// state at each seal since. Its last entry is the state at this call.
 fn pipeline(
     rng: &mut Rng,
     store: &mut Store<SimDisk>,

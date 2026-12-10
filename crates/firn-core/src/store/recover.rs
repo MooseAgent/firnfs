@@ -445,7 +445,7 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// Rebuilds the tree from the newest head the device bears out. If
+    /// Rebuilds the volumes from the newest head the device bears out. If
     /// the other slot holds a head that is not older, a crash tore that
     /// head's batch, and the head is replaced so that nothing written
     /// later can make it pass.

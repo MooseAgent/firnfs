@@ -1,4 +1,4 @@
-//! Durability: an image of the tree, a log of operations that rebuilds it,
+//! Durability: an image of the volumes, a log of operations that rebuilds it,
 //! and the protocols that move the device forward.
 //!
 //! The body is two log halves followed by data blocks. One half holds the

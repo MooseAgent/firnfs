@@ -1,4 +1,4 @@
-//! Replacing the log with a shorter one that rebuilds the same tree.
+//! Replacing the log with a shorter one that rebuilds the same volumes.
 
 #[cfg(verus_keep_ghost)]
 use super::crash::*;
@@ -30,7 +30,7 @@ verus! {
 
 impl<D: Disk> Store<D> {
     /// Replays a planned history into a fresh image and checks that it
-    /// rebuilds the current tree. Returns the image, its encoded log, and
+    /// rebuilds the current volumes. Returns the image, its encoded log, and
     /// the history. Touches nothing.
     pub(super) fn rebuild(&self) -> (out: Result<(Image, Vec<u8>, Ghost<Seq<SpecStoredOp>>), StoreError>)
         requires
@@ -96,11 +96,11 @@ impl<D: Disk> Store<D> {
         Ok((image, log, Ghost(ops)))
     }
 
-    /// Replaces the log with a shorter one that rebuilds the same tree, and
+    /// Replaces the log with a shorter one that rebuilds the same volumes, and
     /// commits pending work with it. Blocks no longer referred to become
     /// free. `allowed` is the caller's crash contract: recovery must see
     /// the old durable history, or some history whose replay is the
-    /// current tree.
+    /// current volumes.
     ///
     /// On `NoSpace` or `BadPlan` nothing has changed.
     pub fn checkpoint_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<
@@ -263,7 +263,7 @@ impl<D: Disk> Store<D> {
     }
 
     /// Points a new head at a log that `park` wrote, and takes `image`,
-    /// the replay of that log, as the tree.
+    /// the replay of that log, as the volumes.
     pub(super) fn turn(
         &mut self,
         image: Image,

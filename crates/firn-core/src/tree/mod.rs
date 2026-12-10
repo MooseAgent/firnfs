@@ -1,4 +1,4 @@
-//! In-memory tree. Refines `model`.
+//! In-memory trees and the volumes that hold them. Refines `model`.
 
 mod file;
 mod fs;

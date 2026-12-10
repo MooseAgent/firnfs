@@ -463,3 +463,69 @@ fn hard_links_in_a_fork_stay_one_file() {
         libc::S_IFIFO
     );
 }
+
+/// Many threads make their first change to the same inherited files at
+/// once, some in a fork of their own and some sharing one. Each fork must
+/// end with exactly what was written through it, and the parent with what
+/// it was sealed with.
+#[test]
+fn concurrent_first_writes_stay_in_their_forks() {
+    let Some(mut bench) = Bench::new("race") else {
+        return;
+    };
+    bench.mount();
+    const FILES: usize = 40;
+    for n in 0..FILES {
+        fs::write(bench.mnt().join(format!("f{n}")), format!("base{n}")).unwrap();
+    }
+    bench.seal(1);
+    let forks: Vec<u64> = (0..4).map(|_| bench.fork(1)).collect();
+    // Two writers per fork, each taking every other file.
+    std::thread::scope(|scope| {
+        for (at, fork) in forks.iter().enumerate() {
+            for half in 0..2 {
+                let dir = bench.vol(*fork);
+                scope.spawn(move || {
+                    for n in (half..FILES).step_by(2) {
+                        let path = dir.join(format!("f{n}"));
+                        match (n + at) % 3 {
+                            0 => {
+                                let mut file = File::options().append(true).open(&path).unwrap();
+                                file.write_all(format!("+{at}").as_bytes()).unwrap();
+                            }
+                            1 => fs::write(&path, format!("new{at}")).unwrap(),
+                            _ => fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap(),
+                        }
+                    }
+                });
+            }
+        }
+    });
+    let check = |bench: &Bench| {
+        for n in 0..FILES {
+            let name = format!("f{n}");
+            assert_eq!(
+                fs::read(bench.mnt().join(&name)).unwrap(),
+                format!("base{n}").as_bytes()
+            );
+            for (at, fork) in forks.iter().enumerate() {
+                let path = bench.vol(*fork).join(&name);
+                let (text, mode) = match (n + at) % 3 {
+                    0 => (format!("base{n}+{at}"), 0o644),
+                    1 => (format!("new{at}"), 0o644),
+                    _ => (format!("base{n}"), 0o600),
+                };
+                assert_eq!(fs::read(&path).unwrap(), text.as_bytes(), "{path:?}");
+                assert_eq!(
+                    fs::metadata(&path).unwrap().mode() & 0o777,
+                    mode,
+                    "{path:?}"
+                );
+            }
+        }
+    };
+    check(&bench);
+    bench.unmount();
+    bench.mount();
+    check(&bench);
+}

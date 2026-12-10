@@ -278,6 +278,20 @@ The one row where the two modes differ beyond the noise is open and read: sharin
 
 Create and unlink are several times slower than ext4. Sequential writes, small overwrites and `fsync` were within the noise of ext4 on this VM or somewhat below it. The ext4 column is ext4 directly on the disk, while firnfs writes into an image file on that ext4. On a loop-mounted image file ext4 itself wrote sequentially at 904 MiB/s and did 1,600 appends with `fsync` per second. The store is not the limit: it does an order of magnitude more operations per second than the mount delivers. The limit is the number of requests an operation takes and the cost of each.
 
+A real tree. `cp -a /usr` of this machine, 7.1 GiB in 166,656 entries with hard links, symlinks and extended attributes, into a volume over io_uring, then `sync`:
+
+| Measure | firnfs | ext4 |
+| --- | --- | --- |
+| Copy and `sync` | 38 to 41 s | 25 to 29 s |
+| `du` of the copy, cached | 1.8 to 1.9 s | 0.4 to 0.8 s |
+| Fork the sealed volume, with the command's start-up | 3 ms | |
+| `rm -rf usr/share/doc` in the fork | 0.2 s | |
+| Unmount, which checkpoints | 1.3 s | |
+| Mount | 1.1 s | |
+| Server memory after the copy | 335 MiB | |
+
+Every entry of the copy matched the ext4 copy in type, mode, owner, size, mtime, link count and the names it shares, symlink target, extended attributes and content, before and after the remount.
+
 Against overlayfs on ext4, which is what containers use today, nothing has been measured. What follows from the design: a lookup costs the same whatever the number of layers, and the first write to a large file copies one block map, not the file. Create and unlink will be slower, as they are against ext4.
 
 Over `/dev/fuse` a round trip costs about 28 microseconds on this VM when the server wakes on another core, and about 3 on the same core. Over io_uring the server always answers on the caller's core. The cross-core cost is probably higher in a VM than on bare metal, so expect a smaller gain there.
@@ -315,7 +329,7 @@ Stronger than typical Linux filesystems:
 
 ## Limits
 
-- Metadata lives in memory: the trees, one extent per file block, and one byte per device block for the allocator (256 MiB per TiB). Forks share what they have not changed.
+- Metadata lives in memory: the trees, one extent per file block, and one byte per device block for the allocator (256 MiB per TiB). Measured with 200,000 empty files in 200 directories, that is about 575 bytes per file with its name, and a block of data adds 16 bytes. Forks share what they have not changed.
 - A change to a file copies its block map if a fork shares it: 16 bytes per 4 KiB block, so 4 MiB for a 1 GiB file. A change to a directory copies its table of names likewise.
 - Operations of every volume wait while a checkpoint is in progress. They do not wait for a commit's flush, only for its two short steps.
 - Changes run one at a time across all volumes. Reads run in parallel with each other, not with a change. One busy container slows the others.

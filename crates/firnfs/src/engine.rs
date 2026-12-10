@@ -78,6 +78,7 @@ impl Engine {
         tuning: Tuning,
     ) -> Result<Arc<Engine>, StoreError> {
         let mut store = Store::recover(disk)?;
+        release_freed();
         store.set_hash_budget(tuning.hash_budget);
         let next_ino = (store.vols().iter())
             .filter_map(|(_, volume)| volume.fs.nodes().last())
@@ -358,6 +359,7 @@ impl State {
             Err(e) => return Err(e),
         }
         self.compact = self.store.committed();
+        release_freed();
         self.store.commit()
     }
 
@@ -395,6 +397,16 @@ impl State {
         orphans
             .into_iter()
             .try_for_each(|ino| self.edit(vol, Edit::Reap { ino }))
+    }
+}
+
+/// Hands freed memory back to the system. Recovery and a checkpoint build
+/// the whole log in memory and drop it, and the allocator would keep it.
+fn release_freed() {
+    // SAFETY: only releases pages the allocator holds free.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 

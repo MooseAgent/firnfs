@@ -3,7 +3,7 @@ use super::names::Names;
 use crate::disk::Extent;
 #[cfg(verus_keep_ghost)]
 use crate::model::{self, block_aligned, with_data, with_names, BLOCK, FILE_MAX};
-use crate::model::{Ino, Link, Meta};
+use crate::model::{Ino, Link, Meta, Vol};
 use vstd::prelude::*;
 use vstd::slice::slice_to_vec;
 
@@ -18,6 +18,7 @@ pub struct Node {
     pub meta: Meta,
     pub link: Option<Link<Vec<u8>>>,
     pub body: Body,
+    pub owner: Vol,
 }
 
 pub fn same(a: &Link<Vec<u8>>, b: &Link<Vec<u8>>) -> (eq: bool)
@@ -40,6 +41,7 @@ impl Node {
     /// The model node this stands for, given the device body.
     pub open spec fn model(&self, body: Seq<u8>) -> model::Node {
         model::Node {
+            owner: self.owner,
             meta: self.meta,
             link: match self.link {
                 Some(link) => Some(link@),
@@ -106,7 +108,7 @@ impl Node {
             (Body::Dir(_), Body::Dir(_)) => true,
             _ => false,
         };
-        meta && link && body
+        meta && link && body && self.owner == other.owner
     }
 
     pub fn has_no_names(&self, Ghost(body): Ghost<Seq<u8>>) -> (none: bool)
@@ -124,7 +126,7 @@ impl Node {
         }
     }
 
-    pub fn insert_name(&mut self, name: Vec<u8>, ino: Ino, Ghost(body): Ghost<Seq<u8>>)
+    pub fn insert_name(&mut self, name: Vec<u8>, ino: Ino, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
             old(self).body is Dir,
@@ -134,15 +136,17 @@ impl Node {
             final(self).model(body) == with_names(
                 old(self).model(body),
                 old(self).model(body).names().insert(name@, ino),
+                by,
             ),
     {
         match &mut self.body {
             Body::Dir(names) => names.insert(name, ino),
             Body::File(_) => {},
         }
+        self.owner = by;
     }
 
-    pub fn remove_name(&mut self, name: &[u8], Ghost(body): Ghost<Seq<u8>>)
+    pub fn remove_name(&mut self, name: &[u8], by: Vol, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
             old(self).body is Dir,
@@ -152,15 +156,17 @@ impl Node {
             final(self).model(body) == with_names(
                 old(self).model(body),
                 old(self).model(body).names().remove(name@),
+                by,
             ),
     {
         match &mut self.body {
             Body::Dir(names) => names.remove(name),
             Body::File(_) => {},
         }
+        self.owner = by;
     }
 
-    pub fn write(&mut self, off: u64, at: Extent, mtime: u64, Ghost(body): Ghost<Seq<u8>>)
+    pub fn write(&mut self, off: u64, at: Extent, mtime: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
             old(self).body is File,
@@ -174,6 +180,7 @@ impl Node {
                 old(self).model(body),
                 model::spliced(old(self).model(body).data(), off as nat, at.of(body)),
                 mtime,
+                by,
             ),
             forall|allowed: spec_fn(int) -> bool|
                 old(self).confined(allowed) && (forall|i: int|
@@ -191,9 +198,10 @@ impl Node {
             Body::Dir(_) => {},
         }
         self.meta.mtime = mtime;
+        self.owner = by;
     }
 
-    pub fn resize(&mut self, len: u64, mtime: u64, Ghost(body): Ghost<Seq<u8>>)
+    pub fn resize(&mut self, len: u64, mtime: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
             old(self).body is File,
@@ -205,6 +213,7 @@ impl Node {
                 old(self).model(body),
                 model::resized(old(self).model(body).data(), len as nat),
                 mtime,
+                by,
             ),
             forall|allowed: spec_fn(int) -> bool|
                 old(self).confined(allowed) ==> #[trigger] final(self).confined(allowed),
@@ -219,6 +228,7 @@ impl Node {
             Body::Dir(_) => {},
         }
         self.meta.mtime = mtime;
+        self.owner = by;
     }
 }
 
@@ -226,6 +236,7 @@ impl Node {
 impl Clone for Node {
     fn clone(&self) -> Node {
         Node {
+            owner: self.owner,
             meta: self.meta,
             link: self.link.clone(),
             body: match &self.body {

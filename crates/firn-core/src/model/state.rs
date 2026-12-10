@@ -4,6 +4,12 @@ verus! {
 
 pub type Ino = u64;
 
+/// Names a volume: one tree among the many a device holds.
+pub type Vol = u64;
+
+/// The volume every other descends from: sealed, and empty forever.
+pub const SCRATCH: Vol = 0;
+
 pub const ROOT: Ino = 1;
 
 pub const NAME_MAX: usize = 255;
@@ -47,6 +53,10 @@ pub ghost struct Node {
     pub meta: Meta,
     pub link: Option<Entry>,
     pub body: Body,
+    /// The volume that last changed this node. A fork inherits nodes with
+    /// their owners, so a node another volume owns has not changed since
+    /// it was inherited.
+    pub owner: Vol,
 }
 
 impl Node {
@@ -103,10 +113,11 @@ pub open spec fn root_meta() -> Meta {
     Meta { mode: 0o40755, uid: 0, gid: 0, mtime: 0 }
 }
 
-pub open spec fn init() -> Tree {
+/// A tree with nothing but its root.
+pub open spec fn bare() -> Tree {
     Map::empty().insert(
         ROOT,
-        Node { meta: root_meta(), link: None, body: Body::Dir(Map::empty()) },
+        Node { meta: root_meta(), link: None, body: Body::Dir(Map::empty()), owner: SCRATCH },
     )
 }
 

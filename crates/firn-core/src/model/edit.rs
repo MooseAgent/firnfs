@@ -12,12 +12,14 @@ pub enum Error {
     NotEmpty,
     Invalid,
     TooBig,
+    ReadOnly,
+    Busy,
 }
 
-/// `N` is how names are held and `D` how written data is: bytes in the
+/// A change to one tree. `N` is how names are held and `D` how written data is: bytes in the
 /// model, a device extent once stored.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Op<N, D> {
+pub enum Edit<N, D> {
     Create { at: Link<N>, ino: Ino, dir: bool, meta: Meta },
     Unlink { at: Link<N> },
     Rename { from: Link<N>, to: Link<N> },
@@ -27,7 +29,7 @@ pub enum Op<N, D> {
     Reap { ino: Ino },
 }
 
-pub type SpecOp = Op<Seq<u8>, Seq<u8>>;
+pub type SpecEdit = Edit<Seq<u8>, Seq<u8>>;
 
 pub open spec fn valid_name(name: Seq<u8>) -> bool {
     0 < name.len() <= NAME_MAX
@@ -97,21 +99,22 @@ pub open spec fn spliced(data: Seq<u8>, off: nat, src: Seq<u8>) -> Seq<u8> {
     resized(data, off) + src + tail
 }
 
-pub open spec fn with_names(n: Node, names: Map<Seq<u8>, Ino>) -> Node {
-    Node { body: Body::Dir(names), ..n }
+pub open spec fn with_names(n: Node, names: Map<Seq<u8>, Ino>, by: Vol) -> Node {
+    Node { body: Body::Dir(names), owner: by, ..n }
 }
 
-pub open spec fn with_link(n: Node, link: Option<Entry>) -> Node {
-    Node { link, ..n }
+pub open spec fn with_link(n: Node, link: Option<Entry>, by: Vol) -> Node {
+    Node { link, owner: by, ..n }
 }
 
-pub open spec fn with_data(n: Node, data: Seq<u8>, mtime: u64) -> Node {
-    Node { body: Body::File(data), meta: Meta { mtime, ..n.meta }, ..n }
+pub open spec fn with_data(n: Node, data: Seq<u8>, mtime: u64, by: Vol) -> Node {
+    Node { body: Body::File(data), meta: Meta { mtime, ..n.meta }, owner: by, ..n }
 }
 
-pub open spec fn fresh(at: Entry, dir: bool, meta: Meta) -> Node {
+pub open spec fn fresh(at: Entry, dir: bool, meta: Meta, by: Vol) -> Node {
     Node {
         meta,
+        owner: by,
         link: Some(at),
         body: if dir {
             Body::Dir(Map::empty())
@@ -121,7 +124,7 @@ pub open spec fn fresh(at: Entry, dir: bool, meta: Meta) -> Node {
     }
 }
 
-pub open spec fn create(t: Tree, at: Entry, ino: Ino, dir: bool, meta: Meta) -> Result<
+pub open spec fn create(t: Tree, by: Vol, at: Entry, ino: Ino, dir: bool, meta: Meta) -> Result<
     Tree,
     Error,
 > {
@@ -134,14 +137,14 @@ pub open spec fn create(t: Tree, at: Entry, ino: Ino, dir: bool, meta: Meta) -> 
     } else if t.contains_key(ino) {
         Err(Error::Invalid)
     } else {
-        let parent = with_names(t[at.dir], t[at.dir].names().insert(at.name, ino));
-        Ok(t.insert(at.dir, parent).insert(ino, fresh(at, dir, meta)))
+        let parent = with_names(t[at.dir], t[at.dir].names().insert(at.name, ino), by);
+        Ok(t.insert(at.dir, parent).insert(ino, fresh(at, dir, meta, by)))
     }
 }
 
 /// Removes the name only. The node stays as an orphan until `reap`, so open
 /// handles keep working.
-pub open spec fn unlink(t: Tree, at: Entry) -> Result<Tree, Error> {
+pub open spec fn unlink(t: Tree, by: Vol, at: Entry) -> Result<Tree, Error> {
     if let Err(e) = dir_at(t, at.dir) {
         Err(e)
     } else if !has_entry(t, at) {
@@ -151,9 +154,9 @@ pub open spec fn unlink(t: Tree, at: Entry) -> Result<Tree, Error> {
         if !t[child].names().dom().is_empty() {
             Err(Error::NotEmpty)
         } else {
-            let parent = with_names(t[at.dir], t[at.dir].names().remove(at.name));
+            let parent = with_names(t[at.dir], t[at.dir].names().remove(at.name), by);
             let t = t.insert(at.dir, parent);
-            Ok(t.insert(child, with_link(t[child], None)))
+            Ok(t.insert(child, with_link(t[child], None, by)))
         }
     }
 }
@@ -173,7 +176,7 @@ pub open spec fn descends(t: Tree, top: Ino, ino: Ino) -> bool {
 /// A directory cannot move into itself or anything below it. A file may
 /// replace a file and a directory an empty directory; the replaced node
 /// becomes an orphan.
-pub open spec fn rename(t: Tree, from: Entry, to: Entry) -> Result<Tree, Error> {
+pub open spec fn rename(t: Tree, by: Vol, from: Entry, to: Entry) -> Result<Tree, Error> {
     if !valid_name(to.name) {
         Err(Error::Invalid)
     } else if let Err(e) = dir_at(t, from.dir) {
@@ -200,18 +203,18 @@ pub open spec fn rename(t: Tree, from: Entry, to: Entry) -> Result<Tree, Error> 
             Err(Error::NotEmpty)
         } else {
             let t = if has_entry(t, to) {
-                t.insert(target(t, to), with_link(t[target(t, to)], None))
+                t.insert(target(t, to), with_link(t[target(t, to)], None, by))
             } else {
                 t
             };
-            let t = t.insert(from.dir, with_names(t[from.dir], t[from.dir].names().remove(from.name)));
-            let t = t.insert(to.dir, with_names(t[to.dir], t[to.dir].names().insert(to.name, moved)));
-            Ok(t.insert(moved, with_link(t[moved], Some(to))))
+            let t = t.insert(from.dir, with_names(t[from.dir], t[from.dir].names().remove(from.name), by));
+            let t = t.insert(to.dir, with_names(t[to.dir], t[to.dir].names().insert(to.name, moved), by));
+            Ok(t.insert(moved, with_link(t[moved], Some(to), by)))
         }
     }
 }
 
-pub open spec fn write(t: Tree, ino: Ino, off: u64, data: Seq<u8>, mtime: u64) -> Result<
+pub open spec fn write(t: Tree, by: Vol, ino: Ino, off: u64, data: Seq<u8>, mtime: u64) -> Result<
     Tree,
     Error,
 > {
@@ -222,11 +225,11 @@ pub open spec fn write(t: Tree, ino: Ino, off: u64, data: Seq<u8>, mtime: u64) -
     } else if !block_aligned(t[ino].data().len(), off as nat, data.len()) {
         Err(Error::Invalid)
     } else {
-        Ok(t.insert(ino, with_data(t[ino], spliced(t[ino].data(), off as nat, data), mtime)))
+        Ok(t.insert(ino, with_data(t[ino], spliced(t[ino].data(), off as nat, data), mtime, by)))
     }
 }
 
-pub open spec fn truncate(t: Tree, ino: Ino, len: u64, mtime: u64) -> Result<Tree, Error> {
+pub open spec fn truncate(t: Tree, by: Vol, ino: Ino, len: u64, mtime: u64) -> Result<Tree, Error> {
     if let Err(e) = file_at(t, ino) {
         Err(e)
     } else if len > FILE_MAX {
@@ -234,15 +237,15 @@ pub open spec fn truncate(t: Tree, ino: Ino, len: u64, mtime: u64) -> Result<Tre
     } else if len % BLOCK != 0 && len < t[ino].data().len() {
         Err(Error::Invalid)
     } else {
-        Ok(t.insert(ino, with_data(t[ino], resized(t[ino].data(), len as nat), mtime)))
+        Ok(t.insert(ino, with_data(t[ino], resized(t[ino].data(), len as nat), mtime, by)))
     }
 }
 
-pub open spec fn set_meta(t: Tree, ino: Ino, meta: Meta) -> Result<Tree, Error> {
+pub open spec fn set_meta(t: Tree, by: Vol, ino: Ino, meta: Meta) -> Result<Tree, Error> {
     if !t.contains_key(ino) {
         Err(Error::NotFound)
     } else {
-        Ok(t.insert(ino, Node { meta, ..t[ino] }))
+        Ok(t.insert(ino, Node { meta, owner: by, ..t[ino] }))
     }
 }
 
@@ -258,15 +261,17 @@ pub open spec fn reap(t: Tree, ino: Ino) -> Result<Tree, Error> {
     }
 }
 
-pub open spec fn apply(t: Tree, op: SpecOp) -> Result<Tree, Error> {
-    match op {
-        Op::Create { at, ino, dir, meta } => create(t, at, ino, dir, meta),
-        Op::Unlink { at } => unlink(t, at),
-        Op::Rename { from, to } => rename(t, from, to),
-        Op::Write { ino, off, data, mtime } => write(t, ino, off, data, mtime),
-        Op::Truncate { ino, len, mtime } => truncate(t, ino, len, mtime),
-        Op::SetMeta { ino, meta } => set_meta(t, ino, meta),
-        Op::Reap { ino } => reap(t, ino),
+/// What `e` does to a tree, made by volume `by`. Every node it touches
+/// becomes `by`'s.
+pub open spec fn edit(t: Tree, by: Vol, e: SpecEdit) -> Result<Tree, Error> {
+    match e {
+        Edit::Create { at, ino, dir, meta } => create(t, by, at, ino, dir, meta),
+        Edit::Unlink { at } => unlink(t, by, at),
+        Edit::Rename { from, to } => rename(t, by, from, to),
+        Edit::Write { ino, off, data, mtime } => write(t, by, ino, off, data, mtime),
+        Edit::Truncate { ino, len, mtime } => truncate(t, by, ino, len, mtime),
+        Edit::SetMeta { ino, meta } => set_meta(t, by, ino, meta),
+        Edit::Reap { ino } => reap(t, ino),
     }
 }
 

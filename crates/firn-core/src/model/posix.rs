@@ -3,7 +3,9 @@
 //! the aligned change of a wider range that repeats the bytes around it.
 
 #[cfg(verus_keep_ghost)]
-use super::op::*;
+use super::edit::*;
+#[cfg(verus_keep_ghost)]
+use super::space::*;
 #[cfg(verus_keep_ghost)]
 use super::state::*;
 use vstd::prelude::*;
@@ -11,24 +13,51 @@ use vstd::prelude::*;
 verus! {
 
 /// What `pwrite` does to a tree: `write` without the alignment rule.
-pub open spec fn pwrite(t: Tree, ino: Ino, off: u64, data: Seq<u8>, mtime: u64) -> Result<Tree, Error> {
+pub open spec fn pwrite(t: Tree, by: Vol, ino: Ino, off: u64, data: Seq<u8>, mtime: u64) -> Result<Tree, Error> {
     if let Err(e) = file_at(t, ino) {
         Err(e)
     } else if off + data.len() > FILE_MAX {
         Err(Error::TooBig)
     } else {
-        Ok(t.insert(ino, with_data(t[ino], spliced(t[ino].data(), off as nat, data), mtime)))
+        Ok(t.insert(ino, with_data(t[ino], spliced(t[ino].data(), off as nat, data), mtime, by)))
     }
 }
 
 /// What `ftruncate` does to a tree: `truncate` without the alignment rule.
-pub open spec fn ptruncate(t: Tree, ino: Ino, len: u64, mtime: u64) -> Result<Tree, Error> {
+pub open spec fn ptruncate(t: Tree, by: Vol, ino: Ino, len: u64, mtime: u64) -> Result<Tree, Error> {
     if let Err(e) = file_at(t, ino) {
         Err(e)
     } else if len > FILE_MAX {
         Err(Error::TooBig)
     } else {
-        Ok(t.insert(ino, with_data(t[ino], resized(t[ino].data(), len as nat), mtime)))
+        Ok(t.insert(ino, with_data(t[ino], resized(t[ino].data(), len as nat), mtime, by)))
+    }
+}
+
+/// `pwrite` on a file of volume `vol`.
+pub open spec fn pwrite_in(s: Space, vol: Vol, ino: Ino, off: u64, data: Seq<u8>, mtime: u64) -> Result<
+    Space,
+    Error,
+> {
+    if let Err(e) = open_at(s, vol) {
+        Err(e)
+    } else {
+        match pwrite(s[vol].tree, vol, ino, off, data, mtime) {
+            Ok(tree) => Ok(with_tree(s, vol, tree)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// `ftruncate` on a file of volume `vol`.
+pub open spec fn ptruncate_in(s: Space, vol: Vol, ino: Ino, len: u64, mtime: u64) -> Result<Space, Error> {
+    if let Err(e) = open_at(s, vol) {
+        Err(e)
+    } else {
+        match ptruncate(s[vol].tree, vol, ino, len, mtime) {
+            Ok(tree) => Ok(with_tree(s, vol, tree)),
+            Err(e) => Err(e),
+        }
     }
 }
 

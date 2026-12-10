@@ -1,25 +1,35 @@
-//! Finds a short history that rebuilds a tree.
+//! Finds a short history that rebuilds the volumes: each as a fork of its
+//! parent followed by the edits that set it apart.
 //!
 //! Not verified, and it does not need to be: the store replays whatever
-//! comes out of here and compares the result with the tree. A bug here can
-//! make a checkpoint fail. It cannot make one wrong.
+//! comes out of here and compares the result with the volumes. A bug here
+//! can make a checkpoint fail. It cannot make one wrong.
+//!
+//! The replay must also give every node its owner, so an edit may touch
+//! only nodes the volume itself changed. That rules out a fixed scratch
+//! directory: a node on its way elsewhere waits under a spare name in the
+//! directory it came from.
 
 use super::file::File;
 use super::fs::Fs;
 use super::node::{Body, Node};
+use super::volumes::Volumes;
 use crate::disk::Extent;
-use crate::model::{Ino, Link, BLOCK, ROOT};
-use crate::stored::StoredOp;
+use crate::model::{Edit, Ino, Link, Op, BLOCK, ROOT, SCRATCH};
+use crate::stored::{StoredEdit, StoredOp};
+use std::collections::{HashMap, HashSet};
 use vstd::prelude::*;
 
-/// Orphans are created under this name in the still-empty root, then
-/// unlinked.
-const SCRATCH: &[u8] = b"\0";
+/// A name no lookup can ask for: it starts with a zero byte.
+fn spare(ino: Ino) -> Vec<u8> {
+    let mut name = vec![0];
+    name.extend_from_slice(&ino.to_le_bytes());
+    name
+}
 
-/// Writes that point a fresh file at the blocks `file` already has. Whole
-/// blocks that follow each other both in the file and on the device become
-/// one write.
-fn refill(ops: &mut Vec<StoredOp>, ino: Ino, file: &File, mtime: u64) {
+/// Writes that point a file at the blocks `file` has. Whole blocks that
+/// follow each other both in the file and on the device become one write.
+fn refill(edits: &mut Vec<StoredEdit>, ino: Ino, file: &File, mtime: u64) {
     let mut runs: Vec<(u64, Extent)> = Vec::new();
     for (k, block) in file.extents().iter().enumerate() {
         let off = k as u64 * BLOCK;
@@ -36,14 +46,14 @@ fn refill(ops: &mut Vec<StoredOp>, ino: Ino, file: &File, mtime: u64) {
         }
     }
     let stored = runs.last().map_or(0, |(off, run)| off + run.len);
-    ops.extend(runs.into_iter().map(|(off, data)| StoredOp::Write {
+    edits.extend(runs.into_iter().map(|(off, data)| Edit::Write {
         ino,
         off,
         data,
         mtime,
     }));
     if file.len() != stored {
-        ops.push(StoredOp::Truncate {
+        edits.push(Edit::Truncate {
             ino,
             len: file.len(),
             mtime,
@@ -51,43 +61,224 @@ fn refill(ops: &mut Vec<StoredOp>, ino: Ino, file: &File, mtime: u64) {
     }
 }
 
-fn create(ops: &mut Vec<StoredOp>, at: Link<Vec<u8>>, ino: Ino, node: &Node) {
-    ops.push(StoredOp::Create {
-        at,
-        ino,
-        dir: matches!(node.body, Body::Dir(_)),
-        meta: node.meta,
-    });
-    if let Body::File(file) = &node.body {
-        refill(ops, ino, file, node.meta.mtime);
+fn is_dir(node: &Node) -> bool {
+    matches!(node.body, Body::Dir(_))
+}
+
+fn same_link(a: &Option<Link<Vec<u8>>>, b: &Option<Link<Vec<u8>>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.dir == b.dir && a.name == b.name,
+        (None, None) => true,
+        _ => false,
     }
+}
+
+fn clone(link: &Link<Vec<u8>>) -> Link<Vec<u8>> {
+    Link {
+        dir: link.dir,
+        name: link.name.clone(),
+    }
+}
+
+/// How many links lie between `ino` and the root of `fs`.
+fn depth(fs: &Fs, mut ino: Ino) -> usize {
+    let mut depth = 0;
+    while let Some(Node {
+        link: Some(link), ..
+    }) = fs.nodes().get(ino)
+    {
+        ino = link.dir;
+        depth += 1;
+    }
+    depth
+}
+
+struct Delta<'a> {
+    now: &'a Fs,
+    edits: Vec<StoredEdit>,
+    /// Nodes that wait under a spare name in the directory they came from.
+    parked: HashMap<Ino, Ino>,
+    /// Nodes still to be put where `now` has them.
+    unplaced: HashSet<Ino>,
+}
+
+impl Delta<'_> {
+    fn park(&mut self, ino: Ino, at: &Link<Vec<u8>>) {
+        self.parked.insert(ino, at.dir);
+        self.edits.push(Edit::Rename {
+            from: clone(at),
+            to: Link {
+                dir: at.dir,
+                name: spare(ino),
+            },
+        });
+    }
+
+    fn parked_at(&self, ino: Ino) -> Option<Link<Vec<u8>>> {
+        let dir = *self.parked.get(&ino)?;
+        Some(Link {
+            dir,
+            name: spare(ino),
+        })
+    }
+
+    /// Puts `ino` where `now` has it, after every directory above that
+    /// place. A directory can then never land below itself.
+    fn place(&mut self, ino: Ino) {
+        let mut chain = vec![ino];
+        let mut at = ino;
+        while let Some(Node {
+            link: Some(link), ..
+        }) = self.now.nodes().get(at)
+        {
+            at = link.dir;
+            chain.push(at);
+        }
+        for ino in chain.into_iter().rev() {
+            if !self.unplaced.remove(&ino) {
+                continue;
+            }
+            let Some(node) = self.now.nodes().get(ino) else {
+                continue;
+            };
+            let Some(to) = node.link.as_ref().map(clone) else {
+                continue;
+            };
+            match self.parked_at(ino) {
+                Some(from) => self.edits.push(Edit::Rename { from, to }),
+                None => self.edits.push(Edit::Create {
+                    at: to,
+                    ino,
+                    dir: is_dir(node),
+                    meta: node.meta,
+                }),
+            }
+        }
+    }
+}
+
+/// Edits that turn the tree `was` into the tree `now`.
+fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
+    let changes = was.nodes().diff(now.nodes());
+    let mut d = Delta {
+        now,
+        edits: Vec::new(),
+        parked: HashMap::new(),
+        unplaced: HashSet::new(),
+    };
+    // A directory of `now` that this volume changed and that has a name:
+    // a place to make a node that is to have none.
+    let home = changes.iter().find_map(|(ino, _, new)| {
+        let new = (*new)?;
+        (is_dir(new) && (new.link.is_some() || *ino == ROOT)).then_some(*ino)
+    });
+
+    let mut leaving: Vec<(usize, Ino, bool)> = Vec::new();
+    for &(ino, old, new) in &changes {
+        match (old, new) {
+            (Some(old), None) if !is_dir(old) => {
+                if let Some(at) = &old.link {
+                    d.edits.push(Edit::Unlink { at: clone(at) });
+                }
+                d.edits.push(Edit::Reap { ino });
+            }
+            (Some(old), Some(new)) if !is_dir(old) && old.link.is_some() && new.link.is_none() => {
+                d.edits
+                    .extend(old.link.as_ref().map(|at| Edit::Unlink { at: clone(at) }));
+            }
+            _ => {}
+        }
+    }
+    for &(ino, old, new) in &changes {
+        let Some(old) = old else {
+            if new.is_some_and(|new| new.link.is_some()) {
+                d.unplaced.insert(ino);
+            }
+            continue;
+        };
+        let gone = new.is_none();
+        let orphaned = new.is_some_and(|new| new.link.is_none()) && old.link.is_some();
+        let moved = new.is_some_and(|new| new.link.is_some() && !same_link(&old.link, &new.link));
+        if is_dir(old) && (gone || orphaned) {
+            leaving.push((depth(was, ino), ino, gone));
+        }
+        if let Some(at) = &old.link {
+            if moved || (is_dir(old) && (gone || orphaned)) {
+                d.park(ino, at);
+            }
+        }
+        if moved {
+            d.unplaced.insert(ino);
+        }
+    }
+    let mut waiting: Vec<Ino> = d.unplaced.iter().copied().collect();
+    waiting.sort_unstable();
+    for ino in waiting {
+        d.place(ino);
+    }
+    leaving.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, ino, gone) in leaving {
+        d.edits
+            .extend(d.parked_at(ino).map(|at| Edit::Unlink { at }));
+        if gone {
+            d.edits.push(Edit::Reap { ino });
+        }
+    }
+    for &(ino, old, new) in &changes {
+        let Some(new) = new else { continue };
+        if old.is_none() && new.link.is_none() {
+            let Some(home) = home else { continue };
+            let at = || Link {
+                dir: home,
+                name: spare(ino),
+            };
+            d.edits.push(Edit::Create {
+                at: at(),
+                ino,
+                dir: is_dir(new),
+                meta: new.meta,
+            });
+            d.edits.push(Edit::Unlink { at: at() });
+        }
+        if let Body::File(file) = &new.body {
+            let kept = old.is_some_and(|old| match &old.body {
+                Body::File(old) => old.same(file),
+                Body::Dir(_) => false,
+            });
+            if !kept {
+                if old.is_some() {
+                    d.edits.push(Edit::Truncate {
+                        ino,
+                        len: 0,
+                        mtime: new.meta.mtime,
+                    });
+                }
+                refill(&mut d.edits, ino, file, new.meta.mtime);
+            }
+        }
+        d.edits.push(Edit::SetMeta {
+            ino,
+            meta: new.meta,
+        });
+    }
+    d.edits
 }
 
 verus! {
 
 #[verifier::external_body]
-pub fn plan(fs: &Fs) -> Vec<StoredOp> {
-    let nodes = fs.nodes();
+pub fn plan(vols: &Volumes) -> Vec<StoredOp> {
     let mut ops = Vec::new();
-    for (ino, node) in nodes.iter() {
-        if ino != ROOT && node.link.is_none() {
-            let scratch = || Link { dir: ROOT, name: SCRATCH.to_vec() };
-            create(&mut ops, scratch(), ino, node);
-            ops.push(StoredOp::Unlink { at: scratch() });
+    for (vol, volume) in vols.iter() {
+        if vol == SCRATCH {
+            continue;
         }
-    }
-    if let Some(root) = nodes.get(ROOT) {
-        ops.push(StoredOp::SetMeta { ino: ROOT, meta: root.meta });
-    }
-    let mut dirs = vec![ROOT];
-    while let Some(dir) = dirs.pop() {
-        let Some(Node { body: Body::Dir(names), .. }) = nodes.get(dir) else { continue };
-        for (name, ino) in names.iter() {
-            let Some(node) = nodes.get(ino) else { continue };
-            create(&mut ops, Link { dir, name: name.to_vec() }, ino, node);
-            if matches!(node.body, Body::Dir(_)) {
-                dirs.push(ino);
-            }
+        let Some(parent) = vols.volume(volume.parent) else { continue };
+        ops.push(Op::Fork { from: volume.parent, to: vol });
+        let edits = delta(&parent.fs, &volume.fs);
+        ops.extend(edits.into_iter().map(|edit| Op::Edit { vol, edit }));
+        if volume.sealed {
+            ops.push(Op::Seal { vol });
         }
     }
     ops

@@ -1,22 +1,22 @@
 #[cfg(verus_keep_ghost)]
-use super::{op::*, state::*};
+use super::{edit::*, state::*};
 use vstd::prelude::*;
 
 verus! {
 
-pub proof fn init_wf()
+pub proof fn bare_wf()
     ensures
-        wf(init()),
+        wf(bare()),
 {
 }
 
-proof fn create_wf(t: Tree, at: Entry, ino: Ino, dir: bool, meta: Meta)
+proof fn create_wf(t: Tree, by: Vol, at: Entry, ino: Ino, dir: bool, meta: Meta)
     requires
         wf(t),
     ensures
-        create(t, at, ino, dir, meta) matches Ok(u) ==> wf(u),
+        create(t, by, at, ino, dir, meta) matches Ok(u) ==> wf(u),
 {
-    if let Ok(u) = create(t, at, ino, dir, meta) {
+    if let Ok(u) = create(t, by, at, ino, dir, meta) {
         assert forall|e: Entry| #[trigger] has_entry(u, e) implies u.contains_key(target(u, e))
             && u[target(u, e)].link == Some(e) by {
             if e != at {
@@ -34,13 +34,13 @@ proof fn create_wf(t: Tree, at: Entry, ino: Ino, dir: bool, meta: Meta)
     }
 }
 
-proof fn unlink_wf(t: Tree, at: Entry)
+proof fn unlink_wf(t: Tree, by: Vol, at: Entry)
     requires
         wf(t),
     ensures
-        unlink(t, at) matches Ok(u) ==> wf(u),
+        unlink(t, by, at) matches Ok(u) ==> wf(u),
 {
-    if let Ok(u) = unlink(t, at) {
+    if let Ok(u) = unlink(t, by, at) {
         assert(has_entry(t, at));
         assert forall|e: Entry| #[trigger] has_entry(u, e) implies u.contains_key(target(u, e))
             && u[target(u, e)].link == Some(e) by {
@@ -55,13 +55,13 @@ proof fn unlink_wf(t: Tree, at: Entry)
     }
 }
 
-proof fn rename_wf(t: Tree, from: Entry, to: Entry)
+proof fn rename_wf(t: Tree, by: Vol, from: Entry, to: Entry)
     requires
         wf(t),
     ensures
-        rename(t, from, to) matches Ok(u) ==> wf(u),
+        rename(t, by, from, to) matches Ok(u) ==> wf(u),
 {
-    if let Ok(u) = rename(t, from, to) {
+    if let Ok(u) = rename(t, by, from, to) {
         if from != to {
             let moved = target(t, from);
             assert(has_entry(t, from));
@@ -134,31 +134,39 @@ proof fn reap_wf(t: Tree, ino: Ino)
     }
 }
 
-pub proof fn apply_preserves_wf(t: Tree, op: SpecOp)
+pub proof fn edit_preserves_wf(t: Tree, by: Vol, e: SpecEdit)
     requires
         wf(t),
     ensures
-        apply(t, op) matches Ok(u) ==> wf(u),
+        edit(t, by, e) matches Ok(u) ==> wf(u),
 {
-    match op {
-        Op::Create { at, ino, dir, meta } => create_wf(t, at, ino, dir, meta),
-        Op::Unlink { at } => unlink_wf(t, at),
-        Op::Rename { from, to } => rename_wf(t, from, to),
-        Op::Write { ino, off, data, mtime } => if let Ok(u) = write(t, ino, off, data, mtime) {
+    match e {
+        Edit::Create { at, ino, dir, meta } => create_wf(t, by, at, ino, dir, meta),
+        Edit::Unlink { at } => unlink_wf(t, by, at),
+        Edit::Rename { from, to } => rename_wf(t, by, from, to),
+        Edit::Write { ino, off, data, mtime } => if let Ok(u) = write(t, by, ino, off, data, mtime) {
             content_wf(t, ino, u[ino]);
         },
-        Op::Truncate { ino, len, mtime } => if let Ok(u) = truncate(t, ino, len, mtime) {
+        Edit::Truncate { ino, len, mtime } => if let Ok(u) = truncate(t, by, ino, len, mtime) {
             content_wf(t, ino, u[ino]);
         },
-        Op::SetMeta { ino, meta } => if let Ok(u) = set_meta(t, ino, meta) {
+        Edit::SetMeta { ino, meta } => if let Ok(u) = set_meta(t, by, ino, meta) {
             content_wf(t, ino, u[ino]);
         },
-        Op::Reap { ino } => reap_wf(t, ino),
+        Edit::Reap { ino } => reap_wf(t, ino),
     }
 }
 
+/// An edit leaves a node as it was or makes it the editing volume's.
+pub proof fn edit_stamps(t: Tree, by: Vol, e: SpecEdit)
+    ensures
+        edit(t, by, e) matches Ok(u) ==> forall|i: Ino|
+            #[trigger] u.contains_key(i) ==> u[i].owner == by || (t.contains_key(i) && t[i] == u[i]),
+{
+}
+
 pub open spec fn same_but_names(a: Node, b: Node) -> bool {
-    a.meta == b.meta && a.link == b.link && a.body is Dir == b.body is Dir && a.data() == b.data()
+    a.meta == b.meta && a.link == b.link && a.owner == b.owner && a.body is Dir == b.body is Dir && a.data() == b.data()
 }
 
 /// Entries and links are inverse, so two well-formed trees that agree on

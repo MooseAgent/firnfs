@@ -7,9 +7,8 @@
 //! erased build, and that the model's crash states are the ones exercised.
 
 use firn_core::disk::{Crashed, Disk, Done, IoError, Pending};
-use firn_core::model::{Ino, Link, Meta, Op, BLOCK, ROOT};
+use firn_core::model::{Edit, Ino, Link, Meta, Op, Vol, BLOCK, ROOT, SCRATCH};
 use firn_core::store::{Store, StoreError};
-use firn_core::stored::StoredOp;
 use firn_core::tree::Body;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -191,36 +190,103 @@ impl Disk for SimDisk {
 }
 
 } // verus!
-type Dump = Vec<(
+type Nodes = Vec<(
     Ino,
     Meta,
+    Vol,
     Option<(Ino, Vec<u8>)>,
     Result<Vec<u8>, Vec<(Vec<u8>, Ino)>>,
 )>;
 
+/// Every volume: its name, whether it is sealed, its parent, its nodes.
+type Dump = Vec<(Vol, bool, Vol, Nodes)>;
+
 fn dump(store: &Store<SimDisk>) -> Dump {
-    let node = |(ino, node): (Ino, &firn_core::tree::Node)| {
-        let link = node.link.as_ref().map(|link| (link.dir, link.name.clone()));
-        let body = match &node.body {
-            Body::File(_) => Ok(store.read(ino, 0, usize::MAX).expect("read")),
-            Body::Dir(names) => {
-                let mut listed: Vec<_> = names
-                    .iter()
-                    .map(|(name, ino)| (name.to_vec(), ino))
-                    .collect();
-                listed.sort();
-                Err(listed)
-            }
+    let volume = |(vol, volume): (Vol, &firn_core::tree::Volume)| {
+        let node = |(ino, node): (Ino, &firn_core::tree::Node)| {
+            let link = node.link.as_ref().map(|link| (link.dir, link.name.clone()));
+            let body = match &node.body {
+                Body::File(_) => Ok(store.read(vol, ino, 0, usize::MAX).expect("read")),
+                Body::Dir(names) => {
+                    let mut listed: Vec<_> = names
+                        .iter()
+                        .map(|(name, ino)| (name.to_vec(), ino))
+                        .collect();
+                    listed.sort();
+                    Err(listed)
+                }
+            };
+            (ino, node.meta, node.owner, link, body)
         };
-        (ino, node.meta, link, body)
+        let nodes = volume.fs.nodes().iter().map(node).collect();
+        (vol, volume.sealed, volume.parent, nodes)
     };
-    store.fs().nodes().iter().map(node).collect()
+    store.vols().iter().map(volume).collect()
+}
+
+/// Names for new inodes and volumes.
+struct Fresh {
+    ino: Ino,
+    vol: Vol,
+}
+
+impl Fresh {
+    fn new() -> Fresh {
+        Fresh {
+            ino: ROOT,
+            vol: SCRATCH,
+        }
+    }
 }
 
 /// One random operation. Model errors and a full device are expected
 /// outcomes; anything else is passed up.
-fn step(rng: &mut Rng, store: &mut Store<SimDisk>, next_ino: &mut Ino) -> Result<(), StoreError> {
-    let inos: Vec<Ino> = store.fs().nodes().iter().map(|(ino, _)| ino).collect();
+fn step(rng: &mut Rng, store: &mut Store<SimDisk>, fresh: &mut Fresh) -> Result<(), StoreError> {
+    let vols: Vec<(Vol, bool)> = (store.vols().iter())
+        .map(|(vol, volume)| (vol, volume.sealed))
+        .collect();
+    let open: Vec<Vol> = (vols.iter().filter(|v| !v.1).map(|v| v.0)).collect();
+    // Mostly a volume that can change, sometimes any.
+    let vol = if open.is_empty() || rng.below(8) == 0 {
+        vols[rng.below(vols.len() as u64) as usize].0
+    } else {
+        open[rng.below(open.len() as u64) as usize]
+    };
+    let done = match rng.below(40) {
+        0..=3 => {
+            fresh.vol += 1;
+            store.mutate(&Op::Fork {
+                from: vol,
+                to: fresh.vol,
+            })
+        }
+        4..=5 => store.mutate(&Op::Seal { vol }),
+        6 => store.mutate(&Op::Drop { vol }),
+        _ if open.is_empty() => {
+            fresh.vol += 1;
+            store.mutate(&Op::Fork {
+                from: SCRATCH,
+                to: fresh.vol,
+            })
+        }
+        _ => edit(rng, store, vol, fresh),
+    };
+    match done {
+        Ok(()) | Err(StoreError::Fs(_)) | Err(StoreError::NoSpace) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn edit(
+    rng: &mut Rng,
+    store: &mut Store<SimDisk>,
+    vol: Vol,
+    fresh: &mut Fresh,
+) -> Result<(), StoreError> {
+    let Some(volume) = store.vols().volume(vol) else {
+        return Ok(());
+    };
+    let inos: Vec<Ino> = volume.fs.nodes().iter().map(|(ino, _)| ino).collect();
     let mut ino = || inos[rng.below(inos.len() as u64) as usize];
     let (a, b) = (ino(), ino());
     let mut name = || vec![b'a' + rng.below(4) as u8];
@@ -250,30 +316,27 @@ fn step(rng: &mut Rng, store: &mut Store<SimDisk>, next_ino: &mut Ino) -> Result
             }
     };
     let (size, off, dir) = (ragged(rng), ragged(rng), rng.below(3) == 0);
-    let done = match rng.below(10) {
+    let edit = match rng.below(10) {
         0..=2 => {
-            *next_ino += 1;
-            store.mutate(&Op::Create {
+            fresh.ino += 1;
+            Edit::Create {
                 at: from,
-                ino: *next_ino,
+                ino: fresh.ino,
                 dir,
                 meta,
-            })
+            }
         }
-        3 => store.mutate(&Op::Unlink { at: from }),
-        4 => store.mutate(&Op::Rename { from, to }),
+        3 => Edit::Unlink { at: from },
+        4 => Edit::Rename { from, to },
         5..=6 => {
             let data: Vec<u8> = (0..size.max(1)).map(|_| rng.next() as u8).collect();
-            store.pwrite(a, off, &data, meta.mtime)
+            return store.pwrite(vol, a, off, &data, meta.mtime);
         }
-        7 => store.ptruncate(a, size, meta.mtime),
-        8 => store.mutate(&Op::SetMeta { ino: a, meta }),
-        _ => store.mutate(&StoredOp::Reap { ino: a }),
+        7 => return store.ptruncate(vol, a, size, meta.mtime),
+        8 => Edit::SetMeta { ino: a, meta },
+        _ => Edit::Reap { ino: a },
     };
-    match done {
-        Ok(()) | Err(StoreError::Fs(_)) | Err(StoreError::NoSpace) => Ok(()),
-        Err(e) => Err(e),
-    }
+    store.mutate(&Op::Edit { vol, edit })
 }
 
 /// A failed commit may already have written its head, so a crash may
@@ -290,7 +353,7 @@ fn io(e: StoreError) {
 fn pipeline(
     rng: &mut Rng,
     store: &mut Store<SimDisk>,
-    next_ino: &mut Ino,
+    fresh: &mut Fresh,
     trail: &mut Vec<Dump>,
 ) -> Result<(), ()> {
     let first = trail.len() - 1;
@@ -303,7 +366,7 @@ fn pipeline(
         };
         let partial = ticket.partial;
         (0..rng.below(4))
-            .try_for_each(|_| step(rng, store, next_ino))
+            .try_for_each(|_| step(rng, store, fresh))
             .map_err(io)?;
         store.settle(ticket.wait()).map_err(io)?;
         if !partial {
@@ -329,10 +392,10 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
         _ => {}
     }
     let mut trail = vec![dump(&store)];
-    let mut next_ino = ROOT;
+    let mut fresh = Fresh::new();
     disk.set_budget(budget);
-    for _ in 0..200 {
-        match step(&mut rng, &mut store, &mut next_ino) {
+    for _ in 0..300 {
+        match step(&mut rng, &mut store, &mut fresh) {
             Ok(()) => {}
             Err(StoreError::Io) => return (true, disk.crash(&mut rng), trail),
             Err(e) => panic!("step: {e:?}"),
@@ -347,7 +410,7 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
                     Err(e) => Err(io(e)),
                 },
                 1 | 2 => store.commit().map(|()| true).map_err(io),
-                _ => pipeline(&mut rng, &mut store, &mut next_ino, &mut trail).map(|()| false),
+                _ => pipeline(&mut rng, &mut store, &mut fresh, &mut trail).map(|()| false),
             };
             match outcome {
                 Ok(true) => trail = vec![target],
@@ -386,9 +449,9 @@ fn a_power_loss_after_a_killed_checkpoint_and_a_remount_is_a_committed_tree() {
             let mut rng = Rng(seed);
             let disk = SimDisk::new(1 << 20);
             let mut store = Store::format(disk.clone()).unwrap();
-            let mut next_ino = ROOT;
+            let mut fresh = Fresh::new();
             for _ in 0..50 {
-                step(&mut rng, &mut store, &mut next_ino).unwrap();
+                step(&mut rng, &mut store, &mut fresh).unwrap();
             }
             store.commit().unwrap();
             let tree = dump(&store);
@@ -426,9 +489,9 @@ fn checkpoint_keeps_the_tree_and_shortens_the_log() {
     let mut rng = Rng(7);
     let disk = SimDisk::new(8 << 20);
     let mut store = Store::format(disk.clone()).unwrap();
-    let mut next_ino = ROOT;
+    let mut fresh = Fresh::new();
     for _ in 0..2000 {
-        step(&mut rng, &mut store, &mut next_ino).unwrap();
+        step(&mut rng, &mut store, &mut fresh).unwrap();
     }
     store.commit().unwrap();
     let (before, log, free) = (dump(&store), store.committed(), store.free_blocks());
@@ -440,6 +503,34 @@ fn checkpoint_keeps_the_tree_and_shortens_the_log() {
     assert_eq!(dump(&recovered), before);
 }
 
+/// The planner writes each volume as a fork and what sets it apart. A
+/// wrong plan fails the checkpoint, so many volumes in many shapes all
+/// have to come through.
+#[test]
+fn checkpoint_rebuilds_every_volume() {
+    for seed in 1..=40 {
+        let mut rng = Rng(seed);
+        let disk = SimDisk::new(8 << 20);
+        let mut store = Store::format(disk.clone()).unwrap();
+        let mut fresh = Fresh::new();
+        for round in 0..40 {
+            for _ in 0..rng.below(40) {
+                step(&mut rng, &mut store, &mut fresh).unwrap();
+            }
+            let before = dump(&store);
+            store
+                .checkpoint()
+                .unwrap_or_else(|e| panic!("seed {seed}, round {round}: {e:?}"));
+            assert_eq!(dump(&store), before, "seed {seed}, round {round}");
+        }
+        store.commit().unwrap();
+        let before = dump(&store);
+        drop(store);
+        let recovered = Store::recover(disk.crash(&mut rng)).unwrap();
+        assert_eq!(dump(&recovered), before, "seed {seed}");
+    }
+}
+
 /// Damage to the newest batch or its head looks like a crash that tore
 /// them, so recovery falls back to the commit before. Damage to anything
 /// older is reported.
@@ -448,10 +539,10 @@ fn a_flipped_bit_rolls_back_the_newest_commit_or_is_reported() {
     let mut rng = Rng(3);
     let disk = SimDisk::new(1 << 20);
     let mut store = Store::format(disk.clone()).unwrap();
-    let mut next_ino = ROOT;
+    let mut fresh = Fresh::new();
     let mut commit = |store: &mut Store<SimDisk>| {
         for _ in 0..50 {
-            step(&mut rng, store, &mut next_ino).unwrap();
+            step(&mut rng, store, &mut fresh).unwrap();
         }
         store.commit().unwrap();
         (dump(store), store.committed() as usize)
@@ -494,9 +585,9 @@ fn a_device_of_another_size_is_refused() {
     let mut rng = Rng(11);
     let disk = SimDisk::new(1 << 20);
     let mut store = Store::format(disk.clone()).unwrap();
-    let mut next_ino = ROOT;
+    let mut fresh = Fresh::new();
     for _ in 0..20 {
-        step(&mut rng, &mut store, &mut next_ino).unwrap();
+        step(&mut rng, &mut store, &mut fresh).unwrap();
     }
     store.commit().unwrap();
     drop(store);

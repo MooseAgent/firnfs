@@ -12,13 +12,13 @@ use crate::disk::{Crashed, Disk};
 #[cfg(verus_keep_ghost)]
 use crate::hash::blake3;
 use crate::hash::Hasher;
-use crate::model::Op;
 #[cfg(verus_keep_ghost)]
 use crate::model::SpecOp;
 #[cfg(verus_keep_ghost)]
 use crate::model::BLOCK;
 #[cfg(verus_keep_ghost)]
 use crate::model::{init, read};
+use crate::model::{Edit, Op};
 #[cfg(verus_keep_ghost)]
 use crate::stored::{extent, resolve_all};
 use crate::stored::{SpecStoredOp, StoredOp};
@@ -251,7 +251,7 @@ impl<D: Disk> Store<D> {
                 assert(new.take(k + 1).drop_last() =~= new.take(k as int));
                 assert(new.take(k + 1).last() == new[k as int]);
             }
-            if let Op::Write { data: at, .. } = &batch[k] {
+            if let Op::Edit { edit: Edit::Write { data: at, .. }, .. } = &batch[k] {
                 assert(extent(new[k as int]) == *at);
                 if at.addr > cap || at.len > cap - at.addr {
                     assert(!extent(new[k as int]).within(body.len()));
@@ -481,7 +481,7 @@ impl<D: Disk> Store<D> {
         let ghost kept = old + new;
         let image = Self::replayed(&ops, layout, Ghost(kept), Ghost(body))?;
         proof {
-            image.tree_is_replay(kept, body);
+            image.space_is_replay(kept, body);
             quiet.quiet_bytes_are_held(layout.log_at(head.half), head.len as int);
             assert forall|i: int| 0 <= i < kept.len() && extent(#[trigger] kept[i]).len > 0 implies quiet.holds(
                 extent(kept[i]).addr as int,

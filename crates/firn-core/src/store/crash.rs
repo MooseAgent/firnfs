@@ -127,7 +127,7 @@ pub(super) proof fn held_survives(
         held(d.write(at, data), part),
 {
     let w = d.write(at, data);
-    image.tree_is_replay(all, d.body);
+    image.space_is_replay(all, d.body);
     assert forall|i: int| 0 <= i < part.len() && extent(#[trigger] part[i]).len > 0 implies w.holds(
         extent(part[i]).addr as int,
         extent(part[i]).of(w.body),

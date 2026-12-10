@@ -9,22 +9,22 @@ use crate::disk::{Disk, Extent};
 use crate::model::Tree;
 #[cfg(verus_keep_ghost)]
 use crate::model::{
-    self, acyclic, apply_preserves_acyclic, apply_preserves_wf, init, init_acyclic, init_wf, wf,
+    self, acyclic, bare, bare_acyclic, bare_wf, edit_preserves_acyclic, edit_preserves_wf, wf,
 };
-use crate::model::{Error, Ino, Link, Meta, Op, BLOCK, FILE_MAX, NAME_MAX, ROOT};
-use crate::stored::StoredOp;
+use crate::model::{Edit, Error, Ino, Link, Meta, Vol, BLOCK, FILE_MAX, NAME_MAX, ROOT, SCRATCH};
+use crate::stored::StoredEdit;
 #[cfg(verus_keep_ghost)]
-use crate::stored::{covered, resolve};
+use crate::stored::{edit_covered, resolve_edit};
 use vstd::prelude::*;
 use vstd::slice::slice_to_vec;
 
 verus! {
 
-/// `got` and `post` are what the model prescribes: the new tree on success,
-/// the same error and an unchanged tree on failure.
-pub open spec fn refines(pre: Tree, post: Tree, got: Result<(), Error>, want: Result<Tree, Error>) -> bool {
+/// `got` and `post` are what the model prescribes: the new state on
+/// success, the same error and an unchanged state on failure.
+pub open spec fn refines<S>(pre: S, post: S, got: Result<(), Error>, want: Result<S, Error>) -> bool {
     match want {
-        Ok(tree) => got is Ok && post == tree,
+        Ok(state) => got is Ok && post == state,
         Err(e) => got == Err::<(), Error>(e) && post == pre,
     }
 }
@@ -106,7 +106,7 @@ impl Fs {
 
     pub fn new() -> (fs: Fs)
         ensures
-            forall|body: Seq<u8>| #[trigger] fs.inv(body) && fs.tree(body) == init(),
+            forall|body: Seq<u8>| #[trigger] fs.inv(body) && fs.tree(body) == bare(),
             forall|allowed: spec_fn(int) -> bool| #[trigger] fs.confined(allowed),
     {
         let mut nodes = Nodes::new();
@@ -116,14 +116,15 @@ impl Fs {
                 meta: Meta { mode: 0o40755, uid: 0, gid: 0, mtime: 0 },
                 link: None,
                 body: Body::Dir(Names::new()),
+                owner: SCRATCH,
             },
         );
         let fs = Fs { nodes };
         proof {
-            init_wf();
-            init_acyclic();
-            assert forall|body: Seq<u8>| #[trigger] fs.inv(body) && fs.tree(body) == init() by {
-                assert(fs.tree(body) =~= init());
+            bare_wf();
+            bare_acyclic();
+            assert forall|body: Seq<u8>| #[trigger] fs.inv(body) && fs.tree(body) == bare() by {
+                assert(fs.tree(body) =~= bare());
             }
         }
         fs
@@ -248,7 +249,7 @@ impl Fs {
         }
     }
 
-    fn set_link(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino, link: Option<Link<Vec<u8>>>)
+    fn set_link(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino, link: Option<Link<Vec<u8>>>, by: Vol)
         requires
             old(self).sound(),
             old(self).tree(body).contains_key(ino),
@@ -263,16 +264,18 @@ impl Fs {
                         Some(link) => Some(link@),
                         None => None,
                     },
+                    by,
                 ),
             ),
     {
         let mut node = self.take(Ghost(body), ino);
         node.link = link;
+        node.owner = by;
         self.put(Ghost(body), ino, node);
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
     }
 
-    fn insert_name(&mut self, Ghost(body): Ghost<Seq<u8>>, at: &Link<Vec<u8>>, ino: Ino)
+    fn insert_name(&mut self, Ghost(body): Ghost<Seq<u8>>, at: &Link<Vec<u8>>, ino: Ino, by: Vol)
         requires
             old(self).sound(),
             model::dir_at(old(self).tree(body), at.dir) is Ok,
@@ -281,16 +284,16 @@ impl Fs {
             Self::keeps(old(self), final(self)),
             final(self).tree(body) == old(self).tree(body).insert(
                 at.dir,
-                model::with_names(old(self).tree(body)[at.dir], old(self).tree(body)[at.dir].names().insert(at@.name, ino)),
+                model::with_names(old(self).tree(body)[at.dir], old(self).tree(body)[at.dir].names().insert(at@.name, ino), by),
             ),
     {
         let mut dir = self.take(Ghost(body), at.dir);
-        dir.insert_name(slice_to_vec(at.name.as_slice()), ino, Ghost(body));
+        dir.insert_name(slice_to_vec(at.name.as_slice()), ino, by, Ghost(body));
         self.put(Ghost(body), at.dir, dir);
         assert(self.tree(body) =~= old(self).tree(body).insert(at.dir, dir.model(body)));
     }
 
-    fn remove_name(&mut self, Ghost(body): Ghost<Seq<u8>>, at: &Link<Vec<u8>>)
+    fn remove_name(&mut self, Ghost(body): Ghost<Seq<u8>>, at: &Link<Vec<u8>>, by: Vol)
         requires
             old(self).sound(),
             model::dir_at(old(self).tree(body), at.dir) is Ok,
@@ -299,22 +302,22 @@ impl Fs {
             Self::keeps(old(self), final(self)),
             final(self).tree(body) == old(self).tree(body).insert(
                 at.dir,
-                model::with_names(old(self).tree(body)[at.dir], old(self).tree(body)[at.dir].names().remove(at@.name)),
+                model::with_names(old(self).tree(body)[at.dir], old(self).tree(body)[at.dir].names().remove(at@.name), by),
             ),
     {
         let mut dir = self.take(Ghost(body), at.dir);
-        dir.remove_name(at.name.as_slice(), Ghost(body));
+        dir.remove_name(at.name.as_slice(), by, Ghost(body));
         self.put(Ghost(body), at.dir, dir);
         assert(self.tree(body) =~= old(self).tree(body).insert(at.dir, dir.model(body)));
     }
 
-    fn create(&mut self, Ghost(body): Ghost<Seq<u8>>, at: &Link<Vec<u8>>, ino: Ino, dir: bool, meta: Meta) -> (done: Result<(), Error>)
+    fn create(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, at: &Link<Vec<u8>>, ino: Ino, dir: bool, meta: Meta) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
         ensures
             final(self).sound(),
             Self::keeps(old(self), final(self)),
-            refines(old(self).tree(body), final(self).tree(body), done, model::create(old(self).tree(body), at@, ino, dir, meta)),
+            refines(old(self).tree(body), final(self).tree(body), done, model::create(old(self).tree(body), by, at@, ino, dir, meta)),
     {
         if !valid_name(&at.name) {
             return Err(Error::Invalid);
@@ -326,14 +329,14 @@ impl Fs {
         if self.peek(Ghost(body), ino).is_some() {
             return Err(Error::Invalid);
         }
-        self.insert_name(Ghost(body), at, ino);
+        self.insert_name(Ghost(body), at, ino, by);
         let content = if dir {
             Body::Dir(Names::new())
         } else {
             Body::File(File::new())
         };
         let ghost linked = *self;
-        self.put(Ghost(body), ino, Node { meta, link: Some(copy(at)), body: content });
+        self.put(Ghost(body), ino, Node { meta, link: Some(copy(at)), body: content, owner: by });
         proof {
             assert forall|allowed: spec_fn(int) -> bool| linked.confined(allowed) implies #[trigger] self.confined(
                 allowed,
@@ -351,13 +354,13 @@ impl Fs {
         Ok(())
     }
 
-    fn unlink(&mut self, Ghost(body): Ghost<Seq<u8>>, at: &Link<Vec<u8>>) -> (done: Result<(), Error>)
+    fn unlink(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, at: &Link<Vec<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
         ensures
             final(self).sound(),
             Self::keeps(old(self), final(self)),
-            refines(old(self).tree(body), final(self).tree(body), done, model::unlink(old(self).tree(body), at@)),
+            refines(old(self).tree(body), final(self).tree(body), done, model::unlink(old(self).tree(body), by, at@)),
     {
         let names = self.dir_at(Ghost(body), at.dir)?;
         let Some(child) = names.get(at.name.as_slice()) else {
@@ -370,8 +373,8 @@ impl Fs {
         if !node.has_no_names(Ghost(body)) {
             return Err(Error::NotEmpty);
         }
-        self.remove_name(Ghost(body), at);
-        self.set_link(Ghost(body), child, None);
+        self.remove_name(Ghost(body), at, by);
+        self.set_link(Ghost(body), child, None, by);
         Ok(())
     }
 
@@ -408,13 +411,13 @@ impl Fs {
         }
     }
 
-    fn rename(&mut self, Ghost(body): Ghost<Seq<u8>>, from: &Link<Vec<u8>>, to: &Link<Vec<u8>>) -> (done: Result<(), Error>)
+    fn rename(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, from: &Link<Vec<u8>>, to: &Link<Vec<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
         ensures
             final(self).sound(),
             Self::keeps(old(self), final(self)),
-            refines(old(self).tree(body), final(self).tree(body), done, model::rename(old(self).tree(body), from@, to@)),
+            refines(old(self).tree(body), final(self).tree(body), done, model::rename(old(self).tree(body), by, from@, to@)),
     {
         if !valid_name(&to.name) {
             return Err(Error::Invalid);
@@ -451,15 +454,15 @@ impl Fs {
             if !node.has_no_names(Ghost(body)) {
                 return Err(Error::NotEmpty);
             }
-            self.set_link(Ghost(body), replaced, None);
+            self.set_link(Ghost(body), replaced, None, by);
         }
-        self.remove_name(Ghost(body), from);
-        self.insert_name(Ghost(body), to, moved);
-        self.set_link(Ghost(body), moved, Some(copy(to)));
+        self.remove_name(Ghost(body), from, by);
+        self.insert_name(Ghost(body), to, moved, by);
+        self.set_link(Ghost(body), moved, Some(copy(to)), by);
         Ok(())
     }
 
-    fn write(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino, off: u64, at: Extent, mtime: u64) -> (done: Result<
+    fn write(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, ino: Ino, off: u64, at: Extent, mtime: u64) -> (done: Result<
         (),
         Error,
     >)
@@ -473,7 +476,7 @@ impl Fs {
                 old(self).tree(body),
                 final(self).tree(body),
                 done,
-                model::write(old(self).tree(body), ino, off, at.of(body), mtime),
+                model::write(old(self).tree(body), by, ino, off, at.of(body), mtime),
             ),
             forall|allowed: spec_fn(int) -> bool|
                 old(self).confined(allowed) && (forall|i: int|
@@ -489,13 +492,13 @@ impl Fs {
             return Err(Error::Invalid);
         }
         let mut node = self.take(Ghost(body), ino);
-        node.write(off, at, mtime, Ghost(body));
+        node.write(off, at, mtime, by, Ghost(body));
         self.put(Ghost(body), ino, node);
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
         Ok(())
     }
 
-    fn truncate(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino, len: u64, mtime: u64) -> (done: Result<(), Error>)
+    fn truncate(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, ino: Ino, len: u64, mtime: u64) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
         ensures
@@ -505,7 +508,7 @@ impl Fs {
                 old(self).tree(body),
                 final(self).tree(body),
                 done,
-                model::truncate(old(self).tree(body), ino, len, mtime),
+                model::truncate(old(self).tree(body), by, ino, len, mtime),
             ),
     {
         let size = self.size_of(Ghost(body), ino)?;
@@ -516,25 +519,26 @@ impl Fs {
             return Err(Error::Invalid);
         }
         let mut node = self.take(Ghost(body), ino);
-        node.resize(len, mtime, Ghost(body));
+        node.resize(len, mtime, by, Ghost(body));
         self.put(Ghost(body), ino, node);
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
         Ok(())
     }
 
-    fn set_meta(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino, meta: Meta) -> (done: Result<(), Error>)
+    fn set_meta(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, ino: Ino, meta: Meta) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
         ensures
             final(self).sound(),
             Self::keeps(old(self), final(self)),
-            refines(old(self).tree(body), final(self).tree(body), done, model::set_meta(old(self).tree(body), ino, meta)),
+            refines(old(self).tree(body), final(self).tree(body), done, model::set_meta(old(self).tree(body), by, ino, meta)),
     {
         if self.peek(Ghost(body), ino).is_none() {
             return Err(Error::NotFound);
         }
         let mut node = self.take(Ghost(body), ino);
         node.meta = meta;
+        node.owner = by;
         self.put(Ghost(body), ino, node);
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
         Ok(())
@@ -641,10 +645,11 @@ impl Fs {
         eq
     }
 
-    pub fn apply(&mut self, op: &StoredOp, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
+    /// Applies `e` as volume `by`.
+    pub fn apply(&mut self, e: &StoredEdit, by: Vol, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
-            crate::stored::extent(op@).within(body.len()),
+            crate::stored::edit_extent(e@).within(body.len()),
             body.len() <= u64::MAX,
         ensures
             final(self).inv(body),
@@ -652,23 +657,23 @@ impl Fs {
                 old(self).tree(body),
                 final(self).tree(body),
                 done,
-                model::apply(old(self).tree(body), resolve(op@, body)),
+                model::edit(old(self).tree(body), by, resolve_edit(e@, body)),
             ),
             forall|allowed: spec_fn(int) -> bool|
-                old(self).confined(allowed) && covered(op@, allowed) ==> #[trigger] final(self).confined(allowed),
+                old(self).confined(allowed) && edit_covered(e@, allowed) ==> #[trigger] final(self).confined(allowed),
     {
-        let done = match op {
-            Op::Create { at, ino, dir, meta } => self.create(Ghost(body), at, *ino, *dir, *meta),
-            Op::Unlink { at } => self.unlink(Ghost(body), at),
-            Op::Rename { from, to } => self.rename(Ghost(body), from, to),
-            Op::Write { ino, off, data, mtime } => self.write(Ghost(body), *ino, *off, *data, *mtime),
-            Op::Truncate { ino, len, mtime } => self.truncate(Ghost(body), *ino, *len, *mtime),
-            Op::SetMeta { ino, meta } => self.set_meta(Ghost(body), *ino, *meta),
-            Op::Reap { ino } => self.reap(Ghost(body), *ino),
+        let done = match e {
+            Edit::Create { at, ino, dir, meta } => self.create(Ghost(body), by, at, *ino, *dir, *meta),
+            Edit::Unlink { at } => self.unlink(Ghost(body), by, at),
+            Edit::Rename { from, to } => self.rename(Ghost(body), by, from, to),
+            Edit::Write { ino, off, data, mtime } => self.write(Ghost(body), by, *ino, *off, *data, *mtime),
+            Edit::Truncate { ino, len, mtime } => self.truncate(Ghost(body), by, *ino, *len, *mtime),
+            Edit::SetMeta { ino, meta } => self.set_meta(Ghost(body), by, *ino, *meta),
+            Edit::Reap { ino } => self.reap(Ghost(body), *ino),
         };
         proof {
-            apply_preserves_wf(old(self).tree(body), resolve(op@, body));
-            apply_preserves_acyclic(old(self).tree(body), resolve(op@, body));
+            edit_preserves_wf(old(self).tree(body), by, resolve_edit(e@, body));
+            edit_preserves_acyclic(old(self).tree(body), by, resolve_edit(e@, body));
         }
         done
     }

@@ -1,5 +1,5 @@
 #[cfg(verus_keep_ghost)]
-use super::{op::*, state::*};
+use super::{edit::*, state::*};
 use vstd::prelude::*;
 
 verus! {

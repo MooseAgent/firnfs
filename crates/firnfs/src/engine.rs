@@ -3,9 +3,9 @@
 //! kernel reference counts.
 
 use firn_core::disk::FileDisk;
-use firn_core::model::{Ino, Link, Op, ROOT};
+use firn_core::model::{Edit, Ino, Link, Op, Vol, ROOT};
 use firn_core::store::{Store, StoreError};
-use firn_core::stored::StoredOp;
+use firn_core::stored::StoredEdit;
 use firn_core::tree::Node;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -21,6 +21,9 @@ pub enum Durability {
     /// work; ordering still holds.
     Relaxed,
 }
+
+/// The volume the mount shows.
+pub const HOME: Vol = 1;
 
 pub struct Engine {
     state: RwLock<State>,
@@ -72,7 +75,11 @@ impl Engine {
     ) -> Result<Arc<Engine>, StoreError> {
         let mut store = Store::recover(disk)?;
         store.set_hash_budget(tuning.hash_budget);
-        let next_ino = store.fs().nodes().last().unwrap_or(ROOT) + 1;
+        let next_ino = (store.vols().iter())
+            .filter_map(|(_, volume)| volume.fs.nodes().last())
+            .max()
+            .unwrap_or(ROOT)
+            + 1;
         let mut state = State {
             store,
             next_ino,
@@ -197,7 +204,7 @@ impl State {
     }
 
     pub fn node(&self, ino: Ino) -> Option<&Node> {
-        self.store.fs().nodes().get(ino)
+        self.store.vols().volume(HOME)?.fs.nodes().get(ino)
     }
 
     /// A full device may be mostly garbage, so checkpoint once before giving
@@ -215,12 +222,13 @@ impl State {
         }
     }
 
-    pub fn mutate(&mut self, op: StoredOp) -> Result<(), StoreError> {
+    pub fn mutate(&mut self, edit: StoredEdit) -> Result<(), StoreError> {
+        let op = Op::Edit { vol: HOME, edit };
         self.retrying(|state| state.store.mutate(&op))
     }
 
     pub fn read(&self, ino: Ino, off: u64, len: usize) -> Result<Vec<u8>, StoreError> {
-        self.store.read(ino, off, len)
+        self.store.read(HOME, ino, off, len)
     }
 
     /// Writes `data` at `off`. A retry after a checkpoint made room repeats
@@ -229,11 +237,11 @@ impl State {
         if data.is_empty() {
             return Ok(());
         }
-        self.retrying(|state| state.store.pwrite(ino, off, data, mtime))
+        self.retrying(|state| state.store.pwrite(HOME, ino, off, data, mtime))
     }
 
     pub fn truncate(&mut self, ino: Ino, len: u64, mtime: u64) -> Result<(), StoreError> {
-        self.retrying(|state| state.store.ptruncate(ino, len, mtime))
+        self.retrying(|state| state.store.ptruncate(HOME, ino, len, mtime))
     }
 
     /// A checkpoint that finds no room changes nothing and is not an error:
@@ -256,18 +264,19 @@ impl State {
     fn reap_if_orphan(&mut self, ino: Ino) {
         if ino != ROOT && self.node(ino).is_some_and(|node| node.link.is_none()) {
             // Failure leaves the orphan for the next mount to reap.
-            let _ = self.store.mutate(&Op::Reap { ino });
+            let _ = self.mutate(Edit::Reap { ino });
         }
     }
 
     fn reap_orphans(&mut self) -> Result<(), StoreError> {
-        let orphans: Vec<Ino> = (self.store.fs().nodes().iter())
+        let orphans: Vec<Ino> = (self.store.vols().volume(HOME).into_iter())
+            .flat_map(|volume| volume.fs.nodes().iter())
             .filter(|(ino, node)| *ino != ROOT && node.link.is_none())
             .map(|(ino, _)| ino)
             .collect();
         orphans
             .into_iter()
-            .try_for_each(|ino| self.store.mutate(&Op::Reap { ino }))
+            .try_for_each(|ino| self.mutate(Edit::Reap { ino }))
     }
 }
 

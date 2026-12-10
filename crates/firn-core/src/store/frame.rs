@@ -182,7 +182,7 @@ impl<D: Disk> Store<D> {
         let d = self.disk.model();
         let all = self.all();
         let (kept, mid, sure) = (self.kept(), self.mid@, self.held_ops@);
-        image.tree_is_replay(all, d.body);
+        image.space_is_replay(all, d.body);
         Self::write_misses(d, image, all, at, data);
         self.within_all();
         if self.flying {
@@ -209,7 +209,7 @@ impl<D: Disk> Store<D> {
                 ),
     {
         let w = d.write(at, data);
-        image.tree_is_replay(ops, d.body);
+        image.space_is_replay(ops, d.body);
         assert forall|i: int| 0 <= i < ops.len() implies extent(#[trigger] ops[i]).of(w.body) == extent(ops[i]).of(
             d.body,
         ) by {
@@ -242,7 +242,7 @@ impl<D: Disk> Store<D> {
                 let w = d.write(at, data);
                 &&& self.inv_on(w)
                 &&& w.body.len() == d.body.len()
-                &&& self.image.tree(w.body) == self.image.tree(d.body)
+                &&& self.image.space(w.body) == self.image.space(d.body)
                 &&& resolve_all(self.kept(), w.body) == resolve_all(self.kept(), d.body)
                 &&& resolve_all(self.batch(), w.body) == resolve_all(self.batch(), d.body)
                 &&& resolve_all(self.queue(), w.body) == resolve_all(self.queue(), d.body)
@@ -254,7 +254,7 @@ impl<D: Disk> Store<D> {
         let all = self.all();
         let log_at = self.layout.log_at(self.head.half);
         let log = log_in(d.body, self.head.half, self.head.len);
-        self.image.tree_is_replay(all, d.body);
+        self.image.space_is_replay(all, d.body);
         assert forall|a: int| self.image.marked(a) implies d.body[a] == w.body[a] by {
             assert(self.layout.in_data(a));
         }
@@ -279,7 +279,7 @@ impl<D: Disk> Store<D> {
             !self.failed,
             self.inv(),
             before.inv(self.all(), self.disk.model().body),
-            self.image.same_fs(&before),
+            self.image.same_vols(&before),
             before.layout() == self.layout,
             self.layout.in_data(at),
             0 <= at,
@@ -291,7 +291,7 @@ impl<D: Disk> Store<D> {
                 let d = self.disk.model();
                 let w = d.write(at, data);
                 &&& self.inv_on(w)
-                &&& self.image.tree(w.body) == self.image.tree(d.body)
+                &&& self.image.space(w.body) == self.image.space(d.body)
                 &&& resolve_all(self.kept(), w.body) == resolve_all(self.kept(), d.body)
                 &&& resolve_all(self.batch(), w.body) == resolve_all(self.batch(), d.body)
                 &&& resolve_all(self.queue(), w.body) == resolve_all(self.queue(), d.body)
@@ -303,7 +303,7 @@ impl<D: Disk> Store<D> {
         let half = self.head.half;
         let log_at = self.layout.log_at(half);
         let log = log_in(d.body, half, self.head.len);
-        before.tree_is_replay(all, d.body);
+        before.space_is_replay(all, d.body);
         assert forall|a: int| before.marked(a) implies d.body[a] == w.body[a] by {
             assert(before.layout().in_data(a));
         }
@@ -406,7 +406,7 @@ impl<D: Disk> Store<D> {
     {
         let run = set_int_range(at, at + data.len());
         range_set_properties::<int>(at, at + data.len());
-        image.tree_is_replay(all, body);
+        image.space_is_replay(all, body);
         assert forall|i: int| 0 <= i < part.len() implies late.union(run).disjoint(
             set_int_range(extent(#[trigger] part[i]).addr as int, extent(part[i]).addr + extent(part[i]).len),
         ) by {
@@ -428,7 +428,7 @@ impl<D: Disk> Store<D> {
         ensures
             held(d.sync(), ops),
     {
-        image.tree_is_replay(ops, d.body);
+        image.space_is_replay(ops, d.body);
         assert forall|i: int| 0 <= i < ops.len() && extent(#[trigger] ops[i]).len > 0 implies d.sync().holds(
             extent(ops[i]).addr as int,
             extent(ops[i]).of(d.body),

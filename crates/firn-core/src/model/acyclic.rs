@@ -1,5 +1,5 @@
 #[cfg(verus_keep_ghost)]
-use super::{history::*, op::*, state::*};
+use super::{edit::*, state::*};
 use vstd::prelude::*;
 
 verus! {
@@ -15,11 +15,11 @@ pub open spec fn acyclic(t: Tree) -> bool {
     exists|rank: spec_fn(Ino) -> nat| ranked(t, rank)
 }
 
-pub proof fn init_acyclic()
+pub proof fn bare_acyclic()
     ensures
-        acyclic(init()),
+        acyclic(bare()),
 {
-    assert(ranked(init(), |i: Ino| 0nat));
+    assert(ranked(bare(), |i: Ino| 0nat));
 }
 
 proof fn same_parents(t: Tree, u: Tree)
@@ -81,14 +81,14 @@ pub proof fn descends_steps(t: Tree, top: Ino, i: Ino)
     }
 }
 
-proof fn create_acyclic(t: Tree, at: Entry, ino: Ino, dir: bool, meta: Meta)
+proof fn create_acyclic(t: Tree, by: Vol, at: Entry, ino: Ino, dir: bool, meta: Meta)
     requires
         wf(t),
         acyclic(t),
     ensures
-        create(t, at, ino, dir, meta) matches Ok(u) ==> acyclic(u),
+        create(t, by, at, ino, dir, meta) matches Ok(u) ==> acyclic(u),
 {
-    if let Ok(u) = create(t, at, ino, dir, meta) {
+    if let Ok(u) = create(t, by, at, ino, dir, meta) {
         let rank = choose|rank: spec_fn(Ino) -> nat| ranked(t, rank);
         let grown = |i: Ino|
             if i == ino {
@@ -110,14 +110,14 @@ proof fn create_acyclic(t: Tree, at: Entry, ino: Ino, dir: bool, meta: Meta)
 
 /// Moving a subtree shifts its ranks to sit one above the new parent. The
 /// new parent keeps its rank because it is not in the subtree.
-proof fn rename_acyclic(t: Tree, from: Entry, to: Entry)
+proof fn rename_acyclic(t: Tree, by: Vol, from: Entry, to: Entry)
     requires
         wf(t),
         acyclic(t),
     ensures
-        rename(t, from, to) matches Ok(u) ==> acyclic(u),
+        rename(t, by, from, to) matches Ok(u) ==> acyclic(u),
 {
-    if let Ok(u) = rename(t, from, to) {
+    if let Ok(u) = rename(t, by, from, to) {
         if from != to {
             let rank = choose|rank: spec_fn(Ino) -> nat| ranked(t, rank);
             let moved = target(t, from);
@@ -155,35 +155,19 @@ proof fn rename_acyclic(t: Tree, from: Entry, to: Entry)
     }
 }
 
-/// No operation closes a loop of parent links.
-pub proof fn apply_preserves_acyclic(t: Tree, op: SpecOp)
+/// No edit closes a loop of parent links.
+pub proof fn edit_preserves_acyclic(t: Tree, by: Vol, e: SpecEdit)
     requires
         wf(t),
         acyclic(t),
     ensures
-        apply(t, op) matches Ok(u) ==> acyclic(u),
+        edit(t, by, e) matches Ok(u) ==> acyclic(u),
 {
-    if let Ok(u) = apply(t, op) {
-        match op {
-            Op::Create { at, ino, dir, meta } => create_acyclic(t, at, ino, dir, meta),
-            Op::Rename { from, to } => rename_acyclic(t, from, to),
+    if let Ok(u) = edit(t, by, e) {
+        match e {
+            Edit::Create { at, ino, dir, meta } => create_acyclic(t, by, at, ino, dir, meta),
+            Edit::Rename { from, to } => rename_acyclic(t, by, from, to),
             _ => same_parents(t, u),
-        }
-    }
-}
-
-pub proof fn replay_acyclic(ops: Seq<SpecOp>)
-    ensures
-        replay(ops) matches Some(tree) ==> acyclic(tree),
-    decreases ops.len(),
-{
-    if ops.len() == 0 {
-        init_acyclic();
-    } else {
-        replay_acyclic(ops.drop_last());
-        replay_wf(ops.drop_last());
-        if let Some(tree) = replay(ops.drop_last()) {
-            apply_preserves_acyclic(tree, ops.last());
         }
     }
 }

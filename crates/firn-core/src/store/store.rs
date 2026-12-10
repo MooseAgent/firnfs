@@ -13,14 +13,14 @@ use crate::disk::DiskView;
 use crate::disk::{Crashed, Disk, Done, Extent, IoError, Pending};
 use crate::hash::Hasher;
 #[cfg(verus_keep_ghost)]
-use crate::model::{apply, file_at, init, lookup, read, replay};
-use crate::model::{Error, Ino, Op, Tree, BLOCK, FILE_MAX};
+use crate::model::{apply, file_at, init, lookup, read, replay, tree_of};
+use crate::model::{Edit, Error, Ino, Op, Space, Vol, BLOCK, FILE_MAX};
 #[cfg(verus_keep_ghost)]
 use crate::model::{Link, SpecOp};
 #[cfg(verus_keep_ghost)]
 use crate::stored::{extent, resolve, resolve_all};
 use crate::stored::{SpecStoredOp, StoredOp};
-use crate::tree::{Fs, ReadError};
+use crate::tree::{ReadError, Volumes};
 #[cfg(verus_keep_ghost)]
 use crate::wire::{all_encodable, dec_log, enc_log};
 use crate::wire::{op_len, put_op, Head, WRITE_LEN};
@@ -30,6 +30,12 @@ use vstd::set_lib::set_int_range;
 use vstd::slice::slice_subrange;
 
 verus! {
+
+/// Whether `op` carries file data. Such an operation goes through
+/// `write_run`, which puts the data on the device first.
+pub open spec fn writes(op: SpecStoredOp) -> bool {
+    op matches Op::Edit { edit, .. } && edit is Write
+}
 
 /// A flush the store has begun. Wait for it without holding the store.
 pub struct Ticket {
@@ -112,10 +118,10 @@ pub struct Store<D: Disk> {
 pub const HASH_BUDGET: u64 = 128 * 1024;
 
 impl<D: Disk> View for Store<D> {
-    type V = Tree;
+    type V = Space;
 
-    open(super) spec fn view(&self) -> Tree {
-        self.image.tree(self.disk.model().body)
+    open(super) spec fn view(&self) -> Space {
+        self.image.space(self.disk.model().body)
     }
 }
 
@@ -286,7 +292,7 @@ impl<D: Disk> Store<D> {
             replay(self.durable() + self.flushing() + self.pending()) == Some(self@),
     {
         let body = self.disk.model().body;
-        self.image.tree_is_replay(self.all(), body);
+        self.image.space_is_replay(self.all(), body);
         assert(resolve_all(self.all(), body) =~= self.durable() + self.flushing() + self.pending());
     }
 
@@ -304,24 +310,24 @@ impl<D: Disk> Store<D> {
             match done {
                 Ok(()) => {
                     &&& !final(self).failed()
-                    &&& !(op is Write)
-                    &&& apply(old(self)@, resolve(op@, Seq::empty())) == Ok::<Tree, Error>(final(self)@)
+                    &&& !writes(op@)
+                    &&& apply(old(self)@, resolve(op@, Seq::empty())) == Ok::<Space, Error>(final(self)@)
                     &&& final(self).pending() == old(self).pending().push(resolve(op@, Seq::empty()))
                 },
                 Err(e) => {
                     &&& final(self)@ == old(self)@
                     &&& final(self).pending() == old(self).pending()
-                    &&& !(op is Write) ==> (e matches StoreError::Fs(e) ==> apply(
+                    &&& !writes(op@) ==> (e matches StoreError::Fs(e) ==> apply(
                         old(self)@,
                         resolve(op@, Seq::empty()),
-                    ) == Err::<Tree, Error>(e))
+                    ) == Err::<Space, Error>(e))
                 },
             },
     {
         if self.failed {
             return Err(StoreError::Io);
         }
-        if let Op::Write { .. } = op {
+        if let Op::Edit { edit: Edit::Write { .. }, .. } = op {
             return Err(StoreError::Fs(Error::Invalid));
         }
         let ghost body = self.disk.model().body;
@@ -348,7 +354,7 @@ impl<D: Disk> Store<D> {
             match done {
                 Ok(()) => {
                     let did = resolve(op@, old(self).disk.model().body);
-                    &&& apply(old(self)@, did) == Ok::<Tree, Error>(final(self)@)
+                    &&& apply(old(self)@, did) == Ok::<Space, Error>(final(self)@)
                     &&& final(self).pending() == old(self).pending().push(did)
                 },
                 Err(e) => {
@@ -357,7 +363,7 @@ impl<D: Disk> Store<D> {
                     &&& e matches StoreError::Fs(e) ==> apply(
                         old(self)@,
                         resolve(op@, old(self).disk.model().body),
-                    ) == Err::<Tree, Error>(e)
+                    ) == Err::<Space, Error>(e)
                 },
             },
     {
@@ -403,6 +409,7 @@ impl<D: Disk> Store<D> {
     /// whatever happens here.
     pub fn write_run_within(
         &mut self,
+        vol: Vol,
         ino: Ino,
         off: u64,
         data: &[u8],
@@ -422,10 +429,10 @@ impl<D: Disk> Store<D> {
                 == old(self).flushing(),
             match done {
                 Ok(n) => {
-                    let op = Op::Write { ino, off, data: data@.take(n as int), mtime };
+                    let op = Op::Edit { vol, edit: Edit::Write { ino, off, data: data@.take(n as int), mtime } };
                     &&& !final(self).failed()
                     &&& 0 < n <= data.len()
-                    &&& apply(old(self)@, op) == Ok::<Tree, Error>(final(self)@)
+                    &&& apply(old(self)@, op) == Ok::<Space, Error>(final(self)@)
                     &&& final(self).pending() == old(self).pending().push(op)
                 },
                 Err(_) => final(self).failed() || (final(self)@ == old(self)@ && final(self).pending() == old(
@@ -441,7 +448,7 @@ impl<D: Disk> Store<D> {
         }
         let run = self.place(data, Ghost(allowed))?;
         let n = run.len as usize;
-        let op = Op::Write { ino, off, data: run, mtime };
+        let op = Op::Edit { vol, edit: Edit::Write { ino, off, data: run, mtime } };
         self.record(&op, slice_subrange(data, 0, n))?;
         Ok(n)
     }
@@ -498,7 +505,7 @@ impl<D: Disk> Store<D> {
         let chunk = slice_subrange(data, 0, n);
         let ghost written = idle.write(run.addr as int, chunk@);
         proof {
-            self.image.tree_is_replay(ops, idle.body);
+            self.image.space_is_replay(ops, idle.body);
             assert(self.image.marked(run.addr as int));
             self.data_write_keeps_inv(before, run.addr as int, chunk@);
             self.crash_allowed(written, allowed);
@@ -512,63 +519,68 @@ impl<D: Disk> Store<D> {
         Ok(run)
     }
 
-    pub fn read(&self, ino: Ino, off: u64, len: usize) -> (data: Result<Vec<u8>, StoreError>)
+    pub fn read(&self, vol: Vol, ino: Ino, off: u64, len: usize) -> (data: Result<Vec<u8>, StoreError>)
         requires
             self.inv(),
         ensures
-            match data {
-                Ok(data) => read(self@, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(data@),
-                Err(StoreError::Fs(e)) => !self.failed() ==> read(self@, ino, off as nat, len as nat) == Err::<
-                    Seq<u8>,
-                    Error,
-                >(e),
-                Err(_) => true,
+            match (data, tree_of(self@, vol)) {
+                (Ok(data), Ok(tree)) => read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(data@),
+                (Ok(_), Err(_)) => false,
+                (Err(StoreError::Fs(e)), Ok(tree)) => !self.failed() ==> read(tree, ino, off as nat, len as nat)
+                    == Err::<Seq<u8>, Error>(e),
+                (Err(StoreError::Fs(e)), Err(gone)) => !self.failed() ==> e == gone,
+                (Err(_), _) => true,
             },
     {
         if self.failed {
             return Err(StoreError::Io);
         }
-        match self.image.read(&self.disk, ino, off, len, Ghost(self.all())) {
+        match self.image.read(&self.disk, vol, ino, off, len, Ghost(self.all())) {
             Ok(data) => Ok(data),
             Err(ReadError::Fs(e)) => Err(StoreError::Fs(e)),
             Err(ReadError::Io) => Err(StoreError::Io),
         }
     }
 
-    pub fn lookup(&self, dir: Ino, name: &[u8]) -> (found: Result<Ino, StoreError>)
+    pub fn lookup(&self, vol: Vol, dir: Ino, name: &[u8]) -> (found: Result<Ino, StoreError>)
         requires
             self.inv(),
         ensures
-            !self.failed() ==> match found {
-                Ok(ino) => lookup(self@, Link { dir, name: name@ }) == Ok::<Ino, Error>(ino),
-                Err(StoreError::Fs(e)) => lookup(self@, Link { dir, name: name@ }) == Err::<Ino, Error>(e),
-                Err(_) => false,
+            !self.failed() ==> match (found, tree_of(self@, vol)) {
+                (Ok(ino), Ok(tree)) => lookup(tree, Link { dir, name: name@ }) == Ok::<Ino, Error>(ino),
+                (Err(StoreError::Fs(e)), Ok(tree)) => lookup(tree, Link { dir, name: name@ }) == Err::<Ino, Error>(e),
+                (Err(StoreError::Fs(e)), Err(gone)) => e == gone,
+                _ => false,
             },
     {
         if self.failed {
             return Err(StoreError::Io);
         }
-        match self.image.lookup(dir, name, Ghost(self.all()), Ghost(self.disk.model().body)) {
+        match self.image.lookup(vol, dir, name, Ghost(self.all()), Ghost(self.disk.model().body)) {
             Ok(ino) => Ok(ino),
             Err(e) => Err(StoreError::Fs(e)),
         }
     }
 
     /// The size of a file.
-    pub fn size(&self, ino: Ino) -> (size: Result<u64, StoreError>)
+    pub fn size(&self, vol: Vol, ino: Ino) -> (size: Result<u64, StoreError>)
         requires
             self.inv(),
         ensures
             match size {
-                Ok(size) => !self.failed() && file_at(self@, ino) is Ok && size == self@[ino].data().len(),
-                Err(StoreError::Fs(e)) => !self.failed() && file_at(self@, ino) == Err::<(), Error>(e),
+                Ok(size) => !self.failed() && (tree_of(self@, vol) matches Ok(tree) && file_at(tree, ino) is Ok
+                    && size == tree[ino].data().len()),
+                Err(StoreError::Fs(e)) => !self.failed() && match tree_of(self@, vol) {
+                    Ok(tree) => file_at(tree, ino) == Err::<(), Error>(e),
+                    Err(gone) => e == gone,
+                },
                 Err(_) => true,
             },
     {
         if self.failed {
             return Err(StoreError::Io);
         }
-        match self.image.size(ino, Ghost(self.all()), Ghost(self.disk.model().body)) {
+        match self.image.size(vol, ino, Ghost(self.all()), Ghost(self.disk.model().body)) {
             Ok(size) => Ok(size),
             Err(e) => Err(StoreError::Fs(e)),
         }
@@ -599,8 +611,8 @@ impl<D: Disk> Store<D> {
         self.image.free_blocks()
     }
 
-    pub fn fs(&self) -> &Fs {
-        self.image.fs()
+    pub fn vols(&self) -> &Volumes {
+        self.image.vols()
     }
 
     pub(super) fn log_at(&self, half: u64) -> (at: u64)
@@ -613,7 +625,7 @@ impl<D: Disk> Store<D> {
             at + self.layout.room <= self.layout.data_at <= self.disk.model().body.len(),
     {
         proof {
-            self.image.tree_is_replay(self.all(), self.disk.model().body);
+            self.image.space_is_replay(self.all(), self.disk.model().body);
         }
         if half == 0 {
             0
@@ -652,7 +664,7 @@ impl<D: Disk> Store<D> {
     }
 
     /// `write_run_within` under the tightest contract.
-    pub fn write_run(&mut self, ino: Ino, off: u64, data: &[u8], mtime: u64) -> (done: Result<usize, StoreError>)
+    pub fn write_run(&mut self, vol: Vol, ino: Ino, off: u64, data: &[u8], mtime: u64) -> (done: Result<usize, StoreError>)
         requires
             old(self).inv(),
             data.len() > 0,
@@ -661,6 +673,7 @@ impl<D: Disk> Store<D> {
     {
         let ghost (durable, flushing) = (self.durable(), self.flushing());
         self.write_run_within(
+            vol,
             ino,
             off,
             data,

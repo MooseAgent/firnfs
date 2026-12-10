@@ -537,7 +537,47 @@ fn walk<'a>(level: &'a Level, span: u64, base: Ino, out: &mut Vec<(Ino, &'a Node
     }
 }
 
+type Change<'a> = (Ino, Option<&'a Node>, Option<&'a Node>);
+
+fn differ<'a>(
+    a: Option<&'a Level>,
+    b: Option<&'a Level>,
+    span: u64,
+    base: Ino,
+    out: &mut Vec<Change<'a>>,
+) {
+    for slot in 0..FAN {
+        // Slots of the root past the last inode are never filled.
+        let at = base.wrapping_add((slot as u64).wrapping_mul(span));
+        if span == 1 {
+            let val = |l: Option<&'a Level>| l.and_then(|l| l.vals[slot].as_ref());
+            match (val(a), val(b)) {
+                (None, None) => {}
+                (Some(x), Some(y)) if Arc::ptr_eq(x, y) => {}
+                (x, y) => out.push((at, x.map(|x| &**x), y.map(|y| &**y))),
+            }
+        } else {
+            let kid = |l: Option<&'a Level>| l.and_then(|l| l.kids[slot].as_ref());
+            match (kid(a), kid(b)) {
+                (None, None) => {}
+                (Some(x), Some(y)) if Arc::ptr_eq(x, y) => {}
+                (x, y) => differ(x.map(|x| &**x), y.map(|y| &**y), span / FAN as u64, at, out),
+            }
+        }
+    }
+}
+
 impl Nodes {
+    /// Inodes at which the two maps do not share a node, with the node
+    /// each has. Takes time in what differs, not in what the maps hold.
+    pub fn diff<'a>(&'a self, other: &'a Nodes) -> Vec<Change<'a>> {
+        let mut out = Vec::new();
+        if !Arc::ptr_eq(&self.root, &other.root) {
+            differ(Some(&self.root), Some(&other.root), TOP, 0, &mut out);
+        }
+        out
+    }
+
     pub fn len(&self) -> usize {
         self.count
     }

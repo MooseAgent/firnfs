@@ -438,7 +438,7 @@ impl<D: Disk> Store<D> {
         let moved = w.write_head(1 - self.slot, enc_head(next));
         let old_log = log_in(body, half, self.head.len);
         dec_head_inverts_enc(next);
-        self.image.tree_is_replay(self.all(), body);
+        self.image.space_is_replay(self.all(), body);
         self.tip_fits(tip, body);
         dec_log_inverts_enc(mid);
         dec_log_inverts_enc(tip);
@@ -458,7 +458,7 @@ impl<D: Disk> Store<D> {
             fit(tip, body.len()),
     {
         self.within_all();
-        self.image.tree_is_replay(self.all(), body);
+        self.image.space_is_replay(self.all(), body);
         assert forall|i: int| 0 <= i < tip.len() implies extent(#[trigger] tip[i]).within(body.len()) by {
             let j = choose|j: int| 0 <= j < self.all().len() && self.all()[j] == tip[i];
             assert(extent(self.all()[j]).within(body.len()));
@@ -798,7 +798,7 @@ impl<D: Disk> Store<D> {
     {
         let e = d.flush_end();
         let late = d.late.unwrap();
-        self.image.tree_is_replay(self.all(), d.body);
+        self.image.space_is_replay(self.all(), d.body);
         self.within_all();
         d.held_bytes_survive_flush(self.layout.log_at(self.head.half), log_in(d.body, self.head.half, self.head.len));
         if self.flying {
@@ -839,7 +839,7 @@ impl<D: Disk> Store<D> {
         ensures
             held(d.flush_end(), part),
     {
-        image.tree_is_replay(all, d.body);
+        image.space_is_replay(all, d.body);
         assert forall|i: int| 0 <= i < part.len() implies extent(#[trigger] part[i]).within(d.body.len()) && (extent(
             part[i],
         ).len > 0 ==> d.flush_end().holds(extent(part[i]).addr as int, extent(part[i]).of(d.body))) by {
@@ -869,7 +869,7 @@ impl<D: Disk> Store<D> {
         let all = self.all();
         let (kept, batch, queue) = (self.kept(), self.batch(), self.queue());
         let front = self.held_ops@ + self.wait_ops@;
-        self.image.tree_is_replay(all, d.body);
+        self.image.space_is_replay(all, d.body);
         Self::sync_holds_all(d, self.image, all);
         d.synced_bytes_are_held(self.layout.log_at(self.head.half), self.reach() as int);
         d.synced_bytes_are_held(self.layout.log_at(self.head.half), self.head.len as int);

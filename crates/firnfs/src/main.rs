@@ -3,9 +3,9 @@ mod engine;
 mod fuse;
 mod probe;
 
-use engine::{Durability, Engine, Tuning};
+use engine::{Durability, Engine, Tuning, HOME};
 use firn_core::disk::FileDisk;
-use firn_core::model::{Meta, Op, ROOT};
+use firn_core::model::{Edit, Meta, Op, ROOT, SCRATCH};
 use firn_core::store::Store;
 use std::path::Path;
 use std::process::ExitCode;
@@ -89,9 +89,17 @@ fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
         gid,
         mtime: attr::now(),
     };
-    store
-        .mutate(&Op::SetMeta { ino: ROOT, meta })
-        .map_err(|e| format!("format: {e:?}"))?;
+    let fork = Op::Fork {
+        from: SCRATCH,
+        to: HOME,
+    };
+    let own = Op::Edit {
+        vol: HOME,
+        edit: Edit::SetMeta { ino: ROOT, meta },
+    };
+    for op in [fork, own] {
+        store.mutate(&op).map_err(|e| format!("format: {e:?}"))?;
+    }
     store.commit().map_err(|e| format!("format: {e:?}"))?;
     Ok(())
 }

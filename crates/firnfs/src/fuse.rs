@@ -1,8 +1,8 @@
 //! FUSE requests in, core operations out.
 
 use crate::attr::{attr, errno, file_type, nanos, now, PERM_MASK};
-use crate::engine::{link, Engine, State};
-use firn_core::model::{Ino, Meta, Op as CoreOp, BLOCK, NAME_MAX, ROOT};
+use crate::engine::{link, Engine, State, HOME};
+use firn_core::model::{Edit, Ino, Meta, BLOCK, NAME_MAX, ROOT};
 use firn_core::tree::Body;
 use firn_fuse::abi::{
     AttrOut, EntryOut, InHeader, OpenOut, SetattrIn, StatfsOut, WriteOut, FATTR_GID, FATTR_MODE,
@@ -39,7 +39,10 @@ fn checked(name: &[u8]) -> Result<&[u8], Errno> {
 }
 
 fn child(state: &State, dir: Ino, name: &[u8]) -> Result<Ino, Errno> {
-    state.store().lookup(dir, checked(name)?).map_err(errno)
+    state
+        .store()
+        .lookup(HOME, dir, checked(name)?)
+        .map_err(errno)
 }
 
 fn entry(state: &State, ino: Ino) -> Result<EntryOut, Errno> {
@@ -94,7 +97,7 @@ impl Mount {
             gid: header.gid,
             mtime: now(),
         };
-        let create = CoreOp::Create {
+        let create = Edit::Create {
             at: at.clone(),
             ino,
             dir,
@@ -103,7 +106,7 @@ impl Mount {
         state.mutate(create).map_err(errno)?;
         if let Err(e) = state.write(ino, 0, content, meta.mtime) {
             // A symlink without its target must not stay behind.
-            let _ = state.mutate(CoreOp::Unlink { at });
+            let _ = state.mutate(Edit::Unlink { at });
             self.engine.reap_if_unreferenced(&mut state, ino);
             return Err(errno(e));
         }
@@ -123,7 +126,7 @@ impl Mount {
             _ => {}
         }
         let at = link(parent, name);
-        state.mutate(CoreOp::Unlink { at }).map_err(errno)?;
+        state.mutate(Edit::Unlink { at }).map_err(errno)?;
         self.engine.reap_if_unreferenced(&mut state, child);
         Ok(())
     }
@@ -146,7 +149,7 @@ impl Mount {
             return Err(libc::EEXIST);
         }
         let (from, to) = (link(parent, name), link(newparent, newname));
-        state.mutate(CoreOp::Rename { from, to }).map_err(errno)?;
+        state.mutate(Edit::Rename { from, to }).map_err(errno)?;
         if let Some(replaced) = replaced {
             self.engine.reap_if_unreferenced(&mut state, replaced);
         }
@@ -174,7 +177,7 @@ impl Mount {
             },
         };
         if meta != old {
-            let set = CoreOp::SetMeta { ino, meta };
+            let set = Edit::SetMeta { ino, meta };
             state.mutate(set).map_err(errno)?;
         }
         attr_out(&state, ino)
@@ -236,7 +239,7 @@ impl Mount {
         let state = self.engine.view();
         let store = state.store();
         let free = store.free_blocks();
-        let files = store.fs().nodes().len() as u64;
+        let files = (store.vols().volume(HOME)).map_or(0, |volume| volume.fs.nodes().len() as u64);
         StatfsOut {
             blocks: store.data_blocks(),
             bfree: free,

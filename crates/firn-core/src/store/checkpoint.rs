@@ -12,7 +12,7 @@ use crate::disk::DiskView;
 use crate::disk::{Crashed, Disk};
 use crate::hash::Hasher;
 #[cfg(verus_keep_ghost)]
-use crate::model::{replay, replay_wf};
+use crate::model::replay;
 #[cfg(verus_keep_ghost)]
 use crate::model::{SpecOp, ROOT};
 use crate::stored::SpecStoredOp;
@@ -43,7 +43,7 @@ impl<D: Disk> Store<D> {
                     let body = self.disk.model().body;
                     &&& image.inv(ops@, body)
                     &&& image.layout() == self.layout
-                    &&& image.tree(body) == self@
+                    &&& image.space(body) == self@
                     &&& log@ == enc_log(ops@)
                     &&& all_encodable(ops@)
                     &&& log@.len() <= self.layout.room
@@ -55,9 +55,9 @@ impl<D: Disk> Store<D> {
         let ghost mine = self.kept() + self.queue();
         proof {
             assert(self.all() =~= mine);
-            self.image.tree_is_replay(mine, body);
+            self.image.space_is_replay(mine, body);
         }
-        let steps = plan(self.image.fs());
+        let steps = plan(self.image.vols());
         let mut image = Image::new(self.layout, Ghost(body));
         let mut log: Vec<u8> = Vec::new();
         let ghost mut ops = Seq::<SpecStoredOp>::empty();
@@ -82,7 +82,7 @@ impl<D: Disk> Store<D> {
             }
             put_op(&mut log, op);
             proof {
-                if op@ is Write {
+                if writes(op@) {
                     crate::wire::write_has_fixed_len(op@);
                 }
                 assert(ops.push(op@).drop_last() =~= ops);
@@ -90,7 +90,7 @@ impl<D: Disk> Store<D> {
             }
             n += 1;
         }
-        if !self.image.same_tree(&image, Ghost(mine), Ghost(ops), Ghost(body)) {
+        if !self.image.same_space(&image, Ghost(mine), Ghost(ops), Ghost(body)) {
             return Err(StoreError::BadPlan);
         }
         Ok((image, log, Ghost(ops)))
@@ -219,7 +219,7 @@ impl<D: Disk> Store<D> {
                     &&& final(self)@ == old(self)@
                     &&& final(self).durable() == old(self).durable()
                     &&& image.inv(ops, now)
-                    &&& image.tree(now) == image.tree(was)
+                    &&& image.space(now) == image.space(was)
                     &&& log_in(now, (1 - old(self).head.half) as u64, log@.len() as u64) == log@
                 },
                 Err(_) => final(self).failed,
@@ -249,7 +249,7 @@ impl<D: Disk> Store<D> {
         proof {
             let body = written.body;
             let synced = written.sync();
-            image.tree_is_replay(ops, idle.body);
+            image.space_is_replay(ops, idle.body);
             assert forall|i: int| image.marked(i) implies idle.body[i] == body[i] by {
                 assert(image.layout().in_data(i));
             }
@@ -280,7 +280,7 @@ impl<D: Disk> Store<D> {
             old(self).head.seq < u64::MAX - 1,
             image.inv(ops, old(self).disk.model().body),
             image.layout() == old(self).layout,
-            image.tree(old(self).disk.model().body) == old(self)@,
+            image.space(old(self).disk.model().body) == old(self)@,
             len <= old(self).layout.room,
             log.fed() == log_in(old(self).disk.model().body, (1 - old(self).head.half) as u64, len),
             log.fed() == enc_log(ops),
@@ -322,8 +322,8 @@ impl<D: Disk> Store<D> {
             dec_head_inverts_enc(next);
             dec_log_inverts_enc(ops);
             dec_log_inverts_enc(none);
-            self.image.tree_is_replay(self.all(), body);
-            image.tree_is_replay(ops, body);
+            self.image.space_is_replay(self.all(), body);
+            image.space_is_replay(ops, body);
             assert(tail_in(body, other, len, len) =~= enc_log(none));
             assert(batch_data(none, body) =~= Seq::<u8>::empty());
             assert(ops + none =~= ops);

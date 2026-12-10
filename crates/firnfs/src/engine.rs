@@ -1,13 +1,13 @@
 //! One lock around the store, shared by requests that only read, plus
-//! what FUSE needs and the model does not have: inode allocation and
-//! kernel reference counts.
+//! what FUSE needs and the model does not have: names for new inodes and
+//! volumes, and what the kernel still refers to.
 
+use crate::handles::{Handles, Key};
 use firn_core::disk::FileDisk;
 use firn_core::model::{Edit, Ino, Link, Op, Vol, ROOT};
 use firn_core::store::{Store, StoreError};
 use firn_core::stored::StoredEdit;
-use firn_core::tree::Node;
-use std::collections::HashMap;
+use firn_core::tree::{Body, Node, Volume};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::Duration;
@@ -22,15 +22,11 @@ pub enum Durability {
     Relaxed,
 }
 
-/// The volume the mount shows.
-pub const HOME: Vol = 1;
-
 pub struct Engine {
     state: RwLock<State>,
-    /// Lookups the kernel holds per inode. An orphan is reaped when its
-    /// count reaches zero. Taken only while `state` is held, so a count
-    /// cannot rise between an unlink and the reap that follows it.
-    lookups: Mutex<HashMap<Ino, u64>>,
+    /// Taken only while `state` is held, so the kernel cannot gain a
+    /// reference between an unlink and the reap that follows it.
+    handles: Mutex<Handles>,
     /// Held for a whole commit, so that one batch is in flight at a time.
     /// `state` is taken only for the short steps between flushes.
     committing: Mutex<()>,
@@ -40,6 +36,7 @@ pub struct Engine {
 pub struct State {
     store: Store<FileDisk>,
     next_ino: Ino,
+    next_vol: Vol,
     /// Log size right after the last checkpoint.
     compact: u64,
 }
@@ -80,16 +77,29 @@ impl Engine {
             .max()
             .unwrap_or(ROOT)
             + 1;
+        let next_vol = store
+            .vols()
+            .iter()
+            .map(|(vol, _)| vol + 1)
+            .max()
+            .unwrap_or(1);
         let mut state = State {
             store,
             next_ino,
+            next_vol,
             compact: 0,
         };
-        state.reap_orphans()?;
+        let open: Vec<Vol> = (state.store.vols().iter())
+            .filter(|(_, volume)| !volume.sealed)
+            .map(|(vol, _)| vol)
+            .collect();
+        for vol in open {
+            state.reap_orphans(vol)?;
+        }
         state.checkpoint()?;
         let engine = Arc::new(Engine {
             state: RwLock::new(state),
-            lookups: Mutex::default(),
+            handles: Mutex::default(),
             committing: Mutex::default(),
             durability,
         });
@@ -111,34 +121,25 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lookups(&self) -> MutexGuard<'_, HashMap<Ino, u64>> {
-        self.lookups
+    /// The caller holds `state`, either way.
+    pub fn handles(&self) -> MutexGuard<'_, Handles> {
+        self.handles
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The caller holds `state`, either way.
-    pub fn remember(&self, ino: Ino) {
-        *self.lookups().entry(ino).or_insert(0) += 1;
-    }
-
-    pub fn forget(&self, ino: Ino, count: u64) {
+    pub fn forget(&self, id: u64, count: u64) {
         let mut state = self.lock();
-        let mut lookups = self.lookups();
-        let Some(held) = lookups.get_mut(&ino) else {
-            return;
-        };
-        *held = held.saturating_sub(count);
-        if *held == 0 {
-            lookups.remove(&ino);
-            state.reap_if_orphan(ino);
+        if let Some(Key::Node { vol, ino }) = self.handles().forget(id, count) {
+            state.reap_if_orphan(vol, ino);
         }
     }
 
-    /// Call after an operation that may have orphaned `ino`.
-    pub fn reap_if_unreferenced(&self, state: &mut State, ino: Ino) {
-        if !self.lookups().contains_key(&ino) {
-            state.reap_if_orphan(ino);
+    /// Call after an edit that may have orphaned `ino` of `vol`. An
+    /// orphan is its volume's own, so that is its key.
+    pub fn reap_if_unreferenced(&self, state: &mut State, vol: Vol, ino: Ino) {
+        if !self.handles().holds(Key::Node { vol, ino }) {
+            state.reap_if_orphan(vol, ino);
         }
     }
 
@@ -203,8 +204,22 @@ impl State {
         &self.store
     }
 
-    pub fn node(&self, ino: Ino) -> Option<&Node> {
-        self.store.vols().volume(HOME)?.fs.nodes().get(ino)
+    pub fn volume(&self, vol: Vol) -> Option<&Volume> {
+        self.store.vols().volume(vol)
+    }
+
+    pub fn node(&self, vol: Vol, ino: Ino) -> Option<&Node> {
+        self.volume(vol)?.fs.nodes().get(ino)
+    }
+
+    /// What the kernel is to call node `ino` of `vol`.
+    pub fn key(&self, vol: Vol, ino: Ino) -> Option<Key> {
+        let node = self.node(vol, ino)?;
+        let vol = match node.body {
+            Body::Dir(_) => vol,
+            Body::File(_) => node.owner,
+        };
+        Some(Key::Node { vol, ino })
     }
 
     /// A full device may be mostly garbage, so checkpoint once before giving
@@ -222,26 +237,55 @@ impl State {
         }
     }
 
-    pub fn mutate(&mut self, edit: StoredEdit) -> Result<(), StoreError> {
-        let op = Op::Edit { vol: HOME, edit };
+    fn mutate(&mut self, op: Op<Vec<u8>, firn_core::disk::Extent>) -> Result<(), StoreError> {
         self.retrying(|state| state.store.mutate(&op))
     }
 
-    pub fn read(&self, ino: Ino, off: u64, len: usize) -> Result<Vec<u8>, StoreError> {
-        self.store.read(HOME, ino, off, len)
+    pub fn edit(&mut self, vol: Vol, edit: StoredEdit) -> Result<(), StoreError> {
+        self.mutate(Op::Edit { vol, edit })
+    }
+
+    pub fn read(&self, vol: Vol, ino: Ino, off: u64, len: usize) -> Result<Vec<u8>, StoreError> {
+        self.store.read(vol, ino, off, len)
     }
 
     /// Writes `data` at `off`. A retry after a checkpoint made room repeats
     /// the part already applied, which changes nothing.
-    pub fn write(&mut self, ino: Ino, off: u64, data: &[u8], mtime: u64) -> Result<(), StoreError> {
+    pub fn write(
+        &mut self,
+        vol: Vol,
+        ino: Ino,
+        off: u64,
+        data: &[u8],
+        mtime: u64,
+    ) -> Result<(), StoreError> {
         if data.is_empty() {
             return Ok(());
         }
-        self.retrying(|state| state.store.pwrite(HOME, ino, off, data, mtime))
+        self.retrying(|state| state.store.pwrite(vol, ino, off, data, mtime))
     }
 
-    pub fn truncate(&mut self, ino: Ino, len: u64, mtime: u64) -> Result<(), StoreError> {
-        self.retrying(|state| state.store.ptruncate(HOME, ino, len, mtime))
+    pub fn truncate(&mut self, vol: Vol, ino: Ino, len: u64, mtime: u64) -> Result<(), StoreError> {
+        self.retrying(|state| state.store.ptruncate(vol, ino, len, mtime))
+    }
+
+    /// A new volume that starts as a copy of `from`, which must be sealed.
+    pub fn fork(&mut self, from: Vol) -> Result<Vol, StoreError> {
+        let to = self.next_vol;
+        self.mutate(Op::Fork { from, to })?;
+        self.next_vol += 1;
+        Ok(to)
+    }
+
+    /// Nothing changes `vol` from here on. Files that were unlinked while
+    /// open go first: a sealed volume could never let go of them.
+    pub fn seal(&mut self, vol: Vol) -> Result<(), StoreError> {
+        self.reap_orphans(vol)?;
+        self.mutate(Op::Seal { vol })
+    }
+
+    pub fn discard(&mut self, vol: Vol) -> Result<(), StoreError> {
+        self.mutate(Op::Drop { vol })
     }
 
     /// A checkpoint that finds no room changes nothing and is not an error:
@@ -261,22 +305,30 @@ impl State {
         ino
     }
 
-    fn reap_if_orphan(&mut self, ino: Ino) {
-        if ino != ROOT && self.node(ino).is_some_and(|node| node.link.is_none()) {
-            // Failure leaves the orphan for the next mount to reap.
-            let _ = self.mutate(Edit::Reap { ino });
+    fn reap_if_orphan(&mut self, vol: Vol, ino: Ino) {
+        if ino != ROOT && self.node(vol, ino).is_some_and(|node| node.link.is_none()) {
+            // Failure leaves the orphan for the next mount to reap. In a
+            // sealed volume there is none to reap: `seal` saw to that.
+            let _ = self.edit(vol, Edit::Reap { ino });
         }
     }
 
-    fn reap_orphans(&mut self) -> Result<(), StoreError> {
-        let orphans: Vec<Ino> = (self.store.vols().volume(HOME).into_iter())
-            .flat_map(|volume| volume.fs.nodes().iter())
-            .filter(|(ino, node)| *ino != ROOT && node.link.is_none())
-            .map(|(ino, _)| ino)
+    /// Reaps what `vol` unlinked and never let go of. A sealed parent has
+    /// no orphans, so they are all among the nodes `vol` changed.
+    fn reap_orphans(&mut self, vol: Vol) -> Result<(), StoreError> {
+        let Some(volume) = self.volume(vol) else {
+            return Ok(());
+        };
+        let Some(parent) = self.volume(volume.parent) else {
+            return Ok(());
+        };
+        let orphans: Vec<Ino> = (parent.fs.nodes().diff(volume.fs.nodes()).into_iter())
+            .filter(|(ino, _, node)| *ino != ROOT && node.is_some_and(|node| node.link.is_none()))
+            .map(|(ino, _, _)| ino)
             .collect();
         orphans
             .into_iter()
-            .try_for_each(|ino| self.mutate(Edit::Reap { ino }))
+            .try_for_each(|ino| self.edit(vol, Edit::Reap { ino }))
     }
 }
 

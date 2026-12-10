@@ -44,7 +44,8 @@ pub enum Op<'a> {
         name: &'a [u8],
         newname: &'a [u8],
     },
-    Open,
+    Open(OpenIn),
+    Release,
     Read(ReadIn),
     Write {
         args: ReadIn,
@@ -56,6 +57,13 @@ pub enum Op<'a> {
     Readdir(ReadIn),
     Releasedir(ReleaseIn),
     Fsyncdir,
+    /// A restricted ioctl: `data` is what the caller passed in, and the
+    /// reply may carry up to `out_size` bytes back.
+    Ioctl {
+        cmd: u32,
+        out_size: u32,
+        data: &'a [u8],
+    },
     Create {
         args: CreateIn,
         name: &'a [u8],
@@ -94,7 +102,9 @@ pub fn fixed_len(opcode: u32) -> usize {
         RENAME => size_of::<RenameIn>(),
         RENAME2 => size_of::<Rename2In>(),
         READ | WRITE | READDIR => size_of::<ReadIn>(),
-        RELEASEDIR => size_of::<ReleaseIn>(),
+        OPEN | OPENDIR => size_of::<OpenIn>(),
+        RELEASE | RELEASEDIR => size_of::<ReleaseIn>(),
+        IOCTL => size_of::<IoctlIn>(),
         CREATE => size_of::<CreateIn>(),
         INIT => size_of::<InitIn>(),
         _ => 0,
@@ -155,7 +165,8 @@ pub fn decode<'a>(opcode: u32, fixed: &[u8], rest: &'a [u8]) -> Option<Op<'a>> {
                 newname: self::name(rest)?.0,
             }
         }
-        OPEN => Op::Open,
+        OPEN => Op::Open(read(fixed)?),
+        RELEASE => Op::Release,
         READ => Op::Read(read(fixed)?),
         WRITE => {
             let args: ReadIn = read(fixed)?;
@@ -170,6 +181,14 @@ pub fn decode<'a>(opcode: u32, fixed: &[u8], rest: &'a [u8]) -> Option<Op<'a>> {
         READDIR => Op::Readdir(read(fixed)?),
         RELEASEDIR => Op::Releasedir(read(fixed)?),
         FSYNCDIR => Op::Fsyncdir,
+        IOCTL => {
+            let args: IoctlIn = read(fixed)?;
+            Op::Ioctl {
+                cmd: args.cmd,
+                out_size: args.out_size,
+                data: rest.get(..args.in_size as usize)?,
+            }
+        }
         CREATE => Op::Create {
             args: read(fixed)?,
             name: name(rest)?.0,

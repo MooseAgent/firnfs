@@ -42,6 +42,7 @@ pub const OPEN: u32 = 14;
 pub const READ: u32 = 15;
 pub const WRITE: u32 = 16;
 pub const STATFS: u32 = 17;
+pub const RELEASE: u32 = 18;
 pub const FSYNC: u32 = 20;
 pub const INIT: u32 = 26;
 pub const OPENDIR: u32 = 27;
@@ -50,6 +51,7 @@ pub const RELEASEDIR: u32 = 29;
 pub const FSYNCDIR: u32 = 30;
 pub const CREATE: u32 = 35;
 pub const INTERRUPT: u32 = 36;
+pub const IOCTL: u32 = 39;
 pub const BATCH_FORGET: u32 = 42;
 pub const RENAME2: u32 = 45;
 
@@ -170,6 +172,27 @@ pod!(CreateIn (16) {
     mode: u32,
     umask: u32,
     open_flags: u32,
+});
+
+pod!(OpenIn (8) {
+    flags: u32,
+    open_flags: u32,
+});
+
+pod!(IoctlIn (32) {
+    fh: u64,
+    flags: u32,
+    cmd: u32,
+    arg: u64,
+    in_size: u32,
+    out_size: u32,
+});
+
+pod!(IoctlOut (16) {
+    result: i32,
+    flags: u32,
+    in_iovs: u32,
+    out_iovs: u32,
 });
 
 pod!(OpenOut (16) {

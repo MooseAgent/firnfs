@@ -1,20 +1,23 @@
 //! FUSE requests in, core operations out.
 
-use crate::attr::{attr, errno, file_type, nanos, now, PERM_MASK};
-use crate::engine::{link, Engine, State, HOME};
-use firn_core::model::{Edit, Ino, Meta, BLOCK, NAME_MAX, ROOT};
+use crate::attr::{attr, errno, file_type, nanos, now, top_attr, PERM_MASK, TOP_INO};
+use crate::control;
+use crate::engine::{link, Engine, State};
+use crate::handles::Key;
+use firn_core::model::{Edit, Error, Ino, Meta, Vol, BLOCK, NAME_MAX, ROOT};
+use firn_core::store::StoreError;
 use firn_core::tree::Body;
 use firn_fuse::abi::{
-    AttrOut, EntryOut, InHeader, OpenOut, SetattrIn, StatfsOut, WriteOut, FATTR_GID, FATTR_MODE,
-    FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE,
+    AttrOut, EntryOut, InHeader, IoctlOut, OpenOut, SetattrIn, StatfsOut, WriteOut, FATTR_GID,
+    FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE,
 };
 use firn_fuse::{forgets, Errno, Op, Out, Serve};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Seconds the kernel may cache an entry or its attributes. This process
-/// is the only writer, so any length is safe.
+/// Seconds the kernel may cache an entry or its attributes. Inside a
+/// volume this process is the only writer, so any length is safe.
 const TTL: u64 = 3600;
 
 struct Listed {
@@ -38,29 +41,41 @@ fn checked(name: &[u8]) -> Result<&[u8], Errno> {
     Ok(name)
 }
 
-fn child(state: &State, dir: Ino, name: &[u8]) -> Result<Ino, Errno> {
-    state
-        .store()
-        .lookup(HOME, dir, checked(name)?)
-        .map_err(errno)
+/// A volume's name as the top directory lists it.
+fn vol_named(name: &[u8]) -> Option<Vol> {
+    let text = std::str::from_utf8(name).ok()?;
+    let vol: Vol = text.parse().ok()?;
+    (vol.to_string() == text).then_some(vol)
 }
 
-fn entry(state: &State, ino: Ino) -> Result<EntryOut, Errno> {
-    let node = state.node(ino).ok_or(libc::ENOENT)?;
-    Ok(EntryOut {
-        nodeid: ino,
-        entry_valid: TTL,
-        attr_valid: TTL,
-        attr: attr(ino, node),
-        ..Default::default()
-    })
+/// The first word of an ioctl's argument.
+fn word(data: &[u8]) -> Result<u64, Errno> {
+    let bytes = data.get(..8).ok_or(libc::EINVAL)?;
+    Ok(u64::from_ne_bytes(
+        bytes.try_into().map_err(|_| libc::EINVAL)?,
+    ))
 }
 
-fn attr_out(state: &State, ino: Ino) -> Result<AttrOut, Errno> {
-    let node = state.node(ino).ok_or(libc::ENOENT)?;
+/// The volume and inode a request for anything but the top directory is
+/// about.
+fn within(key: Key) -> Result<(Vol, Ino), Errno> {
+    match key {
+        Key::Top => Err(libc::EPERM),
+        Key::Node { vol, ino } => Ok((vol, ino)),
+    }
+}
+
+fn attr_of(state: &State, key: Key) -> Result<firn_fuse::abi::Attr, Errno> {
+    match key {
+        Key::Top => Ok(top_attr()),
+        Key::Node { vol, ino } => Ok(attr(ino, state.node(vol, ino).ok_or(libc::ESTALE)?)),
+    }
+}
+
+fn attr_out(state: &State, key: Key) -> Result<AttrOut, Errno> {
     Ok(AttrOut {
         attr_valid: TTL,
-        attr: attr(ino, node),
+        attr: attr_of(state, key)?,
         ..Default::default()
     })
 }
@@ -80,6 +95,82 @@ impl Mount {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn key(&self, id: u64) -> Result<Key, Errno> {
+        self.engine.handles().key(id).ok_or(libc::ESTALE)
+    }
+
+    /// The reply that names `key`, with one more lookup held on it. Names
+    /// in the top directory are not cached: volumes come and go without
+    /// the kernel being told.
+    fn entry(&self, state: &State, key: Key, cached: bool) -> Result<EntryOut, Errno> {
+        let attr = attr_of(state, key)?;
+        Ok(EntryOut {
+            nodeid: self.engine.handles().remember(key),
+            entry_valid: if cached { TTL } else { 0 },
+            attr_valid: TTL,
+            attr,
+            ..Default::default()
+        })
+    }
+
+    fn lookup(&self, header: &InHeader, name: &[u8]) -> Result<EntryOut, Errno> {
+        let (vol, dir) = match self.key(header.nodeid)? {
+            Key::Top => {
+                let state = self.engine.view();
+                let vol = vol_named(name).ok_or(libc::ENOENT)?;
+                let key = state.key(vol, ROOT).ok_or(libc::ENOENT)?;
+                return self.entry(&state, key, false);
+            }
+            Key::Node { vol, ino } => (vol, ino),
+        };
+        let name = checked(name)?;
+        let state = self.engine.view();
+        let found = match state.store().lookup(vol, dir, name) {
+            Ok(found) => found,
+            // A miss in a directory that exists. The kernel caches it.
+            Err(StoreError::Fs(Error::NotFound)) if state.node(vol, dir).is_some() => {
+                return Ok(EntryOut {
+                    entry_valid: TTL,
+                    ..Default::default()
+                });
+            }
+            Err(e) => return Err(errno(e)),
+        };
+        let key = state.key(vol, found).ok_or(libc::ENOENT)?;
+        if !self.engine.handles().breaking(header.pid, key) {
+            return self.entry(&state, key, true);
+        }
+        // A change to this file was just turned away because another
+        // volume owns it. The caller has come back by name, so the volume
+        // to change is known: make the file this volume's own, which gives
+        // it a key of its own. Its blocks stay shared.
+        drop(state);
+        let mut state = self.engine.lock();
+        let meta = state.node(vol, found).ok_or(libc::ENOENT)?.meta;
+        let own = state.edit(vol, Edit::SetMeta { ino: found, meta });
+        let refused = matches!(own, Err(StoreError::Fs(Error::ReadOnly)));
+        self.engine.handles().broke(header.pid, refused);
+        if !refused {
+            own.map_err(errno)?;
+        }
+        let key = state.key(vol, found).ok_or(libc::ENOENT)?;
+        self.entry(&state, key, true)
+    }
+
+    /// `Ok` if a file named `key` may change. A file a sealed volume owns
+    /// may not: see `Handles::stale`.
+    fn changeable(&self, state: &State, header: &InHeader, key: Key) -> Result<(), Errno> {
+        let (vol, ino) = within(key)?;
+        let volume = state.volume(vol).ok_or(libc::ESTALE)?;
+        if !volume.sealed {
+            return Ok(());
+        }
+        match state.node(vol, ino).map(|node| &node.body) {
+            Some(Body::File(_)) => Err(self.engine.handles().stale(header.pid, key)),
+            _ => Err(libc::EROFS),
+        }
+    }
+
     fn create(
         &self,
         header: &InHeader,
@@ -88,7 +179,8 @@ impl Mount {
         mode: u32,
         content: &[u8],
     ) -> Result<EntryOut, Errno> {
-        let at = link(header.nodeid, checked(name)?);
+        let (vol, parent) = within(self.key(header.nodeid)?)?;
+        let at = link(parent, checked(name)?);
         let mut state = self.engine.lock();
         let ino = state.alloc_ino();
         let meta = Meta {
@@ -103,22 +195,23 @@ impl Mount {
             dir,
             meta,
         };
-        state.mutate(create).map_err(errno)?;
-        if let Err(e) = state.write(ino, 0, content, meta.mtime) {
+        state.edit(vol, create).map_err(errno)?;
+        if let Err(e) = state.write(vol, ino, 0, content, meta.mtime) {
             // A symlink without its target must not stay behind.
-            let _ = state.mutate(Edit::Unlink { at });
-            self.engine.reap_if_unreferenced(&mut state, ino);
+            let _ = state.edit(vol, Edit::Unlink { at });
+            self.engine.reap_if_unreferenced(&mut state, vol, ino);
             return Err(errno(e));
         }
-        self.engine.remember(ino);
-        entry(&state, ino)
+        self.entry(&state, Key::Node { vol, ino }, true)
     }
 
-    fn remove(&self, parent: Ino, name: &[u8], dir: bool) -> Result<(), Errno> {
+    fn remove(&self, parent: u64, name: &[u8], dir: bool) -> Result<(), Errno> {
+        let (vol, parent) = within(self.key(parent)?)?;
+        let name = checked(name)?;
         let mut state = self.engine.lock();
-        let child = child(&state, parent, name)?;
+        let child = state.store().lookup(vol, parent, name).map_err(errno)?;
         let is_dir = state
-            .node(child)
+            .node(vol, child)
             .is_some_and(|node| matches!(node.body, Body::Dir(_)));
         match (dir, is_dir) {
             (true, false) => return Err(libc::ENOTDIR),
@@ -126,16 +219,16 @@ impl Mount {
             _ => {}
         }
         let at = link(parent, name);
-        state.mutate(Edit::Unlink { at }).map_err(errno)?;
-        self.engine.reap_if_unreferenced(&mut state, child);
+        state.edit(vol, Edit::Unlink { at }).map_err(errno)?;
+        self.engine.reap_if_unreferenced(&mut state, vol, child);
         Ok(())
     }
 
     fn rename(
         &self,
-        parent: Ino,
+        parent: u64,
         name: &[u8],
-        newparent: Ino,
+        newparent: u64,
         newname: &[u8],
         flags: u32,
     ) -> Result<(), Errno> {
@@ -143,26 +236,34 @@ impl Mount {
         if flags & !libc::RENAME_NOREPLACE != 0 {
             return Err(libc::EINVAL);
         }
+        let (vol, parent) = within(self.key(parent)?)?;
+        let (newvol, newparent) = within(self.key(newparent)?)?;
+        if vol != newvol {
+            return Err(libc::EXDEV);
+        }
         let mut state = self.engine.lock();
-        let replaced = child(&state, newparent, newname).ok();
+        let replaced = state.store().lookup(vol, newparent, newname).ok();
         if flags & libc::RENAME_NOREPLACE != 0 && replaced.is_some() {
             return Err(libc::EEXIST);
         }
         let (from, to) = (link(parent, name), link(newparent, newname));
-        state.mutate(Edit::Rename { from, to }).map_err(errno)?;
+        state.edit(vol, Edit::Rename { from, to }).map_err(errno)?;
         if let Some(replaced) = replaced {
-            self.engine.reap_if_unreferenced(&mut state, replaced);
+            self.engine.reap_if_unreferenced(&mut state, vol, replaced);
         }
         Ok(())
     }
 
-    fn setattr(&self, ino: Ino, set: &SetattrIn) -> Result<AttrOut, Errno> {
+    fn setattr(&self, header: &InHeader, set: &SetattrIn) -> Result<AttrOut, Errno> {
+        let key = self.key(header.nodeid)?;
         let has = |bit| set.valid & bit != 0;
         let mut state = self.engine.lock();
+        self.changeable(&state, header, key)?;
+        let (vol, ino) = within(key)?;
         if has(FATTR_SIZE) {
-            state.truncate(ino, set.size, now()).map_err(errno)?;
+            state.truncate(vol, ino, set.size, now()).map_err(errno)?;
         }
-        let old = state.node(ino).ok_or(libc::ENOENT)?.meta;
+        let old = state.node(vol, ino).ok_or(libc::ENOENT)?.meta;
         let meta = Meta {
             mode: match has(FATTR_MODE) {
                 true => old.mode & !PERM_MASK | set.mode & PERM_MASK,
@@ -178,35 +279,50 @@ impl Mount {
         };
         if meta != old {
             let set = Edit::SetMeta { ino, meta };
-            state.mutate(set).map_err(errno)?;
+            state.edit(vol, set).map_err(errno)?;
         }
-        attr_out(&state, ino)
+        attr_out(&state, key)
     }
 
-    fn list(&self, ino: Ino) -> Result<Arc<[Listed]>, Errno> {
+    fn list(&self, key: Key) -> Result<Arc<[Listed]>, Errno> {
         let state = self.engine.view();
-        let node = state.node(ino).ok_or(libc::ENOENT)?;
+        let dir = |ino, name: &[u8]| Listed {
+            ino,
+            file_type: libc::S_IFDIR,
+            name: name.to_vec(),
+        };
+        let (vol, ino) = match key {
+            Key::Top => {
+                let dots = [dir(TOP_INO, b"."), dir(TOP_INO, b"..")];
+                let vols = (state.store().vols().iter())
+                    .map(|(vol, _)| dir(ROOT, vol.to_string().as_bytes()));
+                return Ok(dots.into_iter().chain(vols).collect());
+            }
+            Key::Node { vol, ino } => (vol, ino),
+        };
+        let node = state.node(vol, ino).ok_or(libc::ENOENT)?;
         let Body::Dir(names) = &node.body else {
             return Err(libc::ENOTDIR);
         };
-        let parent = node.link.as_ref().map_or(ROOT, |link| link.dir);
-        let dots = [(&b"."[..], ino), (&b".."[..], parent)];
-        let listed = dots
-            .into_iter()
-            .chain(names.iter())
-            .filter_map(|(name, ino)| {
-                Some(Listed {
-                    ino,
-                    file_type: file_type(state.node(ino)?),
-                    name: name.to_vec(),
-                })
-            });
-        Ok(listed.collect())
+        let parent = match &node.link {
+            Some(link) => link.dir,
+            None if ino == ROOT => TOP_INO,
+            None => ino,
+        };
+        let dots = [dir(ino, b"."), dir(parent, b"..")];
+        let listed = names.iter().filter_map(|(name, ino)| {
+            Some(Listed {
+                ino,
+                file_type: file_type(state.node(vol, ino)?),
+                name: name.to_vec(),
+            })
+        });
+        Ok(dots.into_iter().chain(listed).collect())
     }
 
     fn readdir(
         &self,
-        ino: Ino,
+        key: Key,
         handle: u64,
         offset: u64,
         size: u32,
@@ -214,7 +330,7 @@ impl Mount {
     ) -> Result<(), Errno> {
         // Offset zero is a rewind, which must see the directory as it is now.
         let listing = if offset == 0 {
-            let listing = self.list(ino)?;
+            let listing = self.list(key)?;
             self.listings().insert(handle, listing.clone());
             listing
         } else {
@@ -239,7 +355,9 @@ impl Mount {
         let state = self.engine.view();
         let store = state.store();
         let free = store.free_blocks();
-        let files = (store.vols().volume(HOME)).map_or(0, |volume| volume.fs.nodes().len() as u64);
+        let files = (store.vols().iter())
+            .map(|(_, volume)| volume.fs.nodes().len() as u64)
+            .sum();
         StatfsOut {
             blocks: store.data_blocks(),
             bfree: free,
@@ -252,31 +370,64 @@ impl Mount {
             ..Default::default()
         }
     }
+
+    /// Fork, seal or drop, asked of the top directory by whoever runs the
+    /// filesystem or by root. Durable when it returns, as `fsync` is.
+    fn control(
+        &self,
+        header: &InHeader,
+        cmd: u32,
+        data: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<(), Errno> {
+        if self.key(header.nodeid)? != Key::Top {
+            return Err(libc::ENOTTY);
+        }
+        // SAFETY: cannot fail.
+        if header.uid != 0 && header.uid != unsafe { libc::geteuid() } {
+            return Err(libc::EPERM);
+        }
+        let vol = word(data)?;
+        let made = {
+            let mut state = self.engine.lock();
+            match cmd {
+                control::FORK => Some(state.fork(vol).map_err(errno)?),
+                control::SEAL => state.seal(vol).map(|()| None).map_err(errno)?,
+                control::DROP => state.discard(vol).map(|()| None).map_err(errno)?,
+                _ => return Err(libc::ENOTTY),
+            }
+        };
+        self.engine.fsync().map_err(errno)?;
+        out.put(&IoctlOut::default())?;
+        match made {
+            Some(made) => {
+                out.bytes(&vol.to_ne_bytes())?;
+                out.bytes(&made.to_ne_bytes())
+            }
+            None => Ok(()),
+        }
+    }
 }
 
 impl Serve for Mount {
     fn serve(&self, header: &InHeader, op: Op<'_>, out: &mut Out<'_>) -> Result<(), Errno> {
-        let ino = header.nodeid;
+        let id = header.nodeid;
         let regular = |mode: u32, umask: u32| libc::S_IFREG | mode & !umask & PERM_MASK;
         match op {
-            Op::Lookup { name } => {
-                let state = self.engine.view();
-                let found = child(&state, ino, name)?;
-                self.engine.remember(found);
-                out.put(&entry(&state, found)?)
-            }
+            Op::Lookup { name } => out.put(&self.lookup(header, name)?),
             Op::Forget { nlookup } => {
-                self.engine.forget(ino, nlookup);
+                self.engine.forget(id, nlookup);
                 Ok(())
             }
             Op::BatchForget { items } => {
                 forgets(items).for_each(|one| self.engine.forget(one.nodeid, one.nlookup));
                 Ok(())
             }
-            Op::Getattr => out.put(&attr_out(&self.engine.view(), ino)?),
-            Op::Setattr(set) => out.put(&self.setattr(ino, &set)?),
+            Op::Getattr => out.put(&attr_out(&self.engine.view(), self.key(id)?)?),
+            Op::Setattr(set) => out.put(&self.setattr(header, &set)?),
             Op::Readlink => {
-                let target = self.engine.view().read(ino, 0, usize::MAX);
+                let (vol, ino) = within(self.key(id)?)?;
+                let target = self.engine.view().read(vol, ino, 0, usize::MAX);
                 out.bytes(&target.map_err(errno)?)
             }
             Op::Symlink { name, target } => {
@@ -292,26 +443,34 @@ impl Serve for Mount {
                 let mode = libc::S_IFDIR | args.mode & !args.umask & PERM_MASK;
                 out.put(&self.create(header, name, true, mode, &[])?)
             }
-            Op::Unlink { name } => self.remove(ino, name, false),
-            Op::Rmdir { name } => self.remove(ino, name, true),
+            Op::Unlink { name } => self.remove(id, name, false),
+            Op::Rmdir { name } => self.remove(id, name, true),
             Op::Rename {
                 args,
                 name,
                 newname,
-            } => self.rename(ino, name, args.newdir, newname, args.flags),
-            // The kernel stops sending open and release once open is
-            // refused this way, and keeps its page cache across opens.
-            Op::Open => Err(libc::ENOSYS),
+            } => self.rename(id, name, args.newdir, newname, args.flags),
+            Op::Open(args) => {
+                let reads = args.flags as i32 & libc::O_ACCMODE == libc::O_RDONLY;
+                if !reads || args.flags as i32 & libc::O_TRUNC != 0 {
+                    self.changeable(&self.engine.view(), header, self.key(id)?)?;
+                }
+                out.put(&OpenOut {
+                    open_flags: FOPEN_KEEP_CACHE,
+                    ..Default::default()
+                })
+            }
+            Op::Release => Ok(()),
             Op::Read(args) => {
-                let data = self
-                    .engine
-                    .view()
-                    .read(ino, args.offset, args.size as usize);
+                let (vol, ino) = within(self.key(id)?)?;
+                let state = self.engine.view();
+                let data = state.read(vol, ino, args.offset, args.size as usize);
                 out.bytes(&data.map_err(errno)?)
             }
             Op::Write { args, data } => {
+                let (vol, ino) = within(self.key(id)?)?;
                 let mut state = self.engine.lock();
-                state.write(ino, args.offset, data, now()).map_err(errno)?;
+                (state.write(vol, ino, args.offset, data, now())).map_err(errno)?;
                 out.put(&WriteOut {
                     size: data.len() as u32,
                     padding: 0,
@@ -321,17 +480,18 @@ impl Serve for Mount {
             Op::Fsync | Op::Fsyncdir => self.engine.fsync().map_err(errno),
             Op::Opendir => {
                 let fh = self.next_handle.fetch_add(1, Ordering::Relaxed);
-                self.listings().insert(fh, self.list(ino)?);
+                self.listings().insert(fh, self.list(self.key(id)?)?);
                 out.put(&OpenOut {
                     fh,
                     ..Default::default()
                 })
             }
-            Op::Readdir(args) => self.readdir(ino, args.fh, args.offset, args.size, out),
+            Op::Readdir(args) => self.readdir(self.key(id)?, args.fh, args.offset, args.size, out),
             Op::Releasedir(args) => {
                 self.listings().remove(&args.fh);
                 Ok(())
             }
+            Op::Ioctl { cmd, data, .. } => self.control(header, cmd, data, out),
             Op::Create { args, name } => {
                 out.put(&self.create(header, name, false, regular(args.mode, args.umask), &[])?)?;
                 out.put(&OpenOut {

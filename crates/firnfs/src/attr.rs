@@ -30,6 +30,26 @@ pub fn file_type(node: &Node) -> u32 {
     }
 }
 
+/// What `stat` reports as the inode of the directory of volumes. No
+/// volume has an inode this large, so no directory looks like its own
+/// ancestor.
+pub const TOP_INO: u64 = 1 << 63;
+
+/// The directory of volumes: owned by whoever runs the filesystem.
+pub fn top_attr() -> Attr {
+    // SAFETY: neither call can fail.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    Attr {
+        ino: TOP_INO,
+        mode: libc::S_IFDIR | 0o755,
+        nlink: 2,
+        uid,
+        gid,
+        blksize: BLOCK as u32,
+        ..Default::default()
+    }
+}
+
 pub fn attr(ino: Ino, node: &Node) -> Attr {
     let Meta {
         mode,

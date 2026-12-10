@@ -4,9 +4,11 @@
 //!
 //! Skipped where FUSE is unavailable.
 
-use std::fs::{self, File};
+use std::fs::{self, File, Permissions};
+use std::io::ErrorKind;
 use std::io::Write;
-use std::os::unix::fs::{symlink, FileExt, MetadataExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{symlink, FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -54,12 +56,44 @@ impl Bench {
         Some(Bench { root, server: None })
     }
 
-    fn mnt(&self) -> PathBuf {
+    /// Where the filesystem is mounted: the directory of its volumes.
+    fn top(&self) -> PathBuf {
         self.root.join("mnt")
+    }
+
+    /// The volume `mkfs` made.
+    fn mnt(&self) -> PathBuf {
+        self.vol(1)
+    }
+
+    fn vol(&self, vol: u64) -> PathBuf {
+        self.top().join(vol.to_string())
     }
 
     fn reference(&self) -> PathBuf {
         self.root.join("ref")
+    }
+
+    fn control(&self, verb: &str, vol: u64) -> Result<String, String> {
+        let done = Command::new(env!("CARGO_BIN_EXE_firnfs"))
+            .arg(verb)
+            .arg(self.top())
+            .arg(vol.to_string())
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+        match done.status.success() {
+            true => Ok(text(&done.stdout)),
+            false => Err(text(&done.stderr)),
+        }
+    }
+
+    fn fork(&self, from: u64) -> u64 {
+        self.control("fork", from).unwrap().parse().unwrap()
+    }
+
+    fn seal(&self, vol: u64) {
+        self.control("seal", vol).unwrap();
     }
 
     fn mount(&mut self) {
@@ -67,12 +101,12 @@ impl Bench {
         server
             .arg("mount")
             .arg(self.root.join("img"))
-            .arg(self.mnt())
+            .arg(self.top())
             .args(MOUNT_OPTIONS.unwrap_or_default().split_whitespace());
         self.server = Some(server.spawn().unwrap());
         let device = fs::metadata(&self.root).unwrap().dev();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while fs::metadata(self.mnt()).unwrap().dev() == device {
+        while fs::metadata(self.top()).unwrap().dev() == device {
             assert!(Instant::now() < deadline, "mount did not appear");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -81,7 +115,7 @@ impl Bench {
     fn unmount(&mut self) {
         let _ = Command::new("fusermount3")
             .arg("-u")
-            .arg(self.mnt())
+            .arg(self.top())
             .status();
         if let Some(mut server) = self.server.take() {
             let _ = server.wait();
@@ -95,7 +129,7 @@ impl Bench {
         }
         let _ = Command::new("fusermount3")
             .arg("-u")
-            .arg(self.mnt())
+            .arg(self.top())
             .status();
     }
 }
@@ -169,6 +203,12 @@ fn snapshot(root: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
+/// A copy of the tree at `from`, modes and links kept, at `to`.
+fn copy(from: &Path, to: &Path) {
+    let done = Command::new("cp").arg("-a").arg(from).arg(to).status();
+    assert!(done.unwrap().success());
+}
+
 fn sync(dir: &Path) {
     File::open(dir).unwrap().sync_all().unwrap();
 }
@@ -213,4 +253,148 @@ fn space_comes_back_after_overwrites() {
         fs::write(bench.mnt().join("big"), &block).unwrap();
     }
     assert_eq!(fs::read(bench.mnt().join("big")).unwrap(), block);
+}
+
+/// Forks start as their parent and then go their own way, each matching a
+/// plain copy that got the same operations. The sealed parent stays as it
+/// was through all of it.
+#[test]
+fn forks_agree_with_plain_copies() {
+    let Some(mut bench) = Bench::new("forks") else {
+        return;
+    };
+    bench.mount();
+    let plain = |vol: u64| bench.reference().join(vol.to_string());
+    fs::create_dir(plain(1)).unwrap();
+    let (mut ours, mut theirs) = (Rng(7), Rng(7));
+    let mut work = |vol: u64, rounds: usize| {
+        for round in 0..rounds {
+            assert_eq!(
+                step(&mut ours, &bench.vol(vol)),
+                step(&mut theirs, &plain(vol)),
+                "volume {vol}, round {round}"
+            );
+        }
+    };
+    work(1, 600);
+    bench.seal(1);
+    let (a, b) = (bench.fork(1), bench.fork(1));
+    copy(&plain(1), &plain(a));
+    copy(&plain(1), &plain(b));
+    work(a, 600);
+    work(b, 600);
+    bench.seal(a);
+    let c = bench.fork(a);
+    copy(&plain(a), &plain(c));
+    work(c, 600);
+    work(b, 300);
+
+    let all = [1, a, b, c];
+    let expected: Vec<_> = all.iter().map(|vol| snapshot(&plain(*vol))).collect();
+    let check = |bench: &Bench, when: &str| {
+        for (vol, expected) in all.iter().zip(&expected) {
+            assert_eq!(&snapshot(&bench.vol(*vol)), expected, "volume {vol} {when}");
+        }
+    };
+    check(&bench, "at once");
+    bench.unmount();
+    bench.mount();
+    check(&bench, "after remount");
+    sync(&bench.top());
+    bench.kill();
+    bench.mount();
+    check(&bench, "after kill");
+}
+
+/// Whether the first page of `file` is in the kernel's page cache.
+fn cached(file: &File) -> bool {
+    // SAFETY: maps one page read-only, asks about it, and unmaps it.
+    unsafe {
+        let page = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        );
+        assert_ne!(page, libc::MAP_FAILED);
+        let mut resident = 0u8;
+        assert_eq!(libc::mincore(page, 4096, &mut resident), 0);
+        libc::munmap(page, 4096);
+        resident & 1 == 1
+    }
+}
+
+/// A file no fork has changed is one inode to the kernel, so reading it
+/// in one volume fills the cache for all. The first change through a fork
+/// gives that fork its own file and leaves the others alone.
+#[test]
+fn forks_share_cached_pages_until_one_writes() {
+    let Some(mut bench) = Bench::new("share") else {
+        return;
+    };
+    bench.mount();
+    let text = vec![b'x'; 3 * 4096];
+    fs::write(bench.mnt().join("lib"), &text).unwrap();
+    bench.seal(1);
+    let (a, b) = (bench.fork(1), bench.fork(1));
+    // A fresh mount, so nothing is cached yet.
+    bench.unmount();
+    bench.mount();
+    let (in_a, in_b) = (bench.vol(a).join("lib"), bench.vol(b).join("lib"));
+    assert!(!cached(&File::open(&in_b).unwrap()));
+    assert_eq!(fs::read(&in_a).unwrap(), text);
+    assert!(cached(&File::open(&in_b).unwrap()), "pages are not shared");
+
+    let mut file = File::options().append(true).open(&in_a).unwrap();
+    file.write_all(b"mine").unwrap();
+    drop(file);
+    assert_eq!(fs::read(&in_a).unwrap().len(), text.len() + 4);
+    assert_eq!(fs::read(&in_b).unwrap(), text);
+    assert_eq!(fs::read(bench.mnt().join("lib")).unwrap(), text);
+    // The inode number stays: it is the file's place in its volume.
+    let ino = |path: &Path| fs::metadata(path).unwrap().ino();
+    assert_eq!(ino(&in_a), ino(&in_b));
+
+    fs::set_permissions(&in_b, Permissions::from_mode(0o600)).unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+    assert_eq!((mode(&in_b), mode(&in_a)), (0o600, 0o644));
+    assert_eq!(mode(&bench.mnt().join("lib")), 0o644);
+}
+
+#[test]
+fn a_sealed_volume_refuses_every_change() {
+    let Some(mut bench) = Bench::new("sealed") else {
+        return;
+    };
+    bench.mount();
+    let file = bench.mnt().join("file");
+    fs::write(&file, b"kept").unwrap();
+    fs::create_dir(bench.mnt().join("dir")).unwrap();
+    bench.seal(1);
+    let refused = |done: std::io::Result<()>| {
+        assert_eq!(done.unwrap_err().kind(), ErrorKind::ReadOnlyFilesystem);
+    };
+    refused(fs::write(&file, b"lost"));
+    refused(File::options().append(true).open(&file).map(drop));
+    refused(fs::write(bench.mnt().join("new"), b""));
+    refused(fs::remove_file(&file));
+    refused(fs::rename(&file, bench.mnt().join("moved")));
+    refused(fs::set_permissions(&file, Permissions::from_mode(0o600)));
+    refused(fs::set_permissions(
+        bench.mnt().join("dir"),
+        Permissions::from_mode(0o700),
+    ));
+    assert_eq!(fs::read(&file).unwrap(), b"kept");
+
+    let fork = bench.fork(1);
+    assert!(bench.control("drop", 1).is_err(), "dropped under a fork");
+    bench.control("drop", fork).unwrap();
+    bench.control("drop", 1).unwrap();
+    assert!(!bench.vol(1).exists());
+    assert!(
+        bench.control("drop", 0).is_err(),
+        "dropped the empty volume"
+    );
 }

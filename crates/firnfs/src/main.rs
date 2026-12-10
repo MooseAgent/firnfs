@@ -1,11 +1,13 @@
 mod attr;
+mod control;
 mod engine;
 mod fuse;
+mod handles;
 mod probe;
 
-use engine::{Durability, Engine, Tuning, HOME};
+use engine::{Durability, Engine, Tuning};
 use firn_core::disk::FileDisk;
-use firn_core::model::{Edit, Meta, Op, ROOT, SCRATCH};
+use firn_core::model::{Edit, Meta, Op, Vol, ROOT, SCRATCH};
 use firn_core::store::Store;
 use std::path::Path;
 use std::process::ExitCode;
@@ -15,11 +17,20 @@ use std::time::Duration;
 const USAGE: &str = "\
 usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
        firnfs mount <image> <mountpoint> [options]
+       firnfs fork <mountpoint> <volume>
+       firnfs seal <mountpoint> <volume>
+       firnfs drop <mountpoint> <volume>
        firnfs probe <image>
 
-mkfs   creates <image> holding an empty filesystem and writes every
-       byte of it once; --sparse skips that and leaves writes slower
-mount  serves <image> at <mountpoint> until it is unmounted
+mkfs   creates <image> holding volume 1, empty, and writes every byte
+       of the image once; --sparse skips that and leaves writes slower
+mount  serves <image> at <mountpoint> until it is unmounted; each
+       volume is a directory there, named by its number
+fork   makes a new volume that starts as a copy of <volume>, which
+       must be sealed, and prints its number; volume 0 is sealed and
+       empty, so forking it makes an empty volume
+seal   makes <volume> read-only for good
+drop   removes <volume>; its forks have to go first
 probe  measures the device that holds <image> and prints values for
        the tuning options; it writes a scratch file beside the image
        and removes it
@@ -39,7 +50,10 @@ tuning, by what the device costs:
                     flush is free";
 
 /// The kernel checks permissions, so the server never has to.
-const MOUNT_OPTIONS: &str = "fsname=firnfs,subtype=firnfs,default_permissions,nosuid,nodev";
+const MOUNT_OPTIONS: &str = "fsname=firnfs,subtype=firnfs,default_permissions";
+
+/// The volume `mkfs` makes.
+const FIRST: Vol = 1;
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -53,6 +67,16 @@ fn main() -> ExitCode {
             mount(Path::new(image), Path::new(mountpoint), options)
         }
         ["probe", image] => probe::run(Path::new(image)).map_err(Failure::from),
+        ["fork", mountpoint, vol] => volume(vol).and_then(|vol| {
+            println!("{}", control::fork(Path::new(mountpoint), vol)?);
+            Ok(())
+        }),
+        ["seal", mountpoint, vol] => {
+            volume(vol).and_then(|vol| Ok(control::seal(Path::new(mountpoint), vol)?))
+        }
+        ["drop", mountpoint, vol] => {
+            volume(vol).and_then(|vol| Ok(control::drop(Path::new(mountpoint), vol)?))
+        }
         _ => Err(USAGE.into()),
     };
     match done {
@@ -78,6 +102,11 @@ fn parse_size(text: &str) -> Result<u64, Failure> {
         .ok_or_else(|| format!("bad size: {text}").into())
 }
 
+fn volume(text: &str) -> Result<Vol, Failure> {
+    text.parse()
+        .map_err(|_| format!("bad volume: {text}").into())
+}
+
 fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
     let disk = FileDisk::create(image, parse_size(size)?, sparse)?;
     let mut store = Store::format(disk).map_err(|e| format!("format: {e:?}"))?;
@@ -91,10 +120,10 @@ fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
     };
     let fork = Op::Fork {
         from: SCRATCH,
-        to: HOME,
+        to: FIRST,
     };
     let own = Op::Edit {
-        vol: HOME,
+        vol: FIRST,
         edit: Edit::SetMeta { ino: ROOT, meta },
     };
     for op in [fork, own] {
@@ -124,7 +153,17 @@ fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failur
     }
     let engine = Engine::open(FileDisk::open(image)?, durability, tuning)
         .map_err(|e| format!("recover: {e:?}"))?;
-    let dev = firn_fuse::mount(mountpoint, MOUNT_OPTIONS)?;
+    // Root may serve other users and let files be devices or setuid,
+    // which a container's root filesystem needs. `fusermount3` grants
+    // neither to anyone else.
+    // SAFETY: cannot fail.
+    let privileged = unsafe { libc::geteuid() } == 0;
+    let rights = if privileged {
+        ",allow_other,suid,dev"
+    } else {
+        ",nosuid,nodev"
+    };
+    let dev = firn_fuse::mount(mountpoint, &format!("{MOUNT_OPTIONS}{rights}"))?;
     firn_fuse::serve(dev, Arc::new(fuse::Mount::new(engine.clone())), transport)?;
     engine
         .commit()

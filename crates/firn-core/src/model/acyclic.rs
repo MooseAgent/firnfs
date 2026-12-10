@@ -1,5 +1,5 @@
 #[cfg(verus_keep_ghost)]
-use super::{edit::*, state::*};
+use super::{edit::*, laws::*, state::*};
 use vstd::prelude::*;
 
 verus! {
@@ -56,7 +56,9 @@ proof fn only_dirs_have_nodes_under(t: Tree, top: Ino, i: Ino, fuel: nat)
     decreases fuel,
 {
     let p = parent(t, i).unwrap();
-    assert(has_entry(t, t[i].link.unwrap()));
+    let e = choose|e: Entry| t[i].links.contains(e);
+    assert(t[i].links.contains(e));
+    assert(has_entry(t, e));
     if p != top {
         only_dirs_have_nodes_under(t, top, p, (fuel - 1) as nat);
     }
@@ -99,13 +101,42 @@ proof fn create_acyclic(t: Tree, by: Vol, at: Entry, ino: Ino, dir: bool, meta: 
         assert forall|i: Ino| #![trigger parent(u, i)] parent(u, i) is Some implies grown(i) == grown(
             parent(u, i).unwrap(),
         ) + 1 by {
-            if i != ino {
-                assert(parent(t, i) == parent(u, i));
-                assert(has_entry(t, t[i].link.unwrap()));
+            if i == ino {
+                assert(u[ino].links.contains(at));
+                let found = choose|e: Entry| u[ino].links.contains(e);
+                assert(u[ino].links.contains(found));
+            } else {
+                parent_follows_links(t, u, i);
+                let e = choose|e: Entry| t[i].links.contains(e);
+                assert(t[i].links.contains(e));
+                assert(has_entry(t, e));
             }
         }
         assert(ranked(u, grown));
     }
+}
+
+/// An edit that leaves every directory its links, or takes them away,
+/// leaves the parents that remain as they were.
+proof fn links_only_shrink(t: Tree, u: Tree)
+    requires
+        wf(t),
+        acyclic(t),
+        forall|i: Ino|
+            #[trigger] u.contains_key(i) && u[i].body is Dir ==> t.contains_key(i) && t[i].body is Dir && forall|
+                e: Entry,
+            |
+                u[i].links.contains(e) ==> t[i].links.contains(e),
+    ensures
+        acyclic(u),
+{
+    assert forall|i: Ino| #[trigger] parent(u, i) is Some implies parent(u, i) == parent(t, i) by {
+        let e = choose|e: Entry| u[i].links.contains(e);
+        assert(u[i].links.contains(e));
+        assert(t[i].links.contains(e));
+        parent_is_link(t, i, e);
+    }
+    same_parents(t, u);
 }
 
 /// Moving a subtree shifts its ranks to sit one above the new parent. The
@@ -118,10 +149,11 @@ proof fn rename_acyclic(t: Tree, by: Vol, from: Entry, to: Entry)
         rename(t, by, from, to) matches Ok(u) ==> acyclic(u),
 {
     if let Ok(u) = rename(t, by, from, to) {
-        if from != to {
+        if u != t {
             let rank = choose|rank: spec_fn(Ino) -> nat| ranked(t, rank);
             let moved = target(t, from);
             assert(has_entry(t, from));
+            assert(t[moved].links.contains(from));
             assert(!descends(t, moved, to.dir)) by {
                 if descends(t, moved, to.dir) && !(t[moved].body is Dir) {
                     let fuel = choose|fuel: nat| under(t, moved, to.dir, fuel);
@@ -141,7 +173,21 @@ proof fn rename_acyclic(t: Tree, by: Vol, from: Entry, to: Entry)
                 parent(u, i).unwrap(),
             ) + 1 by {
                 let p = parent(u, i).unwrap();
-                if i != moved {
+                let e = choose|e: Entry| u[i].links.contains(e);
+                assert(u[i].links.contains(e));
+                if i == moved {
+                    if e != to {
+                        assert(t[moved].links.contains(e));
+                    }
+                    assert(u[moved].links.contains(to));
+                    assert(p == to.dir);
+                } else {
+                    if e == to {
+                        assert(t[i].links.contains(e));
+                        assert(has_entry(t, to) && target(t, to) == i);
+                    }
+                    assert(t[i].links.contains(e));
+                    parent_is_link(t, i, e);
                     assert(parent(t, i) == Some(p));
                     descends_steps(t, moved, i);
                     if descends(t, moved, i) {
@@ -167,7 +213,11 @@ pub proof fn edit_preserves_acyclic(t: Tree, by: Vol, e: SpecEdit)
         match e {
             Edit::Create { at, ino, dir, meta } => create_acyclic(t, by, at, ino, dir, meta),
             Edit::Rename { from, to } => rename_acyclic(t, by, from, to),
-            _ => same_parents(t, u),
+            Edit::Unlink { at } => {
+                assert(has_entry(t, at));
+                links_only_shrink(t, u);
+            },
+            _ => links_only_shrink(t, u),
         }
     }
 }

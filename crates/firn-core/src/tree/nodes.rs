@@ -364,6 +364,7 @@ fn levels_alike(a: &Level, b: &Level, span: u64) -> (yes: bool)
             ) by {
                 if key / (span as nat) == i {
                     if span == 1 {
+                        assert(key / 1 == key);
                         assert(key == i);
                         assert(alike(find(*a, 1, key), find(*b, 1, key)));
                     } else {
@@ -515,6 +516,7 @@ fn levels_alike_since(
             ) by {
                 if key / (span as nat) == i {
                     if span == 1 {
+                        assert(key / 1 == key);
                         assert(key == i);
                         assert(alike_on(find(*was_a, 1, key), find(*was_b, 1, key), body));
                         if let (Some(x), Some(y)) = (a.vals@[i as int], b.vals@[i as int]) {

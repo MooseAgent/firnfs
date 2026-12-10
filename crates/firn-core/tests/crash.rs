@@ -194,7 +194,7 @@ type Nodes = Vec<(
     Ino,
     Meta,
     Vol,
-    Option<(Ino, Vec<u8>)>,
+    Vec<(Ino, Vec<u8>)>,
     Result<Vec<u8>, Vec<(Vec<u8>, Ino)>>,
 )>;
 
@@ -204,7 +204,10 @@ type Dump = Vec<(Vol, bool, Vol, Nodes)>;
 fn dump(store: &Store<SimDisk>) -> Dump {
     let volume = |(vol, volume): (Vol, &firn_core::tree::Volume)| {
         let node = |(ino, node): (Ino, &firn_core::tree::Node)| {
-            let link = node.link.as_ref().map(|link| (link.dir, link.name.clone()));
+            let mut links: Vec<_> = (node.links.iter())
+                .map(|link| (link.dir, link.name.clone()))
+                .collect();
+            links.sort();
             let body = match &node.body {
                 Body::File(_) => Ok(store.read(vol, ino, 0, usize::MAX).expect("read")),
                 Body::Dir(names) => {
@@ -216,7 +219,7 @@ fn dump(store: &Store<SimDisk>) -> Dump {
                     Err(listed)
                 }
             };
-            (ino, node.meta, node.owner, link, body)
+            (ino, node.meta, node.owner, links, body)
         };
         let nodes = volume.fs.nodes().iter().map(node).collect();
         (vol, volume.sealed, volume.parent, nodes)
@@ -316,7 +319,8 @@ fn edit(
             }
     };
     let (size, off, dir) = (ragged(rng), ragged(rng), rng.below(3) == 0);
-    let edit = match rng.below(10) {
+    let edit = match rng.below(11) {
+        10 => Edit::Link { ino: a, at: to },
         0..=2 => {
             fresh.ino += 1;
             Edit::Create {

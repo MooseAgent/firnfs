@@ -1,5 +1,7 @@
 use super::file::File;
 use super::names::Names;
+#[cfg(verus_keep_ghost)]
+use super::node::entries;
 use super::node::{copy, same, Body, Node};
 use super::nodes::Nodes;
 #[cfg(verus_keep_ghost)]
@@ -114,7 +116,7 @@ impl Fs {
             ROOT,
             Node {
                 meta: Meta { mode: 0o40755, uid: 0, gid: 0, mtime: 0 },
-                link: None,
+                links: Vec::new(),
                 body: Body::Dir(Names::new()),
                 owner: SCRATCH,
             },
@@ -124,6 +126,9 @@ impl Fs {
             bare_wf();
             bare_acyclic();
             assert forall|body: Seq<u8>| #[trigger] fs.inv(body) && fs.tree(body) == bare() by {
+                entries(Seq::<Link<Vec<u8>>>::empty()).to_set_ensures();
+                assert(entries(Seq::<Link<Vec<u8>>>::empty()).to_set() =~= Set::<model::Entry>::empty());
+                assert(fs.nodes@[ROOT].model(body) == bare()[ROOT]);
                 assert(fs.tree(body) =~= bare());
             }
         }
@@ -205,7 +210,7 @@ impl Fs {
             None => Err(Error::NotFound),
             Some(node) => match &node.body {
                 Body::File(_) => Err(Error::NotDir),
-                Body::Dir(names) => if dir != ROOT && node.link.is_none() {
+                Body::Dir(names) => if dir != ROOT && !node.linked(Ghost(body)) {
                     Err(Error::NotFound)
                 } else {
                     Ok(names)
@@ -249,7 +254,7 @@ impl Fs {
         }
     }
 
-    fn set_link(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino, link: Option<Link<Vec<u8>>>, by: Vol)
+    fn add_link(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino, at: &Link<Vec<u8>>, by: Vol)
         requires
             old(self).sound(),
             old(self).tree(body).contains_key(ino),
@@ -258,19 +263,29 @@ impl Fs {
             Self::keeps(old(self), final(self)),
             final(self).tree(body) == old(self).tree(body).insert(
                 ino,
-                model::with_link(
-                    old(self).tree(body)[ino],
-                    match link {
-                        Some(link) => Some(link@),
-                        None => None,
-                    },
-                    by,
-                ),
+                model::linked(old(self).tree(body)[ino], at@, by),
             ),
     {
         let mut node = self.take(Ghost(body), ino);
-        node.link = link;
-        node.owner = by;
+        node.add_link(copy(at), by, Ghost(body));
+        self.put(Ghost(body), ino, node);
+        assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
+    }
+
+    fn remove_link(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino, at: &Link<Vec<u8>>, by: Vol)
+        requires
+            old(self).sound(),
+            old(self).tree(body).contains_key(ino),
+        ensures
+            final(self).sound(),
+            Self::keeps(old(self), final(self)),
+            final(self).tree(body) == old(self).tree(body).insert(
+                ino,
+                model::unlinked(old(self).tree(body)[ino], at@, by),
+            ),
+    {
+        let mut node = self.take(Ghost(body), ino);
+        node.remove_link(at, by, Ghost(body));
         self.put(Ghost(body), ino, node);
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
     }
@@ -336,7 +351,15 @@ impl Fs {
             Body::File(File::new())
         };
         let ghost linked = *self;
-        self.put(Ghost(body), ino, Node { meta, link: Some(copy(at)), body: content, owner: by });
+        let mut links = Vec::new();
+        links.push(copy(at));
+        let node = Node { meta, links, body: content, owner: by };
+        proof {
+            entries(node.links@).to_set_ensures();
+            assert(entries(node.links@)[0] == at@);
+            assert(entries(node.links@).to_set() =~= set![at@]);
+        }
+        self.put(Ghost(body), ino, node);
         proof {
             assert forall|allowed: spec_fn(int) -> bool| linked.confined(allowed) implies #[trigger] self.confined(
                 allowed,
@@ -374,7 +397,7 @@ impl Fs {
             return Err(Error::NotEmpty);
         }
         self.remove_name(Ghost(body), at, by);
-        self.set_link(Ghost(body), child, None, by);
+        self.remove_link(Ghost(body), child, at, by);
         Ok(())
     }
 
@@ -391,6 +414,7 @@ impl Fs {
             invariant
                 self.sound(),
                 tree == self.tree(body),
+                wf(tree),
                 model::ranked(tree, rank),
                 model::descends(tree, top, ino) == model::descends(tree, top, at),
             decreases rank(at),
@@ -399,12 +423,17 @@ impl Fs {
                 assert(model::under(tree, top, at, 0));
                 return true;
             }
-            let Some(Node { link: Some(link), .. }) = self.peek(Ghost(body), at) else {
+            let up = match self.peek(Ghost(body), at) {
+                Some(node) if node.is_dir() => node.up(Ghost(body)),
+                _ => None,
+            };
+            let Some(link) = up else {
                 assert(model::parent(tree, at) is None);
                 assert(forall|fuel: nat| !model::under(tree, top, at, fuel));
                 return false;
             };
             proof {
+                model::parent_is_link(tree, at, link@);
                 model::descends_steps(tree, top, at);
             }
             at = link.dir;
@@ -426,7 +455,7 @@ impl Fs {
             return Err(Error::NotFound);
         };
         let replaced = self.linked_dir_at(Ghost(body), to.dir)?.get(to.name.as_slice());
-        if same(from, to) {
+        if same(from, to) || replaced == Some(moved) {
             return Ok(());
         }
         assert(model::has_entry(self.tree(body), from@));
@@ -454,11 +483,46 @@ impl Fs {
             if !node.has_no_names(Ghost(body)) {
                 return Err(Error::NotEmpty);
             }
-            self.set_link(Ghost(body), replaced, None, by);
+            self.remove_link(Ghost(body), replaced, to, by);
         }
         self.remove_name(Ghost(body), from, by);
         self.insert_name(Ghost(body), to, moved, by);
-        self.set_link(Ghost(body), moved, Some(copy(to)), by);
+        self.remove_link(Ghost(body), moved, from, by);
+        self.add_link(Ghost(body), moved, to, by);
+        proof {
+            if let Ok(want) = model::rename(old(self).tree(body), by, from@, to@) {
+                assert(self.tree(body) =~= want);
+            }
+        }
+        Ok(())
+    }
+
+    fn link(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, ino: Ino, at: &Link<Vec<u8>>) -> (done: Result<(), Error>)
+        requires
+            old(self).inv(body),
+        ensures
+            final(self).sound(),
+            Self::keeps(old(self), final(self)),
+            refines(old(self).tree(body), final(self).tree(body), done, model::link(old(self).tree(body), by, ino, at@)),
+    {
+        if !valid_name(&at.name) {
+            return Err(Error::Invalid);
+        }
+        let names = self.linked_dir_at(Ghost(body), at.dir)?;
+        if names.get(at.name.as_slice()).is_some() {
+            return Err(Error::Exists);
+        }
+        let Some(node) = self.peek(Ghost(body), ino) else {
+            return Err(Error::NotFound);
+        };
+        if !node.linked(Ghost(body)) {
+            return Err(Error::NotFound);
+        }
+        if node.is_dir() {
+            return Err(Error::IsDir);
+        }
+        self.insert_name(Ghost(body), at, ino, by);
+        self.add_link(Ghost(body), ino, at, by);
         Ok(())
     }
 
@@ -555,7 +619,7 @@ impl Fs {
         let Some(node) = self.peek(Ghost(body), ino) else {
             return Err(Error::NotFound);
         };
-        if ino == ROOT || node.link.is_some() {
+        if ino == ROOT || node.linked(Ghost(body)) {
             return Err(Error::Invalid);
         }
         if !node.has_no_names(Ghost(body)) {
@@ -704,6 +768,7 @@ impl Fs {
             Edit::Create { at, ino, dir, meta } => self.create(Ghost(body), by, at, *ino, *dir, *meta),
             Edit::Unlink { at } => self.unlink(Ghost(body), by, at),
             Edit::Rename { from, to } => self.rename(Ghost(body), by, from, to),
+            Edit::Link { ino, at } => self.link(Ghost(body), by, *ino, at),
             Edit::Write { ino, off, data, mtime } => self.write(Ghost(body), by, *ino, *off, *data, *mtime),
             Edit::Truncate { ino, len, mtime } => self.truncate(Ghost(body), by, *ino, *len, *mtime),
             Edit::SetMeta { ino, meta } => self.set_meta(Ghost(body), by, *ino, *meta),

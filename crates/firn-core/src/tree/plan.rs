@@ -65,12 +65,14 @@ fn is_dir(node: &Node) -> bool {
     matches!(node.body, Body::Dir(_))
 }
 
-fn same_link(a: &Option<Link<Vec<u8>>>, b: &Option<Link<Vec<u8>>>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a.dir == b.dir && a.name == b.name,
-        (None, None) => true,
-        _ => false,
-    }
+fn same(a: &Link<Vec<u8>>, b: &Link<Vec<u8>>) -> bool {
+    a.dir == b.dir && a.name == b.name
+}
+
+/// The links of `a` that `b` lacks.
+fn missing<'a>(a: &'a Node, b: &Node) -> impl Iterator<Item = &'a Link<Vec<u8>>> + use<'a> {
+    let theirs: Vec<Link<Vec<u8>>> = b.links.iter().map(clone).collect();
+    (a.links.iter()).filter(move |link| !theirs.iter().any(|other| same(link, other)))
 }
 
 fn clone(link: &Link<Vec<u8>>) -> Link<Vec<u8>> {
@@ -80,13 +82,10 @@ fn clone(link: &Link<Vec<u8>>) -> Link<Vec<u8>> {
     }
 }
 
-/// How many links lie between `ino` and the root of `fs`.
+/// How many links lie between the directory `ino` and the root of `fs`.
 fn depth(fs: &Fs, mut ino: Ino) -> usize {
     let mut depth = 0;
-    while let Some(Node {
-        link: Some(link), ..
-    }) = fs.nodes().get(ino)
-    {
+    while let Some(link) = fs.nodes().get(ino).and_then(|node| node.links.first()) {
         ino = link.dir;
         depth += 1;
     }
@@ -96,9 +95,10 @@ fn depth(fs: &Fs, mut ino: Ino) -> usize {
 struct Delta<'a> {
     now: &'a Fs,
     edits: Vec<StoredEdit>,
-    /// Nodes that wait under a spare name in the directory they came from.
+    /// Directories that wait under a spare name in the directory they
+    /// came from.
     parked: HashMap<Ino, Ino>,
-    /// Nodes still to be put where `now` has them.
+    /// Directories still to be put where `now` has them.
     unplaced: HashSet<Ino>,
 }
 
@@ -122,15 +122,12 @@ impl Delta<'_> {
         })
     }
 
-    /// Puts `ino` where `now` has it, after every directory above that
-    /// place. A directory can then never land below itself.
+    /// Puts the directory `ino` where `now` has it, after every directory
+    /// above that place. A directory can then never land below itself.
     fn place(&mut self, ino: Ino) {
         let mut chain = vec![ino];
         let mut at = ino;
-        while let Some(Node {
-            link: Some(link), ..
-        }) = self.now.nodes().get(at)
-        {
+        while let Some(link) = (self.now.nodes().get(at)).and_then(|node| node.links.first()) {
             at = link.dir;
             chain.push(at);
         }
@@ -141,7 +138,7 @@ impl Delta<'_> {
             let Some(node) = self.now.nodes().get(ino) else {
                 continue;
             };
-            let Some(to) = node.link.as_ref().map(clone) else {
+            let Some(to) = node.links.first().map(clone) else {
                 continue;
             };
             match self.parked_at(ino) {
@@ -149,7 +146,7 @@ impl Delta<'_> {
                 None => self.edits.push(Edit::Create {
                     at: to,
                     ino,
-                    dir: is_dir(node),
+                    dir: true,
                     meta: node.meta,
                 }),
             }
@@ -158,6 +155,10 @@ impl Delta<'_> {
 }
 
 /// Edits that turn the tree `was` into the tree `now`.
+///
+/// Names are freed before they are taken: files drop the links they
+/// lose and directories on the move step aside first, then directories
+/// land top down, then files gain their links.
 fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
     let changes = was.nodes().diff(now.nodes());
     let mut d = Delta {
@@ -170,45 +171,67 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
     // a place to make a node that is to have none.
     let home = changes.iter().find_map(|(ino, _, new)| {
         let new = (*new)?;
-        (is_dir(new) && (new.link.is_some() || *ino == ROOT)).then_some(*ino)
+        (is_dir(new) && (!new.links.is_empty() || *ino == ROOT)).then_some(*ino)
     });
+    let spare_at = |dir: Ino, ino: Ino| Link {
+        dir,
+        name: spare(ino),
+    };
+
+    // A file about to lose every link it has, and to gain others, holds
+    // on to a spare one meanwhile: a file with no link cannot be given one.
+    let mut held: HashMap<Ino, Link<Vec<u8>>> = HashMap::new();
+    for &(ino, old, new) in &changes {
+        let Some(old) = old.filter(|old| !is_dir(old)) else {
+            continue;
+        };
+        let Some(new) = new else {
+            d.edits
+                .extend(old.links.iter().map(|at| Edit::Unlink { at: clone(at) }));
+            d.edits.push(Edit::Reap { ino });
+            continue;
+        };
+        let keeps_one = old
+            .links
+            .iter()
+            .any(|at| new.links.iter().any(|to| same(at, to)));
+        if let (false, Some(first), false) = (keeps_one, old.links.first(), new.links.is_empty()) {
+            let at = spare_at(first.dir, ino);
+            d.edits.push(Edit::Link {
+                ino,
+                at: clone(&at),
+            });
+            held.insert(ino, at);
+        }
+        d.edits
+            .extend(missing(old, new).map(|at| Edit::Unlink { at: clone(at) }));
+    }
 
     let mut leaving: Vec<(usize, Ino, bool)> = Vec::new();
     for &(ino, old, new) in &changes {
-        match (old, new) {
-            (Some(old), None) if !is_dir(old) => {
-                if let Some(at) = &old.link {
-                    d.edits.push(Edit::Unlink { at: clone(at) });
-                }
-                d.edits.push(Edit::Reap { ino });
-            }
-            (Some(old), Some(new)) if !is_dir(old) && old.link.is_some() && new.link.is_none() => {
-                d.edits
-                    .extend(old.link.as_ref().map(|at| Edit::Unlink { at: clone(at) }));
-            }
-            _ => {}
-        }
-    }
-    for &(ino, old, new) in &changes {
+        let (old, new) = (old.filter(|n| is_dir(n)), new.filter(|n| is_dir(n)));
         let Some(old) = old else {
-            if new.is_some_and(|new| new.link.is_some()) {
+            if new.is_some_and(|new| !new.links.is_empty()) {
                 d.unplaced.insert(ino);
             }
             continue;
         };
-        let gone = new.is_none();
-        let orphaned = new.is_some_and(|new| new.link.is_none()) && old.link.is_some();
-        let moved = new.is_some_and(|new| new.link.is_some() && !same_link(&old.link, &new.link));
-        if is_dir(old) && (gone || orphaned) {
-            leaving.push((depth(was, ino), ino, gone));
-        }
-        if let Some(at) = &old.link {
-            if moved || (is_dir(old) && (gone || orphaned)) {
-                d.park(ino, at);
+        let Some(at) = old.links.first() else {
+            if new.is_none() {
+                leaving.push((0, ino, true));
             }
-        }
-        if moved {
-            d.unplaced.insert(ino);
+            continue;
+        };
+        match new.map(|new| new.links.first()) {
+            Some(Some(to)) if same(at, to) => {}
+            Some(Some(_)) => {
+                d.park(ino, at);
+                d.unplaced.insert(ino);
+            }
+            leaves => {
+                d.park(ino, at);
+                leaving.push((depth(was, ino), ino, leaves.is_none()));
+            }
         }
     }
     let mut waiting: Vec<Ino> = d.unplaced.iter().copied().collect();
@@ -216,31 +239,40 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
     for ino in waiting {
         d.place(ino);
     }
-    leaving.sort_unstable_by(|a, b| b.cmp(a));
-    for (_, ino, gone) in leaving {
-        d.edits
-            .extend(d.parked_at(ino).map(|at| Edit::Unlink { at }));
-        if gone {
-            d.edits.push(Edit::Reap { ino });
-        }
-    }
+
     for &(ino, old, new) in &changes {
         let Some(new) = new else { continue };
-        if old.is_none() && new.link.is_none() {
-            let Some(home) = home else { continue };
-            let at = || Link {
-                dir: home,
-                name: spare(ino),
-            };
-            d.edits.push(Edit::Create {
-                at: at(),
-                ino,
-                dir: is_dir(new),
-                meta: new.meta,
-            });
-            d.edits.push(Edit::Unlink { at: at() });
-        }
+        let old = old.filter(|old| is_dir(old) == is_dir(new));
         if let Body::File(file) = &new.body {
+            match old {
+                Some(old) => {
+                    let gained = missing(new, old).map(|at| Edit::Link { ino, at: clone(at) });
+                    d.edits.extend(gained);
+                    d.edits
+                        .extend(held.remove(&ino).map(|at| Edit::Unlink { at }));
+                }
+                None => {
+                    let orphan = home.map(|home| spare_at(home, ino));
+                    let Some(first) = new.links.first().map(clone).or(orphan) else {
+                        continue;
+                    };
+                    d.edits.push(Edit::Create {
+                        at: clone(&first),
+                        ino,
+                        dir: false,
+                        meta: new.meta,
+                    });
+                    let more = new
+                        .links
+                        .iter()
+                        .skip(1)
+                        .map(|at| Edit::Link { ino, at: clone(at) });
+                    d.edits.extend(more);
+                    if new.links.is_empty() {
+                        d.edits.push(Edit::Unlink { at: first });
+                    }
+                }
+            }
             let kept = old.is_some_and(|old| match &old.body {
                 Body::File(old) => old.same(file),
                 Body::Dir(_) => false,
@@ -255,11 +287,29 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
                 }
                 refill(&mut d.edits, ino, file, new.meta.mtime);
             }
+        } else if let (None, true, Some(home)) = (old, new.links.is_empty(), home) {
+            let at = spare_at(home, ino);
+            d.edits.push(Edit::Create {
+                at: clone(&at),
+                ino,
+                dir: true,
+                meta: new.meta,
+            });
+            d.edits.push(Edit::Unlink { at });
         }
         d.edits.push(Edit::SetMeta {
             ino,
             meta: new.meta,
         });
+    }
+
+    leaving.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, ino, gone) in leaving {
+        d.edits
+            .extend(d.parked_at(ino).map(|at| Edit::Unlink { at }));
+        if gone {
+            d.edits.push(Edit::Reap { ino });
+        }
     }
     d.edits
 }

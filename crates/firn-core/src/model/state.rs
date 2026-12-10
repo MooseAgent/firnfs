@@ -51,7 +51,8 @@ pub ghost enum Body {
 
 pub ghost struct Node {
     pub meta: Meta,
-    pub link: Option<Entry>,
+    /// The entries that name this node. A directory has at most one.
+    pub links: Set<Entry>,
     pub body: Body,
     /// The volume that last changed this node. A fork inherits nodes with
     /// their owners, so a node another volume owns has not changed since
@@ -81,9 +82,19 @@ pub open spec fn has_entry(t: Tree, e: Entry) -> bool {
     t.contains_key(e.dir) && t[e.dir].names().contains_key(e.name)
 }
 
+impl Node {
+    /// No entry names the node. It lives on only while something holds
+    /// it open.
+    pub open spec fn orphan(self) -> bool {
+        forall|e: Entry| !self.links.contains(e)
+    }
+}
+
+/// The directory that holds directory `i`, if any does. A file has no
+/// parent: it may have many names.
 pub open spec fn parent(t: Tree, i: Ino) -> Option<Ino> {
-    if t.contains_key(i) && t[i].link is Some {
-        Some(t[i].link.unwrap().dir)
+    if t.contains_key(i) && t[i].body is Dir && !t[i].orphan() {
+        Some((choose|e: Entry| t[i].links.contains(e)).dir)
     } else {
         None
     }
@@ -93,20 +104,22 @@ pub open spec fn target(t: Tree, e: Entry) -> Ino {
     t[e.dir].names()[e.name]
 }
 
-/// Entries and links are inverse: every entry names an existing node whose
-/// link is that entry, and every link is backed by its entry. So no node has
-/// two names and no entry dangles.
+/// Entries and links are inverse: every entry names an existing node that
+/// lists the entry among its links, and every link is backed by its entry.
+/// So no entry dangles and no link is stale. A directory has one name at
+/// most.
 pub open spec fn wf(t: Tree) -> bool {
     &&& t.contains_key(ROOT)
     &&& t[ROOT].body is Dir
-    &&& t[ROOT].link is None
+    &&& t[ROOT].orphan()
     &&& forall|e: Entry| #[trigger]
-        has_entry(t, e) ==> t.contains_key(target(t, e)) && t[target(t, e)].link == Some(e)
-    &&& forall|i: Ino| #[trigger]
-        t.contains_key(i) && t[i].link is Some ==> has_entry(t, t[i].link.unwrap()) && target(
-            t,
-            t[i].link.unwrap(),
-        ) == i
+        has_entry(t, e) ==> t.contains_key(target(t, e)) && t[target(t, e)].links.contains(e)
+    &&& forall|i: Ino, e: Entry|
+        t.contains_key(i) && #[trigger] t[i].links.contains(e) ==> has_entry(t, e) && target(t, e) == i
+    &&& forall|i: Ino, a: Entry, b: Entry|
+        t.contains_key(i) && t[i].body is Dir && #[trigger] t[i].links.contains(a) && #[trigger] t[i].links.contains(
+            b,
+        ) ==> a == b
 }
 
 pub open spec fn root_meta() -> Meta {
@@ -117,7 +130,7 @@ pub open spec fn root_meta() -> Meta {
 pub open spec fn bare() -> Tree {
     Map::empty().insert(
         ROOT,
-        Node { meta: root_meta(), link: None, body: Body::Dir(Map::empty()), owner: SCRATCH },
+        Node { meta: root_meta(), links: Set::empty(), body: Body::Dir(Map::empty()), owner: SCRATCH },
     )
 }
 

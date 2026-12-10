@@ -317,7 +317,11 @@ impl State {
     }
 
     fn reap_if_orphan(&mut self, vol: Vol, ino: Ino) {
-        if ino != ROOT && self.node(vol, ino).is_some_and(|node| node.link.is_none()) {
+        if ino != ROOT
+            && self
+                .node(vol, ino)
+                .is_some_and(|node| node.links.is_empty())
+        {
             // Failure leaves the orphan for the next mount to reap. In a
             // sealed volume there is none to reap: `seal` saw to that.
             let _ = self.edit(vol, Edit::Reap { ino });
@@ -334,7 +338,7 @@ impl State {
             return Ok(());
         };
         let orphans: Vec<Ino> = (parent.fs.nodes().diff(volume.fs.nodes()).into_iter())
-            .filter(|(ino, _, node)| *ino != ROOT && node.is_some_and(|node| node.link.is_none()))
+            .filter(|(ino, _, node)| *ino != ROOT && node.is_some_and(|node| node.links.is_empty()))
             .map(|(ino, _, _)| ino)
             .collect();
         orphans

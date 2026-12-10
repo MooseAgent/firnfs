@@ -316,7 +316,7 @@ impl Mount {
         let Body::Dir(names) = &node.body else {
             return Err(libc::ENOTDIR);
         };
-        let parent = match &node.link {
+        let parent = match node.links.first() {
             Some(link) => link.dir,
             None if ino == ROOT => TOP_INO,
             None => ino,

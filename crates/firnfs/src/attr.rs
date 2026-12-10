@@ -59,7 +59,7 @@ pub fn attr(ino: Ino, node: &Node) -> Attr {
     } = node.meta;
     let (secs, nsec) = (mtime / NANOS, (mtime % NANOS) as u32);
     let (size, nlink) = match &node.body {
-        Body::File(file) => (file.len(), node.link.is_some() as u32),
+        Body::File(file) => (file.len(), node.links.len() as u32),
         Body::Dir(_) => (0, 2),
     };
     Attr {

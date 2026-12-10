@@ -33,6 +33,8 @@ pub const SEAL: u8 = 10;
 
 pub const DROP: u8 = 11;
 
+pub const LINK: u8 = 12;
+
 pub open spec fn stamp(mtime: u64) -> Meta {
     Meta { mode: 0, uid: 0, gid: 0, mtime }
 }
@@ -86,6 +88,7 @@ pub open spec fn edit_frame(vol: Vol, e: SpecStoredEdit) -> SpecFrame {
             s: from.name,
             t: to.name,
         },
+        Edit::Link { ino, at } => Frame { tag: LINK, vol, a: at.dir, b: ino, meta: stamp(0), s: at.name, t: none },
         Edit::Write { ino, off, data, mtime } => Frame {
             tag: WRITE,
             vol,
@@ -129,6 +132,8 @@ pub open spec fn edit_of(f: SpecFrame) -> Option<SpecStoredEdit> {
         Some(Edit::Unlink { at })
     } else if f.tag == RENAME {
         Some(Edit::Rename { from: at, to: Link { dir: f.b, name: f.t } })
+    } else if f.tag == LINK {
+        Some(Edit::Link { ino: f.b, at })
     } else if f.tag == WRITE {
         match dec_extent(f.s) {
             Some(data) => Some(Edit::Write { ino: f.a, off: f.b, data, mtime: f.meta.mtime }),
@@ -264,6 +269,15 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
                     s: from.name.as_slice(),
                     t: to.name.as_slice(),
                 },
+                Edit::Link { ino, at } => Frame {
+                    tag: LINK,
+                    vol,
+                    a: at.dir,
+                    b: *ino,
+                    meta: zero,
+                    s: at.name.as_slice(),
+                    t: none,
+                },
                 Edit::Write { ino, off, mtime, .. } => Frame {
                     tag: WRITE,
                     vol,
@@ -299,6 +313,7 @@ pub fn op_len(op: &StoredOp) -> (len: Option<usize>)
     let (s, t) = match op {
         Op::Edit { edit: Edit::Create { at, .. }, .. } => (at.name.len(), 0),
         Op::Edit { edit: Edit::Unlink { at }, .. } => (at.name.len(), 0),
+        Op::Edit { edit: Edit::Link { at, .. }, .. } => (at.name.len(), 0),
         Op::Edit { edit: Edit::Rename { from, to }, .. } => (from.name.len(), to.name.len()),
         Op::Edit { edit: Edit::Write { .. }, .. } => (16, 0),
         _ => (0, 0),
@@ -335,6 +350,8 @@ fn op_of(f: Frame<Vec<u8>>) -> (op: Option<StoredOp>)
         Edit::Unlink { at: Link { dir: f.a, name: f.s } }
     } else if tag == RENAME {
         Edit::Rename { from: Link { dir: f.a, name: f.s }, to: Link { dir: f.b, name: f.t } }
+    } else if tag == LINK {
+        Edit::Link { ino: f.b, at: Link { dir: f.a, name: f.s } }
     } else if tag == WRITE {
         if f.s.len() != 16 {
             return None;

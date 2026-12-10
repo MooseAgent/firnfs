@@ -23,6 +23,8 @@ pub enum Edit<N, D> {
     Create { at: Link<N>, ino: Ino, dir: bool, meta: Meta },
     Unlink { at: Link<N> },
     Rename { from: Link<N>, to: Link<N> },
+    /// Gives the file `ino` one more name.
+    Link { ino: Ino, at: Link<N> },
     Write { ino: Ino, off: u64, data: D, mtime: u64 },
     Truncate { ino: Ino, len: u64, mtime: u64 },
     SetMeta { ino: Ino, meta: Meta },
@@ -50,7 +52,7 @@ pub open spec fn dir_at(t: Tree, d: Ino) -> Result<(), Error> {
 pub open spec fn linked_dir_at(t: Tree, d: Ino) -> Result<(), Error> {
     match dir_at(t, d) {
         Err(e) => Err(e),
-        Ok(()) => if d != ROOT && t[d].link is None {
+        Ok(()) => if d != ROOT && t[d].orphan() {
             Err(Error::NotFound)
         } else {
             Ok(())
@@ -103,8 +105,12 @@ pub open spec fn with_names(n: Node, names: Map<Seq<u8>, Ino>, by: Vol) -> Node 
     Node { body: Body::Dir(names), owner: by, ..n }
 }
 
-pub open spec fn with_link(n: Node, link: Option<Entry>, by: Vol) -> Node {
-    Node { link, owner: by, ..n }
+pub open spec fn linked(n: Node, at: Entry, by: Vol) -> Node {
+    Node { links: n.links.insert(at), owner: by, ..n }
+}
+
+pub open spec fn unlinked(n: Node, at: Entry, by: Vol) -> Node {
+    Node { links: n.links.remove(at), owner: by, ..n }
 }
 
 pub open spec fn with_data(n: Node, data: Seq<u8>, mtime: u64, by: Vol) -> Node {
@@ -115,7 +121,7 @@ pub open spec fn fresh(at: Entry, dir: bool, meta: Meta, by: Vol) -> Node {
     Node {
         meta,
         owner: by,
-        link: Some(at),
+        links: set![at],
         body: if dir {
             Body::Dir(Map::empty())
         } else {
@@ -142,8 +148,8 @@ pub open spec fn create(t: Tree, by: Vol, at: Entry, ino: Ino, dir: bool, meta: 
     }
 }
 
-/// Removes the name only. The node stays as an orphan until `reap`, so open
-/// handles keep working.
+/// Removes the name only. A node left with no name stays as an orphan
+/// until `reap`, so open handles keep working.
 pub open spec fn unlink(t: Tree, by: Vol, at: Entry) -> Result<Tree, Error> {
     if let Err(e) = dir_at(t, at.dir) {
         Err(e)
@@ -156,7 +162,7 @@ pub open spec fn unlink(t: Tree, by: Vol, at: Entry) -> Result<Tree, Error> {
         } else {
             let parent = with_names(t[at.dir], t[at.dir].names().remove(at.name), by);
             let t = t.insert(at.dir, parent);
-            Ok(t.insert(child, with_link(t[child], None, by)))
+            Ok(t.insert(child, unlinked(t[child], at, by)))
         }
     }
 }
@@ -175,7 +181,7 @@ pub open spec fn descends(t: Tree, top: Ino, ino: Ino) -> bool {
 
 /// A directory cannot move into itself or anything below it. A file may
 /// replace a file and a directory an empty directory; the replaced node
-/// becomes an orphan.
+/// loses that name. Two names of one file are left as they are.
 pub open spec fn rename(t: Tree, by: Vol, from: Entry, to: Entry) -> Result<Tree, Error> {
     if !valid_name(to.name) {
         Err(Error::Invalid)
@@ -185,7 +191,7 @@ pub open spec fn rename(t: Tree, by: Vol, from: Entry, to: Entry) -> Result<Tree
         Err(Error::NotFound)
     } else if let Err(e) = linked_dir_at(t, to.dir) {
         Err(e)
-    } else if from == to {
+    } else if from == to || (has_entry(t, to) && target(t, to) == target(t, from)) {
         Ok(t)
     } else {
         let moved = target(t, from);
@@ -203,14 +209,33 @@ pub open spec fn rename(t: Tree, by: Vol, from: Entry, to: Entry) -> Result<Tree
             Err(Error::NotEmpty)
         } else {
             let t = if has_entry(t, to) {
-                t.insert(target(t, to), with_link(t[target(t, to)], None, by))
+                t.insert(target(t, to), unlinked(t[target(t, to)], to, by))
             } else {
                 t
             };
             let t = t.insert(from.dir, with_names(t[from.dir], t[from.dir].names().remove(from.name), by));
             let t = t.insert(to.dir, with_names(t[to.dir], t[to.dir].names().insert(to.name, moved), by));
-            Ok(t.insert(moved, with_link(t[moved], Some(to), by)))
+            Ok(t.insert(moved, linked(unlinked(t[moved], from, by), to, by)))
         }
+    }
+}
+
+/// One more name for a file that has one. A directory keeps to one name,
+/// and an orphan stays one.
+pub open spec fn link(t: Tree, by: Vol, ino: Ino, at: Entry) -> Result<Tree, Error> {
+    if !valid_name(at.name) {
+        Err(Error::Invalid)
+    } else if let Err(e) = linked_dir_at(t, at.dir) {
+        Err(e)
+    } else if has_entry(t, at) {
+        Err(Error::Exists)
+    } else if !t.contains_key(ino) || t[ino].orphan() {
+        Err(Error::NotFound)
+    } else if t[ino].body is Dir {
+        Err(Error::IsDir)
+    } else {
+        let parent = with_names(t[at.dir], t[at.dir].names().insert(at.name, ino), by);
+        Ok(t.insert(at.dir, parent).insert(ino, linked(t[ino], at, by)))
     }
 }
 
@@ -252,7 +277,7 @@ pub open spec fn set_meta(t: Tree, by: Vol, ino: Ino, meta: Meta) -> Result<Tree
 pub open spec fn reap(t: Tree, ino: Ino) -> Result<Tree, Error> {
     if !t.contains_key(ino) {
         Err(Error::NotFound)
-    } else if ino == ROOT || t[ino].link is Some {
+    } else if ino == ROOT || !t[ino].orphan() {
         Err(Error::Invalid)
     } else if !t[ino].names().dom().is_empty() {
         Err(Error::NotEmpty)
@@ -268,6 +293,7 @@ pub open spec fn edit(t: Tree, by: Vol, e: SpecEdit) -> Result<Tree, Error> {
         Edit::Create { at, ino, dir, meta } => create(t, by, at, ino, dir, meta),
         Edit::Unlink { at } => unlink(t, by, at),
         Edit::Rename { from, to } => rename(t, by, from, to),
+        Edit::Link { ino, at } => link(t, by, ino, at),
         Edit::Write { ino, off, data, mtime } => write(t, by, ino, off, data, mtime),
         Edit::Truncate { ino, len, mtime } => truncate(t, by, ino, len, mtime),
         Edit::SetMeta { ino, meta } => set_meta(t, by, ino, meta),

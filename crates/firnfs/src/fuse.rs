@@ -9,8 +9,8 @@ use firn_core::store::StoreError;
 use firn_core::tree::Body;
 use firn_fuse::abi::ROOT_ID;
 use firn_fuse::abi::{
-    AttrOut, EntryOut, InHeader, IoctlOut, OpenOut, SetattrIn, StatfsOut, WriteOut, FATTR_GID,
-    FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE,
+    AttrOut, EntryOut, GetxattrIn, InHeader, IoctlOut, OpenOut, SetattrIn, StatfsOut, WriteOut,
+    FATTR_GID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE,
 };
 use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
 use std::collections::HashMap;
@@ -55,9 +55,9 @@ fn vol_named(name: &[u8]) -> Option<Vol> {
     (vol.to_string() == text).then_some(vol)
 }
 
-/// The first word of an ioctl's argument.
-fn word(data: &[u8]) -> Result<u64, Errno> {
-    let bytes = data.get(..8).ok_or(libc::EINVAL)?;
+/// Word `at` of an ioctl's argument.
+fn word(data: &[u8], at: usize) -> Result<u64, Errno> {
+    let bytes = data.get(8 * at..8 * at + 8).ok_or(libc::EINVAL)?;
     Ok(u64::from_ne_bytes(
         bytes.try_into().map_err(|_| libc::EINVAL)?,
     ))
@@ -479,11 +479,14 @@ impl Mount {
         if header.uid != 0 && header.uid != unsafe { libc::geteuid() } {
             return Err(libc::EPERM);
         }
-        let vol = word(data)?;
+        let vol = word(data, 0)?;
         let made = {
             let mut state = self.engine.lock();
             match cmd {
-                control::FORK => Some(state.fork(vol).map_err(errno)?),
+                control::FORK => {
+                    let wanted = Some(word(data, 1)?).filter(|wanted| *wanted != 0);
+                    Some(state.fork(vol, wanted).map_err(errno)?)
+                }
                 control::SEAL => state.seal(vol).map(|()| None).map_err(errno)?,
                 control::DROP => state.discard(vol).map(|()| None).map_err(errno)?,
                 _ => return Err(libc::ENOTTY),
@@ -594,6 +597,11 @@ impl Serve for Mount {
                 })
             }
             Op::Statfs => out.put(&self.statfs()),
+            // No node has extended attributes yet. Saying so plainly lets
+            // tools that list them before copying a file carry on.
+            Op::Getxattr => Err(libc::ENODATA),
+            Op::Listxattr { size: 0 } => out.put(&GetxattrIn::default()),
+            Op::Listxattr { .. } => Ok(()),
             Op::Fsync | Op::Fsyncdir => self.engine.fsync().map_err(errno),
             Op::Opendir => {
                 let fh = self.next_handle.fetch_add(1, Ordering::Relaxed);

@@ -281,10 +281,11 @@ impl State {
     }
 
     /// A new volume that starts as a copy of `from`, which must be sealed.
-    pub fn fork(&mut self, from: Vol) -> Result<Vol, StoreError> {
-        let to = self.next_vol;
+    /// It is named `wanted`, or by the next free number if that is none.
+    pub fn fork(&mut self, from: Vol, wanted: Option<Vol>) -> Result<Vol, StoreError> {
+        let to = wanted.unwrap_or(self.next_vol);
         self.mutate(Op::Fork { from, to })?;
-        self.next_vol += 1;
+        self.next_vol = self.next_vol.max(to.saturating_add(1));
         Ok(to)
     }
 

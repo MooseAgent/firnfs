@@ -48,7 +48,7 @@ pub fn top_attr() -> Attr {
     Attr {
         ino: TOP_INO,
         mode: libc::S_IFDIR | 0o755,
-        nlink: 2,
+        nlink: 1,
         uid,
         gid,
         blksize: BLOCK as u32,
@@ -66,7 +66,9 @@ pub fn attr(ino: Ino, node: &Node) -> Attr {
     let (secs, nsec) = (mtime / NANOS, (mtime % NANOS) as u32);
     let (size, nlink) = match &node.body {
         Body::File(file) => (file.len(), node.links.len() as u32),
-        Body::Dir(_) => (0, 2),
+        // One, as btrfs has it: nothing may infer the number of
+        // subdirectories from it.
+        Body::Dir(_) => (0, 1),
     };
     Attr {
         ino,

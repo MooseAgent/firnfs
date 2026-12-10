@@ -45,6 +45,8 @@ pub const WRITE: u32 = 16;
 pub const STATFS: u32 = 17;
 pub const RELEASE: u32 = 18;
 pub const FSYNC: u32 = 20;
+pub const GETXATTR: u32 = 22;
+pub const LISTXATTR: u32 = 23;
 pub const INIT: u32 = 26;
 pub const OPENDIR: u32 = 27;
 pub const READDIR: u32 = 28;
@@ -181,6 +183,13 @@ pod!(NotifyInvalEntryOut (16) {
     parent: u64,
     namelen: u32,
     flags: u32,
+});
+
+pod!(
+    /// Also the layout of `fuse_getxattr_out`.
+    GetxattrIn (8) {
+    size: u32,
+    padding: u32,
 });
 
 pod!(LinkIn (8) {

@@ -58,6 +58,11 @@ pub enum Op<'a> {
         data: &'a [u8],
     },
     Statfs,
+    Getxattr,
+    /// `size` zero asks how long the list is. Anything else asks for it.
+    Listxattr {
+        size: u32,
+    },
     Fsync,
     Opendir,
     Readdir(ReadIn),
@@ -108,6 +113,7 @@ pub fn fixed_len(opcode: u32) -> usize {
         RENAME => size_of::<RenameIn>(),
         RENAME2 => size_of::<Rename2In>(),
         READ | WRITE | READDIR => size_of::<ReadIn>(),
+        GETXATTR | LISTXATTR => size_of::<GetxattrIn>(),
         LINK => size_of::<LinkIn>(),
         OPEN | OPENDIR => size_of::<OpenIn>(),
         RELEASE | RELEASEDIR => size_of::<ReleaseIn>(),
@@ -187,6 +193,10 @@ pub fn decode<'a>(opcode: u32, fixed: &[u8], rest: &'a [u8]) -> Option<Op<'a>> {
             }
         }
         STATFS => Op::Statfs,
+        GETXATTR => Op::Getxattr,
+        LISTXATTR => Op::Listxattr {
+            size: read::<GetxattrIn>(fixed)?.size,
+        },
         FSYNC => Op::Fsync,
         OPENDIR => Op::Opendir,
         READDIR => Op::Readdir(read(fixed)?),

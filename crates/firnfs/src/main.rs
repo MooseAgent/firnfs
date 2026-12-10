@@ -17,7 +17,7 @@ use std::time::Duration;
 const USAGE: &str = "\
 usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
        firnfs mount <image> <mountpoint> [options]
-       firnfs fork <mountpoint> <volume>
+       firnfs fork <mountpoint> <volume> [<new volume>]
        firnfs seal <mountpoint> <volume>
        firnfs drop <mountpoint> <volume>
        firnfs probe <image>
@@ -28,7 +28,8 @@ mount  serves <image> at <mountpoint> until it is unmounted; each
        volume is a directory there, named by its number
 fork   makes a new volume that starts as a copy of <volume>, which
        must be sealed, and prints its number; volume 0 is sealed and
-       empty, so forking it makes an empty volume
+       empty, so forking it makes an empty volume; <new volume> asks
+       for a number, which must be free and above <volume>
 seal   makes <volume> read-only for good
 drop   removes <volume>; its forks have to go first
 probe  measures the device that holds <image> and prints values for
@@ -70,10 +71,8 @@ fn main() -> ExitCode {
             mount(Path::new(image), Path::new(mountpoint), options)
         }
         ["probe", image] => probe::run(Path::new(image)).map_err(Failure::from),
-        ["fork", mountpoint, vol] => volume(vol).and_then(|vol| {
-            println!("{}", control::fork(Path::new(mountpoint), vol)?);
-            Ok(())
-        }),
+        ["fork", mountpoint, vol] => fork(Path::new(mountpoint), vol, None),
+        ["fork", mountpoint, vol, wanted] => fork(Path::new(mountpoint), vol, Some(wanted)),
         ["seal", mountpoint, vol] => {
             volume(vol).and_then(|vol| Ok(control::seal(Path::new(mountpoint), vol)?))
         }
@@ -108,6 +107,12 @@ fn parse_size(text: &str) -> Result<u64, Failure> {
 fn volume(text: &str) -> Result<Vol, Failure> {
     text.parse()
         .map_err(|_| format!("bad volume: {text}").into())
+}
+
+fn fork(mountpoint: &Path, from: &str, wanted: Option<&str>) -> Result<(), Failure> {
+    let wanted = wanted.map(volume).transpose()?;
+    println!("{}", control::fork(mountpoint, volume(from)?, wanted)?);
+    Ok(())
 }
 
 fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {

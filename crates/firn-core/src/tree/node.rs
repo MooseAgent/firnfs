@@ -135,11 +135,11 @@ impl Node {
     {
     }
 
-    /// Directory contents are not compared: in a well-formed tree the
-    /// links determine them.
-    pub fn same_but_names(&self, other: &Node) -> (eq: bool)
+    /// Whether the two agree on everything but their bodies.
+    fn same_outside(&self, other: &Node) -> (eq: bool)
         ensures
-            eq ==> self.alike(other),
+            eq ==> self.meta == other.meta && entries(self.links@).to_set() == entries(other.links@).to_set()
+                && self.xattrs@ == other.xattrs@ && self.owner == other.owner,
     {
         let meta = self.meta.mode == other.meta.mode && self.meta.uid == other.meta.uid
             && self.meta.gid == other.meta.gid && self.meta.mtime == other.meta.mtime
@@ -152,12 +152,42 @@ impl Node {
                 assert(entries(self.links@).to_set() =~= entries(other.links@).to_set());
             }
         }
+        meta && link && self.xattrs.same(&other.xattrs) && self.owner == other.owner
+    }
+
+    /// Directory contents are not compared: in a well-formed tree the
+    /// links determine them.
+    pub fn same_but_names(&self, other: &Node) -> (eq: bool)
+        ensures
+            eq ==> self.alike(other),
+    {
         let body = match (&self.body, &other.body) {
             (Body::File(a), Body::File(b)) => a.same(b),
             (Body::Dir(_), Body::Dir(_)) => true,
             _ => false,
         };
-        meta && link && body && self.xattrs.same(&other.xattrs) && self.owner == other.owner
+        body && self.same_outside(other)
+    }
+
+    /// As `same_but_names`, for two nodes that each began as a copy of
+    /// another, and for one device: `was` and `their_was` are alike there.
+    /// What a file still shares with what it began as is not read.
+    pub fn same_but_names_since(&self, was: &Node, other: &Node, their_was: &Node, Ghost(body): Ghost<Seq<u8>>) -> (eq:
+        bool)
+        requires
+            model::same_but_names(was.model(body), their_was.model(body)),
+        ensures
+            eq ==> model::same_but_names(self.model(body), other.model(body)),
+    {
+        let content = match (&self.body, &other.body) {
+            (Body::File(a), Body::File(b)) => match (&was.body, &their_was.body) {
+                (Body::File(was), Body::File(their_was)) => a.same_since(was, b, their_was, Ghost(body)),
+                _ => a.same(b),
+            },
+            (Body::Dir(_), Body::Dir(_)) => true,
+            _ => false,
+        };
+        content && self.same_outside(other)
     }
 
     /// Whether some entry names the node.

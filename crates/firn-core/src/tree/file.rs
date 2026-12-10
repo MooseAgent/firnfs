@@ -1,4 +1,7 @@
 #[cfg(verus_keep_ghost)]
+use super::blocks::{alike, stored};
+use super::blocks::{Blocks, CHUNK};
+#[cfg(verus_keep_ghost)]
 use crate::disk::below;
 use crate::disk::{Disk, Extent, IoError};
 use crate::model::BLOCK;
@@ -15,7 +18,7 @@ verus! {
 /// of the block reads as zero, and `len == 0` is a hole.
 pub struct File {
     size: u64,
-    blocks: Vec<Extent>,
+    blocks: Blocks,
 }
 
 spec fn byte(blocks: Seq<Extent>, body: Seq<u8>, j: int) -> u8 {
@@ -188,7 +191,7 @@ impl File {
     }
 
     pub closed spec fn inv(&self) -> bool {
-        self.size <= FILE_MAX && tidy(self.size as nat, self.blocks@)
+        self.size <= FILE_MAX && self.blocks.inv() && tidy(self.size as nat, self.blocks@)
     }
 
     /// Every stored byte lies at an address `allowed` accepts.
@@ -239,7 +242,7 @@ impl File {
             forall|body: Seq<u8>| #[trigger] file.bytes(body) == Seq::<u8>::empty(),
             forall|allowed: spec_fn(int) -> bool| #[trigger] file.confined(allowed),
     {
-        let file = File { size: 0, blocks: Vec::new() };
+        let file = File { size: 0, blocks: Blocks::new() };
         assert forall|body: Seq<u8>| #[trigger] file.bytes(body) == Seq::<u8>::empty() by {
             assert(file.bytes(body) =~= Seq::<u8>::empty());
         }
@@ -252,22 +255,6 @@ impl File {
     {
     }
 
-    /// Stored length of block `k`; zero for a hole or past the last block.
-    fn stored(&self, k: usize) -> (len: u64)
-        ensures
-            len == if k < self.blocks@.len() {
-                self.blocks@[k as int].len
-            } else {
-                0
-            },
-    {
-        if k < self.blocks.len() {
-            self.blocks[k].len
-        } else {
-            0
-        }
-    }
-
     /// Whether two files hold the same bytes whatever the device holds:
     /// same size, and block for block the same stored length and address.
     /// Holes at the end of one map and absent from the other do not count.
@@ -278,38 +265,8 @@ impl File {
         if self.size != other.size {
             return false;
         }
-        let count = if self.blocks.len() > other.blocks.len() {
-            self.blocks.len()
-        } else {
-            other.blocks.len()
-        };
-        let mut k = 0;
-        while k < count
-            invariant
-                k <= count,
-                forall|i: int|
-                    #![trigger self.blocks@[i]]
-                    #![trigger other.blocks@[i]]
-                    0 <= i < k ==> {
-                        let mine = if i < self.blocks@.len() {
-                            self.blocks@[i].len
-                        } else {
-                            0
-                        };
-                        let theirs = if i < other.blocks@.len() {
-                            other.blocks@[i].len
-                        } else {
-                            0
-                        };
-                        mine == theirs && (mine > 0 ==> self.blocks@[i].addr == other.blocks@[i].addr)
-                    },
-            decreases count - k,
-        {
-            let len = self.stored(k);
-            if len != other.stored(k) || (len > 0 && self.blocks[k].addr != other.blocks[k].addr) {
-                return false;
-            }
-            k += 1;
+        if !self.blocks.same(&other.blocks) {
+            return false;
         }
         assert forall|body: Seq<u8>| #[trigger] self.bytes(body) == other.bytes(body) by {
             assert forall|j: int| 0 <= j < self.size implies byte(self.blocks@, body, j) == byte(
@@ -318,12 +275,90 @@ impl File {
                 j,
             ) by {
                 let i = j / BLOCK as int;
-                if i < count {
-                    let _ = (self.blocks@[i], other.blocks@[i]);
-                }
+                assert(alike(stored(self.blocks@, i), stored(other.blocks@, i)));
             }
             assert(self.bytes(body) =~= other.bytes(body));
         }
+        true
+    }
+
+    /// As `same`, for two files that each began as a copy of another, and
+    /// for one device: `was` and `their_was` hold the same bytes. A chunk
+    /// of blocks each still shares with what it began as is not read.
+    pub fn same_since(&self, was: &File, other: &File, their_was: &File, Ghost(body): Ghost<Seq<u8>>) -> (eq: bool)
+        requires
+            was.bytes(body) == their_was.bytes(body),
+        ensures
+            eq ==> self.bytes(body) == other.bytes(body),
+    {
+        if self.size != other.size {
+            return false;
+        }
+        let count = if self.blocks.len() > other.blocks.len() {
+            self.blocks.len()
+        } else {
+            other.blocks.len()
+        };
+        // Chunks of the files they began as that lie wholly inside them.
+        let inside = (was.size / 0x20_0000) as usize;
+        assert(CHUNK * BLOCK == 0x20_0000);
+        let mut k: usize = 0;
+        while k < count
+            invariant
+                k <= count,
+                count >= self.blocks@.len(),
+                count >= other.blocks@.len(),
+                inside * 0x20_0000 <= was.size,
+                forall|i: int|
+                    0 <= i < k ==> alike(#[trigger] stored(self.blocks@, i), stored(other.blocks@, i)) || {
+                        &&& i < self.blocks@.len()
+                        &&& i < other.blocks@.len()
+                        &&& i < was.blocks@.len()
+                        &&& i < their_was.blocks@.len()
+                        &&& self.blocks@[i] == was.blocks@[i]
+                        &&& other.blocks@[i] == their_was.blocks@[i]
+                        &&& (i + 1) * BLOCK <= was.size
+                    },
+            decreases count - k,
+        {
+            let c = k / CHUNK;
+            if k % CHUNK == 0 && CHUNK <= count - k && c < inside && self.blocks.shares(&was.blocks, c)
+                && other.blocks.shares(&their_was.blocks, c) {
+                assert forall|i: int| k <= i < k + CHUNK implies {
+                    &&& i < (#[trigger] stored(self.blocks@, i), self.blocks@.len()).1
+                    &&& i < other.blocks@.len()
+                    &&& i < was.blocks@.len()
+                    &&& i < their_was.blocks@.len()
+                    &&& self.blocks@[i] == was.blocks@[i]
+                    &&& other.blocks@[i] == their_was.blocks@[i]
+                    &&& (i + 1) * BLOCK <= was.size
+                } by {
+                    assert((c + 1) * 0x20_0000 <= was.size);
+                    assert(c * CHUNK == k);
+                }
+                k += CHUNK;
+                continue ;
+            }
+            let (mine, theirs) = (self.blocks.stored(k), other.blocks.stored(k));
+            if mine.len != theirs.len || (mine.len > 0 && mine.addr != theirs.addr) {
+                return false;
+            }
+            k += 1;
+        }
+        assert forall|j: int| 0 <= j < self.size implies byte(self.blocks@, body, j) == byte(other.blocks@, body, j) by {
+            let i = j / BLOCK as int;
+            if i < count && !alike(stored(self.blocks@, i), stored(other.blocks@, i)) {
+                assert(j < was.size);
+                assert(was.bytes(body).len() == was.size && their_was.bytes(body).len() == their_was.size);
+                assert(was.bytes(body)[j] == byte(was.blocks@, body, j));
+                assert(their_was.bytes(body)[j] == byte(their_was.blocks@, body, j));
+                assert(byte(self.blocks@, body, j) == byte(was.blocks@, body, j));
+                assert(byte(other.blocks@, body, j) == byte(their_was.blocks@, body, j));
+            } else if i < count {
+                assert(alike(stored(self.blocks@, i), stored(other.blocks@, i)));
+            }
+        }
+        assert(self.bytes(body) =~= other.bytes(body));
         true
     }
 
@@ -357,11 +392,13 @@ impl File {
         while self.blocks.len() < first
             invariant
                 self.size == old(self).size,
+                self.blocks.inv(),
+                first <= FILE_MAX / BLOCK,
                 self.blocks@.len() >= before.len(),
                 self.blocks@.len() == before.len() || self.blocks@.len() <= first,
                 forall|k: int| 0 <= k < before.len() ==> self.blocks@[k] == before[k],
                 forall|k: int| before.len() <= k < self.blocks@.len() ==> (#[trigger] self.blocks@[k]).len == 0,
-            decreases first - self.blocks.len(),
+            decreases first - self.blocks@.len(),
         {
             self.blocks.push(Extent { addr: 0, len: 0 });
         }
@@ -376,6 +413,8 @@ impl File {
         while i < count
             invariant
                 self.size == old(self).size,
+                self.blocks.inv(),
+                first + count <= FILE_MAX / BLOCK + 1,
                 i <= count == pieces(at.len as int),
                 self.blocks@ == laid(padded, first as int, at, i as int),
             decreases count - i,
@@ -424,8 +463,9 @@ impl File {
             forall|allowed: spec_fn(int) -> bool|
                 old(self).confined(allowed) ==> #[trigger] final(self).confined(allowed),
     {
-        if len < self.size {
-            self.blocks.truncate((len / BLOCK) as usize);
+        let keep = (len / BLOCK) as usize;
+        if len < self.size && keep < self.blocks.len() {
+            self.blocks.truncate(keep);
         }
         self.size = len;
         proof {
@@ -492,8 +532,8 @@ impl File {
             } else {
                 at - r + BLOCK
             };
-            let stored = if k < self.blocks.len() && r < self.blocks[k].len {
-                let block = self.blocks[k];
+            let stored = if k < self.blocks.len() && r < self.blocks.get(k).len {
+                let block = self.blocks.get(k);
                 let have = if stop - at < block.len - r {
                     stop - at
                 } else {
@@ -540,8 +580,15 @@ impl File {
 
 } // verus!
 impl File {
-    pub fn extents(&self) -> &[Extent] {
-        &self.blocks
+    /// Where each block from number `first` on sits, in order.
+    pub fn extents(&self, first: usize) -> impl Iterator<Item = &Extent> {
+        self.blocks.from(first)
+    }
+
+    /// The blocks that sit elsewhere than in `old`, or not at all there,
+    /// with their numbers, rising.
+    pub fn changed<'a>(&'a self, old: &'a File) -> impl Iterator<Item = (usize, Extent)> + 'a {
+        self.blocks.changed(&old.blocks)
     }
 }
 

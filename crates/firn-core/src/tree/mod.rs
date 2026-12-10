@@ -1,5 +1,7 @@
 //! In-memory trees and the volumes that hold them. Refines `model`.
 
+mod arc;
+mod blocks;
 mod file;
 mod fs;
 

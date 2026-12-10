@@ -554,6 +554,93 @@ fn checkpoint_rebuilds_every_volume() {
     }
 }
 
+/// A file's block map is kept in chunks that forks share, and a checkpoint
+/// restates a changed file by the blocks that changed. Here a file of
+/// several chunks is written over, cut and grown through a chain of
+/// forks, and every volume has to come through checkpoints and a crash.
+#[test]
+fn a_checkpoint_restates_a_big_file_by_what_changed() {
+    for seed in 1..=4 {
+        let mut rng = Rng(seed);
+        let disk = SimDisk::new(64 << 20);
+        let mut store = Store::format(disk.clone()).unwrap();
+        let meta = Meta {
+            mode: 0o100644,
+            rdev: 0,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            ctime: 0,
+        };
+        let at = Link {
+            dir: ROOT,
+            name: b"big".to_vec(),
+        };
+        let create = Edit::Create {
+            at,
+            ino: 2,
+            dir: false,
+            meta,
+        };
+        let bytes =
+            |rng: &mut Rng, len: u64| -> Vec<u8> { (0..len).map(|_| rng.next() as u8).collect() };
+        let (mut vol, file) = (1, 2);
+        store
+            .mutate(&Op::Fork {
+                from: SCRATCH,
+                to: vol,
+            })
+            .unwrap();
+        store.mutate(&Op::Edit { vol, edit: create }).unwrap();
+        let len = (1100 + rng.below(200)) * BLOCK + rng.below(BLOCK);
+        store
+            .pwrite(vol, file, 0, &bytes(&mut rng, len), 0)
+            .unwrap();
+        for round in 0..5 {
+            store.mutate(&Op::Seal { vol }).unwrap();
+            store
+                .mutate(&Op::Fork {
+                    from: vol,
+                    to: vol + 1,
+                })
+                .unwrap();
+            vol += 1;
+            for _ in 0..1 + rng.below(6) {
+                let ragged = if rng.below(2) == 0 {
+                    0
+                } else {
+                    rng.below(BLOCK)
+                };
+                // Half the changes land on the blocks either side of a
+                // chunk's edge.
+                let block = match rng.below(2) {
+                    0 => 512 * (1 + rng.below(2)) - rng.below(2),
+                    _ => rng.below(1400),
+                };
+                let off = block * BLOCK + ragged;
+                let done = match rng.below(4) {
+                    0 => store.ptruncate(vol, file, off, 0),
+                    _ => {
+                        let len = 1 + rng.below(3 * BLOCK);
+                        store.pwrite(vol, file, off, &bytes(&mut rng, len), 0)
+                    }
+                };
+                done.unwrap();
+            }
+            let before = dump(&store);
+            store
+                .checkpoint()
+                .unwrap_or_else(|e| panic!("seed {seed}, round {round}: {e:?}"));
+            assert!(dump(&store) == before, "seed {seed}, round {round}");
+        }
+        store.commit().unwrap();
+        let before = dump(&store);
+        drop(store);
+        let recovered = Store::recover(disk.crash(&mut rng)).unwrap();
+        assert!(dump(&recovered) == before, "seed {seed}");
+    }
+}
+
 /// Damage to the newest batch or its head looks like a crash that tore
 /// them, so recovery falls back to the commit before. Damage to anything
 /// older is reported.

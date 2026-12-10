@@ -2,6 +2,7 @@
 //! time. A copy shares everything with its source until one of them
 //! changes, and a change copies one path from the root.
 
+use super::arc::{edit, own, shared};
 use super::node::Node;
 use crate::model::Ino;
 use std::sync::Arc;
@@ -19,37 +20,6 @@ const FAN: usize = 64;
 
 /// Inodes under one slot of the root.
 const TOP: u64 = 0x1000_0000_0000_0000;
-
-/// The value behind `a`, to change in place. Not verified: `Arc::make_mut`
-/// hands out the value itself when nothing else holds it and a copy of it
-/// otherwise, and a copy equals what it was copied from.
-#[verifier::external_body]
-fn edit<T: Clone>(a: &mut Arc<T>) -> (t: &mut T)
-    ensures
-        *t == **old(a),
-        **final(a) == *final(t),
-{
-    Arc::make_mut(a)
-}
-
-/// The value behind `a`, moved out if nothing else holds it and copied
-/// otherwise. Not verified, for the same reason as `edit`.
-#[verifier::external_body]
-fn own<T: Clone>(a: Arc<T>) -> (t: T)
-    ensures
-        t == *a,
-{
-    Arc::unwrap_or_clone(a)
-}
-
-/// Not verified: two handles to one allocation hold one value.
-#[verifier::external_body]
-fn shared<T>(a: &Arc<T>, b: &Arc<T>) -> (same: bool)
-    ensures
-        same ==> **a == **b,
-{
-    Arc::ptr_eq(a, b)
-}
 
 /// One level of the map. `span` inodes lie under each slot: a level with
 /// `span` one holds nodes in `vals`, any other holds levels in `kids`.
@@ -454,15 +424,15 @@ fn levels_alike_since(
         let same = if span == 1 {
             match (&a.vals[i], &b.vals[i]) {
                 (Some(x), Some(y)) => {
-                    let kept = match (&was_a.vals[i], &was_b.vals[i]) {
-                        (Some(was_x), Some(was_y)) => shared(x, was_x) && shared(y, was_y),
-                        _ => false,
-                    };
                     proof {
                         x.alike_itself();
                         assert(alike_on(find(*was_a, 1, i as nat), find(*was_b, 1, i as nat), body));
                     }
-                    kept || shared(x, y) || x.same_but_names(y.as_ref())
+                    match (&was_a.vals[i], &was_b.vals[i]) {
+                        (Some(was_x), Some(was_y)) => (shared(x, was_x) && shared(y, was_y)) || shared(x, y)
+                            || x.same_but_names_since(was_x.as_ref(), y.as_ref(), was_y.as_ref(), Ghost(body)),
+                        _ => shared(x, y) || x.same_but_names(y.as_ref()),
+                    }
                 },
                 (None, None) => true,
                 _ => false,

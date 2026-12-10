@@ -68,9 +68,12 @@ fn restate(edits: &mut Vec<StoredEdit>, ino: Ino, old: Option<&Xattrs>, new: &Xa
     }));
 }
 
-fn refill(edits: &mut Vec<StoredEdit>, ino: Ino, file: &File, mtime: u64) {
+/// Writes that put each numbered block where it is to sit: one for every
+/// run of blocks that follow one another in the file and on the device.
+/// Holes are passed over.
+fn writes(ino: Ino, blocks: impl Iterator<Item = (usize, Extent)>) -> Vec<StoredEdit> {
     let mut runs: Vec<(u64, Extent)> = Vec::new();
-    for (k, block) in file.extents().iter().enumerate() {
+    for (k, block) in blocks {
         let off = k as u64 * BLOCK;
         match runs.last_mut() {
             _ if block.len == 0 => {}
@@ -81,23 +84,70 @@ fn refill(edits: &mut Vec<StoredEdit>, ino: Ino, file: &File, mtime: u64) {
             {
                 run.len += block.len;
             }
-            _ => runs.push((off, *block)),
+            _ => runs.push((off, block)),
         }
     }
-    let stored = runs.last().map_or(0, |(off, run)| off + run.len);
-    edits.extend(runs.into_iter().map(|(off, data)| Edit::Write {
+    let write = |(off, data)| Edit::Write {
         ino,
         off,
         data,
-        mtime,
-    }));
-    if file.len() != stored {
-        edits.push(Edit::Truncate {
-            ino,
-            len: file.len(),
-            mtime,
-        });
+        mtime: 0,
+    };
+    runs.into_iter().map(write).collect()
+}
+
+fn end(edits: &[StoredEdit]) -> u64 {
+    match edits.last() {
+        Some(Edit::Write { off, data, .. }) => off + data.len,
+        _ => 0,
     }
+}
+
+/// Edits that give a file of `size` bytes, whose blocks before `first`
+/// are in place, the rest of what `file` has.
+fn refill(edits: &mut Vec<StoredEdit>, ino: Ino, file: &File, first: usize, size: u64) {
+    let rest = writes(ino, (first..).zip(file.extents(first).copied()));
+    let size = size.max(end(&rest));
+    edits.extend(rest);
+    if file.len() != size {
+        let len = file.len();
+        edits.push(Edit::Truncate { ino, len, mtime: 0 });
+    }
+}
+
+/// Edits that turn the file `old` into `new`, in what the two differ.
+///
+/// A whole block inside the old file is written over in place. Anything
+/// else that differs, a hole, a short block, a block past the old end,
+/// can only be rebuilt front to back: the file is cut before the first
+/// such block and filled again from there.
+fn repoint(edits: &mut Vec<StoredEdit>, ino: Ino, old: &File, new: &File) {
+    let whole = (old.len() / BLOCK) as usize;
+    let mut cut = (new.len() < old.len()).then_some((new.len() / BLOCK) as usize);
+    let mut over = Vec::new();
+    for (k, block) in new.changed(old) {
+        if cut.is_some_and(|cut| k >= cut) {
+            break;
+        }
+        if block.len == BLOCK && k < whole {
+            over.push((k, block));
+        } else {
+            cut = Some(k);
+        }
+    }
+    edits.extend(writes(ino, over.into_iter()));
+    let Some(cut) = cut else {
+        if new.len() != old.len() {
+            let len = new.len();
+            edits.push(Edit::Truncate { ino, len, mtime: 0 });
+        }
+        return;
+    };
+    let len = cut as u64 * BLOCK;
+    if len < old.len() {
+        edits.push(Edit::Truncate { ino, len, mtime: 0 });
+    }
+    refill(edits, ino, new, cut, len.min(old.len()));
 }
 
 fn is_dir(node: &Node) -> bool {
@@ -309,19 +359,9 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
                     }
                 }
             }
-            let kept = old.is_some_and(|old| match &old.body {
-                Body::File(old) => old.same(file),
-                Body::Dir(_) => false,
-            });
-            if !kept {
-                if old.is_some() {
-                    d.edits.push(Edit::Truncate {
-                        ino,
-                        len: 0,
-                        mtime: new.meta.mtime,
-                    });
-                }
-                refill(&mut d.edits, ino, file, new.meta.mtime);
+            match old.map(|old| &old.body) {
+                Some(Body::File(old)) => repoint(&mut d.edits, ino, old, file),
+                _ => refill(&mut d.edits, ino, file, 0, 0),
             }
         } else if let (None, true, Some(home)) = (old, new.links.is_empty(), home) {
             let at = spare_at(home, ino);

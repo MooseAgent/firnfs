@@ -21,7 +21,7 @@ A sealed volume never changes. A file that a fork inherited and has not changed 
 - Every edit keeps a tree well-formed: no dangling name, no stale link, and at most one name for a directory (`model/laws.rs`).
 - Every set of volumes a history can build is sound (`model/lineage.rs`): each tree is well-formed, each volume but the first was forked from a sealed one, and a sealed volume stays as it is for as long as it exists.
 - Each node records its owner, the volume that last changed it, and a fork inherits nodes with their owners. Proved: a node equals the node its owner has at that inode, and an owner other than the volume itself is sealed (`owner_has_it`). So two volumes that hold a file with the same owner hold the same file, and nothing can change it. The mount relies on this to let forks share cached pages.
-- A fork copies no node. The nodes of a tree are a persistent 64-way trie, proved against a plain map (`tree/nodes.rs`); a fork shares the whole trie and a change copies one path.
+- A fork copies no node. The nodes of a tree are a persistent 64-way trie, proved against a plain map (`tree/nodes.rs`); a fork shares the whole trie and a change copies one path. A file's block map is a vector in chunks behind shared pointers, proved against a plain sequence (`tree/blocks.rs`): a copy shares every chunk and a change copies one.
 - No edit closes a loop of parent links. A ranking exists in which every linked directory sits one above its parent, and each edit keeps one (`model/acyclic.rs`). Removing the ancestor check from `rename` makes this proof fail.
 - The in-memory volumes do what the model prescribes for every operation: the same new state on success, the same error and an unchanged state on failure (`tree/fs.rs`, `tree/volumes.rs`). File contents are part of this: a file is a map from blocks to device extents, and its bytes are defined by reading those extents from the device (`tree/file.rs`).
 - Decoding a log inverts encoding it (`wire/`).
@@ -39,7 +39,7 @@ A sealed volume never changes. A file that a fork inherited and has not changed 
 - The model in `model/`. It is the definition of correct, so it has to be read.
 - The device model in `disk/mod.rs`: an unflushed body write may leave any bytes in its range, and a flush makes durable everything written before it began. An unflushed write to a head slot leaves the old head, the new one, or bytes whose trailing digest does not match them. Bytes written while a flush runs are not covered by it. The store is told a flush finished by a token that only waiting on that flush produces. `disk/file.rs` implements the model over a file with no proof.
 - BLAKE3, in two ways (`hash.rs`). The `blake3` crate computes it, with no proof. And the proof assumes that two different inputs never have the same digest. That is false as mathematics and is the standard cryptographic assumption: nobody can find such a pair.
-- The specifications vstd assumes of the Rust standard library, and three of our own for `Arc` (`tree/nodes.rs`): a value reached through a shared pointer is the value put there, whether it is borrowed in place, copied out, or found to be the same allocation.
+- The specifications vstd assumes of the Rust standard library, and three of our own for `Arc` (`tree/arc.rs`): a value reached through a shared pointer is the value put there, whether it is borrowed in place, copied out, or found to be the same allocation.
 - All of `crates/firn-fuse`, which speaks the FUSE protocol to the kernel, and all of `crates/firnfs`: the FUSE adapter, the lock, the names it gives new inodes and volumes, the table of what the kernel's ids stand for, and the translation of nodes into attributes and directory listings.
 - The kernel's retry after `ESTALE`, which the first write through a fork depends on (see [Sharing between forks](#sharing-between-forks)).
 - `snapshotter/`, the containerd snapshotter. It is a thin Go program with no proof.
@@ -86,7 +86,7 @@ The choices follow from current hardware. Memory is large enough to hold the met
 
 A container host runs many forks of a few sealed volumes. Three things should cost what the forks changed and nothing more: time to fork, memory, and the kernel's page cache.
 
-Time and memory follow from the trie. A fork takes a reference to its parent's root. A change copies the path to one node, at most eleven levels of 64 pointers, and the node. File blocks are never copied: a fork's file names the same extents until a write replaces some of them with new blocks. Measured here: 1,000 forks of a volume with 30,000 files took 75 microseconds each, most of it the commit, and added no measurable memory. A mount with those 1,000 forks present is ready in 0.14 seconds.
+Time and memory follow from the trie. A fork takes a reference to its parent's root. A change copies the path to one node, at most eleven levels of 64 pointers, and the node. A file's node holds its block map in chunks of 512 blocks, shared the same way, so a write copies one chunk. File blocks are never copied: a fork's file names the same extents until a write replaces some of them with new blocks. Measured here: 1,000 forks of a volume with 30,000 files took 75 microseconds each, most of it the commit, and added no measurable memory. A mount with those 1,000 forks present is ready in 0.14 seconds.
 
 The page cache is the hard one. The kernel caches pages per inode, so forks share pages only if they share inodes, and a FUSE request names an inode, not the path that led to it. firnfs gives a directory the id (volume, inode) and anything else the id (owner, inode). A file no fork has changed then has one id in every fork and its pages are cached once. `mincore` in the tests shows a page read through one fork resident when the file is opened through another.
 
@@ -261,6 +261,17 @@ Volumes:
 
 Before the checkpoint check learned to skip what a fork shares with its parent, that mount took 2.4 seconds.
 
+One large file. A 4 GiB file in a sealed volume, 200 forks, and one 4 KiB write at a random place in each fork's file:
+
+| Measure | Block map copied whole | Block map in shared chunks |
+| --- | --- | --- |
+| First write in a fork, with open and close, median | 8,200 µs | 320 µs |
+| Worst of the 200 | 13,100 µs | 850 µs |
+| Server memory after the 200 writes | 3,300 MiB | 28 MiB |
+| Mount afterwards | not finished after 10 minutes | 0.11 s |
+
+The left column is the code as it was a few commits earlier. Its checkpoint also restated each fork's file whole, so the mount rebuilt 200 full block maps. A checkpoint now restates the blocks that changed, and its check passes over the chunks a fork's file shares with its parent's.
+
 Through the mount over io_uring, against ext4 on the same disk, two or more runs each:
 
 | Workload | Shared (default) | `--unshared` | ext4 |
@@ -330,7 +341,8 @@ Stronger than typical Linux filesystems:
 ## Limits
 
 - Metadata lives in memory: the trees, one extent per file block, and one byte per device block for the allocator (256 MiB per TiB). Measured with 200,000 empty files in 200 directories, that is about 575 bytes per file with its name, and a block of data adds 16 bytes. Forks share what they have not changed.
-- A change to a file copies its block map if a fork shares it: 16 bytes per 4 KiB block, so 4 MiB for a 1 GiB file. A change to a directory copies its table of names likewise.
+- A change to a directory copies its table of names if a fork shares it. A file's block map is shared in chunks of 2 MiB of file, so a change to a file copies 8 KiB and 8 bytes per 2 MiB of the file's length.
+- A block map holds one entry per block, 4 MiB for a 1 GiB file, however few runs the file is in on the device.
 - Operations of every volume wait while a checkpoint is in progress. They do not wait for a commit's flush, only for its two short steps.
 - Changes run one at a time across all volumes. Reads run in parallel with each other, not with a change. One busy container slows the others.
 - A checkpoint rewrites the metadata log: every volume as what sets it apart from its parent. Mount replays it. Both grow with what volumes changed, not with the number of forks or the amount of data.
@@ -363,7 +375,7 @@ For containers:
 
 1. Run real workloads on the snapshotter: image pulls, builds, many replicas of one image. Measure against overlayfs on ext4 and on xfs, memory included.
 2. Per-volume accounting of space and inodes, kept by the core, so usage and quotas do not need a walk.
-3. Block maps and directory tables that share structure the way the node trie does, so the first change to a large file or directory in a fork copies a path, not the whole map.
+3. Directory tables that share structure the way the node trie and the block maps do, so the first change to a large directory in a fork copies a path, not the table. Block maps as runs, so a file laid out in one piece costs one entry.
 4. Isolation between volumes: a lock per volume, and a commit that one tenant's `fsync` does not make every other tenant pay for.
 5. Passthrough extent maps, once the kernel has them for block devices: reads would bypass the server and forks would share cached pages block by block, with an inode per fork and no retry.
 

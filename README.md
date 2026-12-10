@@ -51,6 +51,7 @@ A sealed volume never changes. A file that a fork inherited and has not changed 
 - Progress and timing. The model lets any mutation fail with `ENOSPC`.
 - Detection of damage that is not a crash. The model has no bit rot. In practice the digests catch damage to a head, to the log, and to the hashed data of the newest commit. Damage to the newest commit looks like a crash that tore it, so recovery falls back to the commit before it. Damage to anything older in the log is reported. Data blocks of older commits are not checked.
 - The checkpoint planner (`tree/plan.rs`). It does not need a proof: the store replays its output and compares the result with the real volumes, so a wrong plan fails the checkpoint and changes nothing.
+- That a write, a truncate or a new owner takes a file's capabilities and set-id bits. The kernel leaves that to the server (`FUSE_HANDLE_KILLPRIV_V2`) and the shell does it with no proof.
 - That the mount shares a file between forks only when the core says it may. The theorem is proved; the code that keys the kernel's inodes by owner is in the shell.
 
 ## Design
@@ -120,7 +121,7 @@ One rule serves all three kinds: a commit is one wave of writes that do not wait
 ```
 Meta   = { mode, uid, gid, mtime }
 Entry  = { dir: Ino, name }
-Node   = { meta, links: Set<Entry>, body: File(bytes) | Dir(name -> Ino), owner: Vol }
+Node   = { meta, links: Set<Entry>, body: File(bytes) | Dir(name -> Ino), xattrs: name -> bytes, owner: Vol }
 Tree   = Ino -> Node
 Volume = { tree, sealed, parent: Vol }
 Space  = Vol -> Volume
@@ -128,7 +129,7 @@ Space  = Vol -> Volume
 
 Well-formedness makes entries and links inverse: every entry names an existing node that lists the entry among its links, and every link is backed by its entry. A file may have many names. A directory has one at most.
 
-Edits change one tree: `Create`, `Unlink`, `Rename`, `Link`, `Write`, `Truncate`, `SetMeta`, `Reap`. `Unlink` removes a name. A node left with none is an orphan, and `Reap` removes it. The shell reaps once the kernel drops its last reference, so an unlinked file stays usable while it is open. Every node an edit touches becomes the editing volume's.
+Edits change one tree: `Create`, `Unlink`, `Rename`, `Link`, `Write`, `Truncate`, `SetMeta`, `SetXattr`, `Reap`. `Unlink` removes a name. A node left with none is an orphan, and `Reap` removes it. The shell reaps once the kernel drops its last reference, so an unlinked file stays usable while it is open. Every node an edit touches becomes the editing volume's.
 
 Operations change the space: an edit in a volume that is not sealed, `Fork`, `Seal`, `Drop`. A fork's number has to be above its parent's, so every line of descent runs down to volume 0. `Drop` refuses a volume that still has forks, so an inherited node always has its owner to be read from.
 
@@ -262,18 +263,18 @@ Through the mount over io_uring, against ext4 on the same disk, two or more runs
 
 | Workload | Shared (default) | `--unshared` | ext4 |
 | --- | --- | --- | --- |
-| Write 1 GiB sequentially, then `fsync` | 710 to 980 MiB/s | 1,010 to 1,310 MiB/s | 1,060 to 2,070 MiB/s |
-| Read it back from the page cache | 5,000 to 5,700 MiB/s | 5,200 to 6,500 MiB/s | 7,900 to 8,400 MiB/s |
-| Overwrite random 4 KiB blocks | 22,600 to 44,400 /s | 22,900 to 41,400 /s | 33,600 to 53,600 /s |
-| Create a 4 KiB file | 11,700 to 14,900 /s | 10,700 to 17,200 /s | 96,000 to 107,000 /s |
-| Open and read a 4 KiB file | 125,000 to 135,000 /s | 365,000 to 471,000 /s | 443,000 to 450,000 /s |
-| Append 512 bytes, then `fsync` | 6,400 to 9,600 /s | 6,200 /s | 5,500 to 11,700 /s |
-| Unlink | 17,300 to 34,200 /s | 20,100 to 39,900 /s | 223,000 to 235,000 /s |
-| `stat` of a missing name, first time (one round trip) | 211,000 to 227,000 /s | 204,000 to 236,000 /s | 642,000 to 733,000 /s |
+| Write 1 GiB sequentially, then `fsync` | 910 to 1,510 MiB/s | 1,220 to 1,330 MiB/s | 1,060 to 2,070 MiB/s |
+| Read it back from the page cache | 5,000 to 6,700 MiB/s | 5,500 to 6,600 MiB/s | 5,900 to 8,400 MiB/s |
+| Overwrite random 4 KiB blocks | 28,600 to 51,700 /s | 44,400 to 47,200 /s | 33,600 to 53,600 /s |
+| Create a 4 KiB file | 12,600 to 13,900 /s | 11,000 to 12,300 /s | 96,000 to 107,000 /s |
+| Open and read a 4 KiB file | 113,000 to 132,000 /s | 408,000 to 425,000 /s | 382,000 to 450,000 /s |
+| Append 512 bytes, then `fsync` | 8,700 to 9,300 /s | 7,600 to 8,100 /s | 5,500 to 11,700 /s |
+| Unlink | 10,800 to 28,600 /s | 24,400 to 28,900 /s | 180,000 to 235,000 /s |
+| `stat` of a missing name, first time (one round trip) | 218,000 to 230,000 /s | 210,000 to 225,000 /s | 539,000 to 733,000 /s |
 
-The one row where the two modes differ beyond the noise is open and read: sharing costs a round trip for the open and one for the close, about 3 times on that workload. Reads themselves never reach the server in either mode once the pages are cached. A second `stat` of a missing name does not reach the server either: the kernel caches the miss.
+The one row where the two modes differ beyond the noise is open and read: sharing costs a round trip for the open and one for the close, about 3 times on that workload. Reads themselves never reach the server in either mode once the pages are cached. The first write to a file after its attributes were fetched costs one more round trip than it did before extended attributes: the kernel asks whether the file has capabilities to drop, and remembers the answer. A second `stat` of a missing name does not reach the server either: the kernel caches the miss.
 
-Everything that has to reach the server is slower than ext4: several times for create and unlink, about 2 times for sequential writes, and less for small overwrites and `fsync`. The ext4 column is ext4 directly on the disk, while firnfs writes into an image file on that ext4. On a loop-mounted image file ext4 itself wrote sequentially at 904 MiB/s and did 1,600 appends with `fsync` per second. The store is not the limit: it does an order of magnitude more operations per second than the mount delivers. The limit is the number of requests an operation takes and the cost of each.
+Create and unlink are several times slower than ext4. Sequential writes, small overwrites and `fsync` were within the noise of ext4 on this VM or somewhat below it. The ext4 column is ext4 directly on the disk, while firnfs writes into an image file on that ext4. On a loop-mounted image file ext4 itself wrote sequentially at 904 MiB/s and did 1,600 appends with `fsync` per second. The store is not the limit: it does an order of magnitude more operations per second than the mount delivers. The limit is the number of requests an operation takes and the cost of each.
 
 Against overlayfs on ext4, which is what containers use today, nothing has been measured. What follows from the design: a lookup costs the same whatever the number of layers, and the first write to a large file copies one block map, not the file. Create and unlink will be slower, as they are against ext4.
 
@@ -298,7 +299,7 @@ This is not yet competitive with a mature in-kernel filesystem for metadata-heav
 - No rename or hard link from one volume to another.
 - No atime, and ctime is reported as mtime.
 - No device nodes.
-- No extended attributes: listing them gives none and setting one fails. File capabilities in an image are lost when it is unpacked.
+- Extended attributes are stored for any name but the two POSIX ACL ones, which are refused: an ACL would be stored and not enforced. A value is at most 64 KiB and a node's names at most 64 KiB together.
 - No file locks beyond what the kernel does locally.
 - A directory's link count is 1.
 - Permission checks are done by the kernel (`default_permissions`).
@@ -325,6 +326,8 @@ Stronger than typical Linux filesystems:
 - A write that fills the device part-way fails with `ENOSPC` and can leave its first part applied.
 - Each log half is 1/64 of the device, at least 1 MiB. What every volume changed has to fit in one half.
 - Damage to the newest commit, as opposed to a crash, is not reported: recovery returns the commit before it. File data is checked only where the newest head vouches for it.
+- Extended attributes live in memory and in the log whole, with the rest of the metadata.
+- An unmount right after the last file is closed can be refused as busy and succeed a moment later. Seen once in CI with sharing on; the cause is not established.
 - After the first I/O error the store stops writing to the device, and later mutations in every volume fail with `EIO`. A remount recovers the last commit. If the server dies, every container on it loses its root.
 - Through FUSE, metadata operations are several times slower than an in-kernel filesystem. See [Performance](#performance).
 - Kernels that speak a FUSE protocol older than 7.36 are not supported.
@@ -336,7 +339,7 @@ The aim is a filesystem you can put data you care about on, and the best one to 
 Before the format is fixed:
 
 1. Stored metadata. Today everything volumes changed has to fit in memory and in one log half, a mount replays the log, and a checkpoint rewrites it with operations waiting. A sealed volume never changes, so what it holds should be written once and never again: a checkpoint would then cost what open volumes changed. This changes the format more than anything else here and needs a design first.
-2. The rest of what a node is: extended attributes, device numbers, change and access times. Each changes the model and the log records. Hard links are in.
+2. The rest of what a node is: device numbers, change and access times. Each changes the model and the log records. Hard links and extended attributes are in.
 3. A second copy of the metadata, or a reasoned decision against one. Today one unreadable sector in the log or under both heads loses every volume.
 4. Whether file data carries digests that are checked on read. They have to be per block and stored, at 32 bytes per 4 KiB.
 5. Growing a filesystem. The head records the size the layout was made for and a mount refuses any other, so a resized image is refused, not misread. Growing needs a tool that rewrites the layout.

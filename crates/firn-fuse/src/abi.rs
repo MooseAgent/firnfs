@@ -38,11 +38,17 @@ pub const MKDIR: u32 = 9;
 pub const UNLINK: u32 = 10;
 pub const RMDIR: u32 = 11;
 pub const RENAME: u32 = 12;
+pub const LINK: u32 = 13;
 pub const OPEN: u32 = 14;
 pub const READ: u32 = 15;
 pub const WRITE: u32 = 16;
 pub const STATFS: u32 = 17;
+pub const RELEASE: u32 = 18;
 pub const FSYNC: u32 = 20;
+pub const SETXATTR: u32 = 21;
+pub const GETXATTR: u32 = 22;
+pub const LISTXATTR: u32 = 23;
+pub const REMOVEXATTR: u32 = 24;
 pub const INIT: u32 = 26;
 pub const OPENDIR: u32 = 27;
 pub const READDIR: u32 = 28;
@@ -50,6 +56,7 @@ pub const RELEASEDIR: u32 = 29;
 pub const FSYNCDIR: u32 = 30;
 pub const CREATE: u32 = 35;
 pub const INTERRUPT: u32 = 36;
+pub const IOCTL: u32 = 39;
 pub const BATCH_FORGET: u32 = 42;
 pub const RENAME2: u32 = 45;
 
@@ -58,8 +65,11 @@ pub const BIG_WRITES: u64 = 1 << 5;
 pub const WRITEBACK_CACHE: u64 = 1 << 16;
 pub const MAX_PAGES: u64 = 1 << 22;
 pub const CACHE_SYMLINKS: u64 = 1 << 23;
+pub const HANDLE_KILLPRIV_V2: u64 = 1 << 28;
 pub const INIT_EXT: u64 = 1 << 30;
 pub const OVER_IO_URING: u64 = 1 << 41;
+
+pub const NOTIFY_INVAL_ENTRY: i32 = 3;
 
 pub const FATTR_MODE: u32 = 1 << 0;
 pub const FATTR_UID: u32 = 1 << 1;
@@ -67,6 +77,10 @@ pub const FATTR_GID: u32 = 1 << 2;
 pub const FATTR_SIZE: u32 = 1 << 3;
 pub const FATTR_MTIME: u32 = 1 << 5;
 pub const FATTR_MTIME_NOW: u32 = 1 << 8;
+pub const FATTR_CTIME: u32 = 1 << 10;
+pub const FATTR_KILL_SUIDGID: u32 = 1 << 11;
+
+pub const WRITE_KILL_SUIDGID: u32 = 1 << 2;
 
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
 
@@ -172,6 +186,45 @@ pod!(CreateIn (16) {
     open_flags: u32,
 });
 
+pod!(NotifyInvalEntryOut (16) {
+    parent: u64,
+    namelen: u32,
+    flags: u32,
+});
+
+pod!(
+    /// Also the layout of `fuse_getxattr_out`, and of `fuse_setxattr_in`
+    /// with `padding` as its flags.
+    GetxattrIn (8) {
+    size: u32,
+    padding: u32,
+});
+
+pod!(LinkIn (8) {
+    oldnodeid: u64,
+});
+
+pod!(OpenIn (8) {
+    flags: u32,
+    open_flags: u32,
+});
+
+pod!(IoctlIn (32) {
+    fh: u64,
+    flags: u32,
+    cmd: u32,
+    arg: u64,
+    in_size: u32,
+    out_size: u32,
+});
+
+pod!(IoctlOut (16) {
+    result: i32,
+    flags: u32,
+    in_iovs: u32,
+    out_iovs: u32,
+});
+
 pod!(OpenOut (16) {
     fh: u64,
     open_flags: u32,
@@ -186,7 +239,8 @@ pod!(ReleaseIn (24) {
 });
 
 pod!(
-    /// Also the layout of `fuse_write_in`.
+    /// Also the layout of `fuse_write_in`, with `io_flags` as its
+    /// `write_flags`.
     ReadIn (40) {
     fh: u64,
     offset: u64,

@@ -6,17 +6,21 @@
 //! the path: commits are two `fdatasync` calls each.
 
 use firn_core::disk::FileDisk;
-use firn_core::model::{Ino, Link, Meta, Op, ROOT};
+use firn_core::model::{Edit, Ino, Link, Meta, Op, Vol, ROOT, SCRATCH};
 use firn_core::store::Store;
+use firn_core::store::StoreError;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const IMAGE: u64 = 2 << 30;
+const VOL: Vol = 1;
 const META: Meta = Meta {
     mode: 0o100644,
+    rdev: 0,
     uid: 0,
     gid: 0,
     mtime: 0,
+    ctime: 0,
 };
 
 fn create(store: &mut Store<FileDisk>, dir: Ino, name: &str, ino: Ino, is_dir: bool) {
@@ -24,14 +28,20 @@ fn create(store: &mut Store<FileDisk>, dir: Ino, name: &str, ino: Ino, is_dir: b
         dir,
         name: name.as_bytes().to_vec(),
     };
-    store
-        .mutate(&Op::Create {
-            at,
-            ino,
-            dir: is_dir,
-            meta: META,
-        })
-        .unwrap();
+    let create = Edit::Create {
+        at,
+        ino,
+        dir: is_dir,
+        meta: META,
+    };
+    edit(store, create).unwrap();
+}
+
+fn edit(
+    store: &mut Store<FileDisk>,
+    edit: Edit<Vec<u8>, firn_core::disk::Extent>,
+) -> Result<(), StoreError> {
+    store.mutate(&Op::Edit { vol: VOL, edit })
 }
 
 fn timed<T>(work: impl FnOnce() -> T) -> (T, Duration) {
@@ -52,6 +62,11 @@ fn main() {
         .expect("usage: bench <scratch image path>");
     let path = Path::new(&path);
     let mut store = Store::format(FileDisk::create(path, IMAGE, false).unwrap()).unwrap();
+    let fork = Op::Fork {
+        from: SCRATCH,
+        to: VOL,
+    };
+    store.mutate(&fork).unwrap();
     let mut ino = ROOT;
     let mut fresh = || {
         ino += 1;
@@ -67,7 +82,7 @@ fn main() {
             let (off, mut done) = (n * block.len() as u64, 0);
             while done < block.len() {
                 done += store
-                    .write_run(file, off + done as u64, &block[done..], 0)
+                    .write_run(VOL, file, off + done as u64, &block[done..], 0)
                     .unwrap();
             }
             if n % 64 == 63 {
@@ -97,7 +112,9 @@ fn main() {
 
     let ((), took) = timed(|| {
         for n in 0..files {
-            store.write_run(first + n, 0, &block[..4096], 0).unwrap();
+            store
+                .write_run(VOL, first + n, 0, &block[..4096], 0)
+                .unwrap();
         }
         store.commit().unwrap();
     });
@@ -109,8 +126,8 @@ fn main() {
                 dir,
                 name: format!("f{n}").into_bytes(),
             };
-            store.mutate(&Op::Unlink { at }).unwrap();
-            store.mutate(&Op::Reap { ino: first + n }).unwrap();
+            edit(&mut store, Edit::Unlink { at, time: 0 }).unwrap();
+            edit(&mut store, Edit::Reap { ino: first + n }).unwrap();
         }
         store.commit().unwrap();
     });
@@ -119,12 +136,8 @@ fn main() {
     let commits = 200u64;
     let ((), took) = timed(|| {
         for n in 0..commits {
-            store
-                .mutate(&Op::SetMeta {
-                    ino: file,
-                    meta: Meta { mtime: n, ..META },
-                })
-                .unwrap();
+            let meta = Meta { mtime: n, ..META };
+            edit(&mut store, Edit::SetMeta { ino: file, meta }).unwrap();
             store.commit().unwrap();
         }
     });
@@ -147,7 +160,7 @@ fn main() {
         "{:<34} {:>12.2} s  ({} nodes)",
         "recover",
         took.as_secs_f64(),
-        store.unwrap().fs().nodes().len()
+        store.unwrap().vols().volume(VOL).unwrap().fs.nodes().len()
     );
 
     std::fs::remove_file(path).unwrap();

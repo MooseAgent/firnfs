@@ -23,6 +23,38 @@ pub trait Serve: Send + Sync + 'static {
     /// Handles one request. On `Ok` the reply body is what was written to
     /// `out`. Requests that take no reply ignore both.
     fn serve(&self, header: &InHeader, op: Op<'_>, out: &mut Out<'_>) -> Result<(), Errno>;
+
+    /// Called once, before the first request, with the way to tell the
+    /// kernel of changes it did not ask for.
+    fn attach(&self, _kernel: Kernel) {}
+}
+
+/// The kernel's end of the connection, for what the server has to say
+/// unasked.
+#[derive(Clone, Copy)]
+pub struct Kernel(RawFd);
+
+impl Kernel {
+    /// Makes the kernel drop what it cached under `name` in directory
+    /// `parent`, and everything below it.
+    pub fn forget_name(&self, parent: u64, name: &[u8]) -> io::Result<()> {
+        let head = NotifyInvalEntryOut {
+            parent,
+            namelen: name.len() as u32,
+            flags: 0,
+        };
+        let mut body = vec![0u8; size_of::<NotifyInvalEntryOut>()];
+        Out::new(&mut body)
+            .put(&head)
+            .map_err(io::Error::from_raw_os_error)?;
+        body.extend_from_slice(name);
+        body.push(0);
+        match send(self.0, 0, NOTIFY_INVAL_ENTRY, &body) {
+            // The kernel had nothing cached under the name.
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+            done => done,
+        }
+    }
 }
 
 /// Runs the handler. Returns the reply's error field and body length, or
@@ -85,8 +117,13 @@ fn init(dev: RawFd, header: &InHeader, body: &[u8], options: Options) -> io::Res
         return Err(io::Error::other("kernel FUSE protocol is older than 7.36"));
     };
     let offered = asked.flags as u64 | (asked.flags2 as u64) << 32;
-    let mut wanted =
-        ASYNC_READ | BIG_WRITES | MAX_PAGES | CACHE_SYMLINKS | INIT_EXT | OVER_IO_URING;
+    let mut wanted = ASYNC_READ
+        | BIG_WRITES
+        | MAX_PAGES
+        | CACHE_SYMLINKS
+        | HANDLE_KILLPRIV_V2
+        | INIT_EXT
+        | OVER_IO_URING;
     if options.writeback_cache {
         wanted |= WRITEBACK_CACHE;
     }
@@ -121,6 +158,7 @@ fn init(dev: RawFd, header: &InHeader, body: &[u8], options: Options) -> io::Res
 /// Serves requests until the filesystem is unmounted.
 pub fn serve<S: Serve>(dev: OwnedFd, server: Arc<S>, options: Options) -> io::Result<()> {
     let dev = dev.as_raw_fd();
+    server.attach(Kernel(dev));
     let mut request = vec![0u8; size_of::<InHeader>() + size_of::<ReadIn>() + MAX_IO];
     let mut reply = vec![0u8; MAX_IO];
     loop {

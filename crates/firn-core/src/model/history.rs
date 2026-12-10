@@ -1,20 +1,20 @@
 #[cfg(verus_keep_ghost)]
-use super::{laws::*, op::*, state::*};
+use super::{lineage::*, space::*};
 use vstd::prelude::*;
 
 verus! {
 
-/// The tree a history of operations builds from an empty filesystem, if
+/// The volumes a history of operations builds from an empty device, if
 /// every operation in it succeeds.
-pub open spec fn replay(ops: Seq<SpecOp>) -> Option<Tree>
+pub open spec fn replay(ops: Seq<SpecOp>) -> Option<Space>
     decreases ops.len(),
 {
     if ops.len() == 0 {
         Some(init())
     } else {
         match replay(ops.drop_last()) {
-            Some(tree) => match apply(tree, ops.last()) {
-                Ok(tree) => Some(tree),
+            Some(space) => match apply(space, ops.last()) {
+                Ok(space) => Some(space),
                 Err(_) => None,
             },
             None => None,
@@ -22,17 +22,17 @@ pub open spec fn replay(ops: Seq<SpecOp>) -> Option<Tree>
     }
 }
 
-pub proof fn replay_wf(ops: Seq<SpecOp>)
+pub proof fn replay_sound(ops: Seq<SpecOp>)
     ensures
-        replay(ops) matches Some(tree) ==> wf(tree),
+        replay(ops) matches Some(space) ==> sound(space),
     decreases ops.len(),
 {
     if ops.len() == 0 {
-        init_wf();
+        init_sound();
     } else {
-        replay_wf(ops.drop_last());
-        if let Some(tree) = replay(ops.drop_last()) {
-            apply_preserves_wf(tree, ops.last());
+        replay_sound(ops.drop_last());
+        if let Some(space) = replay(ops.drop_last()) {
+            apply_preserves_sound(space, ops.last());
         }
     }
 }

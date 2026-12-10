@@ -21,26 +21,62 @@ pub fn nanos(secs: u64, nsec: u32) -> u64 {
     secs.saturating_mul(NANOS).saturating_add(nsec as u64)
 }
 
+/// What a file can be besides a regular one. Each is a file to the core,
+/// told apart by its mode.
+pub const SPECIAL: [u32; 5] = [
+    libc::S_IFLNK,
+    libc::S_IFIFO,
+    libc::S_IFSOCK,
+    libc::S_IFCHR,
+    libc::S_IFBLK,
+];
+
 /// The `S_IFMT` bits of a node.
 pub fn file_type(node: &Node) -> u32 {
+    let kind = node.meta.mode & libc::S_IFMT;
     match node.body {
         Body::Dir(_) => libc::S_IFDIR,
-        Body::File(_) if node.meta.mode & libc::S_IFMT == libc::S_IFLNK => libc::S_IFLNK,
+        Body::File(_) if SPECIAL.contains(&kind) => kind,
         Body::File(_) => libc::S_IFREG,
+    }
+}
+
+/// What `stat` reports as the inode of the directory of volumes. No
+/// volume has an inode this large, so no directory looks like its own
+/// ancestor.
+pub const TOP_INO: u64 = 1 << 63;
+
+/// The directory of volumes: owned by whoever runs the filesystem.
+pub fn top_attr() -> Attr {
+    // SAFETY: neither call can fail.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    Attr {
+        ino: TOP_INO,
+        mode: libc::S_IFDIR | 0o755,
+        nlink: 1,
+        uid,
+        gid,
+        blksize: BLOCK as u32,
+        ..Default::default()
     }
 }
 
 pub fn attr(ino: Ino, node: &Node) -> Attr {
     let Meta {
         mode,
+        rdev,
         uid,
         gid,
         mtime,
+        ctime,
     } = node.meta;
-    let (secs, nsec) = (mtime / NANOS, (mtime % NANOS) as u32);
+    let split = |time: u64| (time / NANOS, (time % NANOS) as u32);
+    let ((secs, nsec), (csecs, cnsec)) = (split(mtime), split(ctime));
     let (size, nlink) = match &node.body {
-        Body::File(file) => (file.len(), node.link.is_some() as u32),
-        Body::Dir(_) => (0, 2),
+        Body::File(file) => (file.len(), node.links.len() as u32),
+        // One, as btrfs has it: nothing may infer the number of
+        // subdirectories from it.
+        Body::Dir(_) => (0, 1),
     };
     Attr {
         ino,
@@ -48,15 +84,15 @@ pub fn attr(ino: Ino, node: &Node) -> Attr {
         blocks: size.div_ceil(512),
         atime: secs,
         mtime: secs,
-        ctime: secs,
+        ctime: csecs,
         atimensec: nsec,
         mtimensec: nsec,
-        ctimensec: nsec,
+        ctimensec: cnsec,
         mode: file_type(node) | mode & PERM_MASK,
         nlink,
         uid,
         gid,
-        rdev: 0,
+        rdev,
         blksize: BLOCK as u32,
         flags: 0,
     }
@@ -71,7 +107,14 @@ pub fn errno(error: StoreError) -> Errno {
         StoreError::Fs(Error::NotEmpty) => libc::ENOTEMPTY,
         StoreError::Fs(Error::Invalid) => libc::EINVAL,
         StoreError::Fs(Error::TooBig) => libc::EFBIG,
+        StoreError::Fs(Error::ReadOnly) => libc::EROFS,
+        StoreError::Fs(Error::Busy) => libc::EBUSY,
+        StoreError::Fs(Error::NoXattr) => libc::ENODATA,
         StoreError::NoSpace => libc::ENOSPC,
-        StoreError::Io | StoreError::Corrupt | StoreError::BadPlan => libc::EIO,
+        StoreError::Io
+        | StoreError::Corrupt
+        | StoreError::Resized
+        | StoreError::Unsupported
+        | StoreError::BadPlan => libc::EIO,
     }
 }

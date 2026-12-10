@@ -44,18 +44,49 @@ pub enum Op<'a> {
         name: &'a [u8],
         newname: &'a [u8],
     },
-    Open,
+    /// One more name, under the directory the request is for, for the
+    /// node `target`.
+    Link {
+        target: u64,
+        name: &'a [u8],
+    },
+    Open(OpenIn),
+    Release,
     Read(ReadIn),
     Write {
         args: ReadIn,
         data: &'a [u8],
     },
     Statfs,
+    Setxattr {
+        flags: u32,
+        name: &'a [u8],
+        value: &'a [u8],
+    },
+    /// `size` zero asks how long the answer is. Anything else asks for it
+    /// and is the room it has.
+    Getxattr {
+        size: u32,
+        name: &'a [u8],
+    },
+    Listxattr {
+        size: u32,
+    },
+    Removexattr {
+        name: &'a [u8],
+    },
     Fsync,
     Opendir,
     Readdir(ReadIn),
     Releasedir(ReleaseIn),
     Fsyncdir,
+    /// A restricted ioctl: `data` is what the caller passed in, and the
+    /// reply may carry up to `out_size` bytes back.
+    Ioctl {
+        cmd: u32,
+        out_size: u32,
+        data: &'a [u8],
+    },
     Create {
         args: CreateIn,
         name: &'a [u8],
@@ -94,7 +125,11 @@ pub fn fixed_len(opcode: u32) -> usize {
         RENAME => size_of::<RenameIn>(),
         RENAME2 => size_of::<Rename2In>(),
         READ | WRITE | READDIR => size_of::<ReadIn>(),
-        RELEASEDIR => size_of::<ReleaseIn>(),
+        SETXATTR | GETXATTR | LISTXATTR => size_of::<GetxattrIn>(),
+        LINK => size_of::<LinkIn>(),
+        OPEN | OPENDIR => size_of::<OpenIn>(),
+        RELEASE | RELEASEDIR => size_of::<ReleaseIn>(),
+        IOCTL => size_of::<IoctlIn>(),
         CREATE => size_of::<CreateIn>(),
         INIT => size_of::<InitIn>(),
         _ => 0,
@@ -155,7 +190,12 @@ pub fn decode<'a>(opcode: u32, fixed: &[u8], rest: &'a [u8]) -> Option<Op<'a>> {
                 newname: self::name(rest)?.0,
             }
         }
-        OPEN => Op::Open,
+        LINK => Op::Link {
+            target: read::<LinkIn>(fixed)?.oldnodeid,
+            name: name(rest)?.0,
+        },
+        OPEN => Op::Open(read(fixed)?),
+        RELEASE => Op::Release,
         READ => Op::Read(read(fixed)?),
         WRITE => {
             let args: ReadIn = read(fixed)?;
@@ -165,11 +205,38 @@ pub fn decode<'a>(opcode: u32, fixed: &[u8], rest: &'a [u8]) -> Option<Op<'a>> {
             }
         }
         STATFS => Op::Statfs,
+        SETXATTR => {
+            let args: GetxattrIn = read(fixed)?;
+            let (name, rest) = name(rest)?;
+            Op::Setxattr {
+                flags: args.padding,
+                name,
+                value: rest.get(..args.size as usize)?,
+            }
+        }
+        GETXATTR => Op::Getxattr {
+            size: read::<GetxattrIn>(fixed)?.size,
+            name: name(rest)?.0,
+        },
+        REMOVEXATTR => Op::Removexattr {
+            name: name(rest)?.0,
+        },
+        LISTXATTR => Op::Listxattr {
+            size: read::<GetxattrIn>(fixed)?.size,
+        },
         FSYNC => Op::Fsync,
         OPENDIR => Op::Opendir,
         READDIR => Op::Readdir(read(fixed)?),
         RELEASEDIR => Op::Releasedir(read(fixed)?),
         FSYNCDIR => Op::Fsyncdir,
+        IOCTL => {
+            let args: IoctlIn = read(fixed)?;
+            Op::Ioctl {
+                cmd: args.cmd,
+                out_size: args.out_size,
+                data: rest.get(..args.in_size as usize)?,
+            }
+        }
         CREATE => Op::Create {
             args: read(fixed)?,
             name: name(rest)?.0,

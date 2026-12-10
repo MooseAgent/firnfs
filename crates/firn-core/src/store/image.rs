@@ -5,26 +5,28 @@ use super::marks::Marks;
 use crate::disk::below;
 use crate::disk::{Disk, Extent};
 #[cfg(verus_keep_ghost)]
-use crate::model::{apply, init, lookup, read, replay, Link, SpecOp, Tree, BLOCK, ROOT};
-use crate::model::{Error, Ino, Op};
+use crate::model::{
+    apply, file_at, init, lookup, read, replay, tree_of, Link, Space, SpecOp, BLOCK,
+};
+use crate::model::{Error, Ino, Vol};
 #[cfg(verus_keep_ghost)]
 use crate::stored::{covered, extent, resolve, resolve_all, resolve_depends_on_covered};
 use crate::stored::{SpecStoredOp, StoredOp};
-use crate::tree::{Fs, ReadError};
+use crate::tree::{ReadError, Volumes};
 use vstd::prelude::*;
 
 verus! {
 
-/// A tree together with the marks that cover every block its history
-/// refers to.
+/// The volumes together with the marks that cover every block their
+/// history refers to.
 pub struct Image {
-    fs: Fs,
+    vols: Volumes,
     marks: Marks,
 }
 
 impl Image {
-    pub closed spec fn tree(&self, body: Seq<u8>) -> Tree {
-        self.fs.tree(body)
+    pub closed spec fn space(&self, body: Seq<u8>) -> Space {
+        self.vols.space(body)
     }
 
     pub closed spec fn layout(&self) -> Layout {
@@ -46,13 +48,13 @@ impl Image {
     }
 
     /// The image is the replay of `ops` on a device holding `body`, and
-    /// every byte `ops` and the tree refer to is marked.
+    /// every byte `ops` and the volumes refer to is marked.
     pub closed spec fn inv(&self, ops: Seq<SpecStoredOp>, body: Seq<u8>) -> bool {
         &&& self.marks.inv()
         &&& self.marks.layout().data_at + self.marks.layout().blocks * BLOCK <= body.len() <= u64::MAX
-        &&& self.fs.inv(body)
-        &&& self.fs.confined(self.marks.allowed())
-        &&& replay(resolve_all(ops, body)) == Some(self.fs.tree(body))
+        &&& self.vols.inv(body)
+        &&& self.vols.confined(self.marks.allowed())
+        &&& replay(resolve_all(ops, body)) == Some(self.vols.space(body))
         &&& forall|i: int|
             0 <= i < ops.len() ==> extent(#[trigger] ops[i]).within(body.len()) && covered(
                 ops[i],
@@ -60,11 +62,11 @@ impl Image {
             )
     }
 
-    pub proof fn tree_is_replay(&self, ops: Seq<SpecStoredOp>, body: Seq<u8>)
+    pub proof fn space_is_replay(&self, ops: Seq<SpecStoredOp>, body: Seq<u8>)
         requires
             self.inv(ops, body),
         ensures
-            replay(resolve_all(ops, body)) == Some(self.tree(body)),
+            replay(resolve_all(ops, body)) == Some(self.space(body)),
             body.len() <= u64::MAX,
             forall|a: int| self.marked(a) ==> #[trigger] self.layout().in_data(a),
             self.layout().data_at + self.layout().blocks * BLOCK <= body.len(),
@@ -89,10 +91,10 @@ impl Image {
             forall|i: int| self.marked(i) ==> a[i] == b[i],
         ensures
             self.inv(ops, b),
-            self.tree(a) == self.tree(b),
+            self.space(a) == self.space(b),
             resolve_all(ops, a) == resolve_all(ops, b),
     {
-        self.fs.tree_depends_on_confined(self.marks.allowed(), a, b);
+        self.vols.space_depends_on_confined(self.marks.allowed(), a, b);
         assert forall|i: int| 0 <= i < ops.len() implies resolve(ops[i], a) == resolve(ops[i], b) by {
             resolve_depends_on_covered(ops[i], self.marks.allowed(), a, b);
         }
@@ -105,12 +107,12 @@ impl Image {
         ensures
             image.inv(Seq::empty(), body),
             image.layout() == layout,
-            image.tree(body) == init(),
+            image.space(body) == init(),
             forall|a: int| !image.marked(a),
     {
-        let image = Image { fs: Fs::new(), marks: Marks::new(layout) };
+        let image = Image { vols: Volumes::new(), marks: Marks::new(layout) };
         assert(resolve_all(Seq::empty(), body) =~= Seq::<SpecOp>::empty());
-        assert(image.fs.inv(body) && image.fs.tree(body) == init());
+        assert(image.vols.inv(body) && image.vols.space(body) == init());
         image
     }
 
@@ -124,8 +126,8 @@ impl Image {
         ensures
             final(self).inv(ops, body),
             final(self).extends(old(self)),
-            final(self).same_fs(old(self)),
-            final(self).tree(body) == old(self).tree(body),
+            final(self).same_vols(old(self)),
+            final(self).space(body) == old(self).space(body),
             run matches Some(run) ==> 0 < run.len <= want * BLOCK && run.len % BLOCK == 0 && run.within(body.len()),
             forall|a: int|
                 #![trigger final(self).marked(a)]
@@ -156,13 +158,13 @@ impl Image {
     proof fn widened(&self, old: &Image, ops: Seq<SpecStoredOp>, body: Seq<u8>)
         requires
             old.inv(ops, body),
-            self.fs == old.fs,
+            self.vols == old.vols,
             self.marks.inv(),
             self.marks.extends(&old.marks),
         ensures
             self.inv(ops, body),
     {
-        self.fs.confined_weakens(old.marks.allowed(), self.marks.allowed());
+        self.vols.confined_weakens(old.marks.allowed(), self.marks.allowed());
         assert forall|i: int| 0 <= i < ops.len() implies covered(#[trigger] ops[i], self.marks.allowed()) by {
             assert forall|a: int|
                 extent(ops[i]).addr <= a < extent(ops[i]).addr + extent(ops[i]).len implies #[trigger] self.marks.allowed()(
@@ -183,22 +185,19 @@ impl Image {
             match done {
                 Ok(()) => {
                     &&& final(self).inv(ops.push(op@), body)
-                    &&& apply(old(self).tree(body), resolve(op@, body)) == Ok::<Tree, Error>(final(self).tree(body))
+                    &&& apply(old(self).space(body), resolve(op@, body)) == Ok::<Space, Error>(final(self).space(body))
                 },
                 Err(e) => {
                     &&& final(self).inv(ops, body)
-                    &&& final(self).tree(body) == old(self).tree(body)
-                    &&& e matches StoreError::Fs(e) ==> apply(old(self).tree(body), resolve(op@, body)) == Err::<
-                        Tree,
+                    &&& final(self).space(body) == old(self).space(body)
+                    &&& e matches StoreError::Fs(e) ==> apply(old(self).space(body), resolve(op@, body)) == Err::<
+                        Space,
                         Error,
                     >(e)
                 },
             },
     {
-        let at = match op {
-            Op::Write { data, .. } => *data,
-            _ => Extent { addr: 0, len: 0 },
-        };
+        let at = data_of(op);
         if at.len == 0 && at.addr != 0 {
             return Err(StoreError::Corrupt);
         }
@@ -215,8 +214,7 @@ impl Image {
                 self.marks.marked_is_in_data(at.addr + at.len - 1);
             }
         }
-        let ghost before = self.fs.tree(body);
-        if let Err(e) = self.fs.apply(op, Ghost(body)) {
+        if let Err(e) = self.vols.apply(op, Ghost(body)) {
             return Err(StoreError::Fs(e));
         }
         proof {
@@ -230,6 +228,7 @@ impl Image {
     pub fn read<D: Disk>(
         &self,
         disk: &D,
+        vol: Vol,
         ino: Ino,
         off: u64,
         len: usize,
@@ -238,15 +237,15 @@ impl Image {
         requires
             self.inv(ops, disk.model().body),
         ensures
-            match data {
-                Ok(data) => read(self.tree(disk.model().body), ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(
-                    data@,
-                ),
-                Err(ReadError::Fs(e)) => read(self.tree(disk.model().body), ino, off as nat, len as nat) == Err::<
+            match (data, tree_of(self.space(disk.model().body), vol)) {
+                (Ok(data), Ok(tree)) => read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(data@),
+                (Err(ReadError::Fs(e)), Ok(tree)) => read(tree, ino, off as nat, len as nat) == Err::<
                     Seq<u8>,
                     Error,
                 >(e),
-                Err(ReadError::Io) => true,
+                (Err(ReadError::Fs(e)), Err(gone)) => e == gone,
+                (Err(ReadError::Io), _) => true,
+                (Ok(_), Err(_)) => false,
             },
     {
         proof {
@@ -256,13 +255,14 @@ impl Image {
             )(a) by {
                 self.marks.marked_is_in_data(a);
             }
-            self.fs.confined_weakens(self.marks.allowed(), below(body.len()));
+            self.vols.confined_weakens(self.marks.allowed(), below(body.len()));
         }
-        self.fs.read(disk, ino, off, len)
+        self.vols.read(disk, vol, ino, off, len)
     }
 
     pub fn lookup(
         &self,
+        vol: Vol,
         dir: Ino,
         name: &[u8],
         Ghost(ops): Ghost<Seq<SpecStoredOp>>,
@@ -271,17 +271,18 @@ impl Image {
         requires
             self.inv(ops, body),
         ensures
-            found == lookup(self.tree(body), Link { dir, name: name@ }),
+            found == match tree_of(self.space(body), vol) {
+                Ok(tree) => lookup(tree, Link { dir, name: name@ }),
+                Err(e) => Err(e),
+            },
     {
-        self.fs.lookup(Ghost(body), dir, name)
+        self.vols.lookup(vol, dir, name, Ghost(body))
     }
 
-    /// Whether two images hold the same tree. `made` must list every inode
-    /// of `other` but the root. Never a false positive.
-    pub fn same_tree(
+    /// Whether two images hold the same volumes. Never a false positive.
+    pub fn same_space(
         &self,
         other: &Image,
-        made: &Vec<Ino>,
         Ghost(mine): Ghost<Seq<SpecStoredOp>>,
         Ghost(theirs): Ghost<Seq<SpecStoredOp>>,
         Ghost(body): Ghost<Seq<u8>>,
@@ -289,46 +290,67 @@ impl Image {
         requires
             self.inv(mine, body),
             other.inv(theirs, body),
-            forall|i: Ino| #[trigger] other.tree(body).contains_key(i) ==> i == ROOT || made@.contains(i),
         ensures
-            eq ==> self.tree(body) == other.tree(body),
+            eq ==> self.space(body) == other.space(body),
     {
-        proof {
-            assert forall|i: Ino| #[trigger] other.fs.tree(body).contains_key(i) implies i == ROOT
-                || made@.contains(i) by {
-                assert(other.tree(body).contains_key(i));
-            }
-        }
-        self.fs.equals(Ghost(body), &other.fs, made)
+        self.vols.equals(&other.vols, Ghost(body))
     }
 
     /// The image as it stands after the device changed only where `old`,
-    /// an earlier state with the same tree, had no marks.
+    /// an earlier state with the same volumes, had no marks.
     pub proof fn ignores_fresh(&self, old: &Image, ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
         requires
             old.inv(ops, a),
             self.inv(ops, a),
-            self.same_fs(old),
+            self.same_vols(old),
             a.len() == b.len(),
             forall|i: int| old.marked(i) ==> a[i] == b[i],
         ensures
             self.inv(ops, b),
-            self.tree(a) == self.tree(b),
+            self.space(a) == self.space(b),
             resolve_all(ops, a) == resolve_all(ops, b),
     {
         old.ignores_unmarked(ops, a, b);
     }
 
-    pub closed spec fn same_fs(&self, other: &Image) -> bool {
-        self.fs == other.fs
+    pub fn size(&self, vol: Vol, ino: Ino, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (size:
+        Result<u64, Error>)
+        requires
+            self.inv(ops, body),
+        ensures
+            match size {
+                Ok(size) => (tree_of(self.space(body), vol) matches Ok(tree) && file_at(tree, ino) is Ok && size
+                    == tree[ino].data().len()),
+                Err(e) => match tree_of(self.space(body), vol) {
+                    Ok(tree) => file_at(tree, ino) == Err::<(), Error>(e),
+                    Err(gone) => e == gone,
+                },
+            },
+    {
+        self.vols.size(vol, ino, Ghost(body))
     }
 
-    pub fn fs(&self) -> &Fs {
-        &self.fs
+    pub closed spec fn same_vols(&self, other: &Image) -> bool {
+        self.vols == other.vols
+    }
+
+    pub fn vols(&self) -> &Volumes {
+        &self.vols
     }
 
     pub fn free_blocks(&self) -> u64 {
         self.marks.free()
+    }
+}
+
+/// The extent an operation's data sits in.
+fn data_of(op: &StoredOp) -> (at: Extent)
+    ensures
+        at == extent(op@),
+{
+    match op {
+        crate::model::Op::Edit { edit: crate::model::Edit::Write { data, .. }, .. } => *data,
+        _ => Extent { addr: 0, len: 0 },
     }
 }
 

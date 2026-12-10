@@ -1,87 +1,176 @@
 #[cfg(verus_keep_ghost)]
-use super::{op::*, state::*};
+use super::{edit::*, state::*};
 use vstd::prelude::*;
 
 verus! {
 
-pub proof fn init_wf()
+pub proof fn bare_wf()
     ensures
-        wf(init()),
+        wf(bare()),
 {
 }
 
-proof fn create_wf(t: Tree, at: Entry, ino: Ino, dir: bool, meta: Meta)
+/// A directory's parent is the directory its one link lies in.
+pub proof fn parent_is_link(t: Tree, i: Ino, e: Entry)
+    requires
+        wf(t),
+        t.contains_key(i),
+        t[i].body is Dir,
+        t[i].links.contains(e),
+    ensures
+        parent(t, i) == Some(e.dir),
+        has_entry(t, e),
+        target(t, e) == i,
+{
+    let found = choose|e: Entry| t[i].links.contains(e);
+    assert(t[i].links.contains(found));
+}
+
+/// Nodes with the same links and of the same kind have the same parent.
+pub proof fn parent_follows_links(t: Tree, u: Tree, i: Ino)
+    requires
+        t.contains_key(i) == u.contains_key(i),
+        t.contains_key(i) ==> t[i].links == u[i].links && t[i].body is Dir == u[i].body is Dir,
+    ensures
+        parent(t, i) == parent(u, i),
+{
+}
+
+proof fn create_wf(t: Tree, by: Vol, at: Entry, ino: Ino, dir: bool, meta: Meta)
     requires
         wf(t),
     ensures
-        create(t, at, ino, dir, meta) matches Ok(u) ==> wf(u),
+        create(t, by, at, ino, dir, meta) matches Ok(u) ==> wf(u),
 {
-    if let Ok(u) = create(t, at, ino, dir, meta) {
+    if let Ok(u) = create(t, by, at, ino, dir, meta) {
         assert forall|e: Entry| #[trigger] has_entry(u, e) implies u.contains_key(target(u, e))
-            && u[target(u, e)].link == Some(e) by {
+            && u[target(u, e)].links.contains(e) by {
             if e != at {
                 assert(has_entry(t, e));
             }
         }
-        assert forall|i: Ino| #[trigger] u.contains_key(i) && u[i].link is Some implies has_entry(
+        assert forall|i: Ino, e: Entry| u.contains_key(i) && #[trigger] u[i].links.contains(e) implies has_entry(
             u,
-            u[i].link.unwrap(),
-        ) && target(u, u[i].link.unwrap()) == i by {
+            e,
+        ) && target(u, e) == i by {
             if i != ino {
-                assert(has_entry(t, t[i].link.unwrap()));
+                assert(t[i].links.contains(e));
+            }
+        }
+        assert forall|i: Ino, a: Entry, b: Entry|
+            u.contains_key(i) && u[i].body is Dir && #[trigger] u[i].links.contains(a)
+                && #[trigger] u[i].links.contains(b) implies a == b by {
+            if i != ino {
+                assert(t[i].links.contains(a) && t[i].links.contains(b));
             }
         }
     }
 }
 
-proof fn unlink_wf(t: Tree, at: Entry)
+proof fn link_wf(t: Tree, by: Vol, ino: Ino, at: Entry, time: u64)
     requires
         wf(t),
     ensures
-        unlink(t, at) matches Ok(u) ==> wf(u),
+        link(t, by, ino, at, time) matches Ok(u) ==> wf(u),
 {
-    if let Ok(u) = unlink(t, at) {
+    if let Ok(u) = link(t, by, ino, at, time) {
+        assert forall|e: Entry| #[trigger] has_entry(u, e) implies u.contains_key(target(u, e))
+            && u[target(u, e)].links.contains(e) by {
+            if e != at {
+                assert(has_entry(t, e));
+            }
+        }
+        assert forall|i: Ino, e: Entry| u.contains_key(i) && #[trigger] u[i].links.contains(e) implies has_entry(
+            u,
+            e,
+        ) && target(u, e) == i by {
+            if e != at {
+                assert(t[i].links.contains(e));
+            }
+        }
+        assert forall|i: Ino, a: Entry, b: Entry|
+            u.contains_key(i) && u[i].body is Dir && #[trigger] u[i].links.contains(a)
+                && #[trigger] u[i].links.contains(b) implies a == b by {
+            assert(t[i].links.contains(a) && t[i].links.contains(b));
+        }
+        assert forall|e: Entry| !u[ROOT].links.contains(e) by {
+            assert(!t[ROOT].links.contains(e));
+        }
+    }
+}
+
+proof fn unlink_wf(t: Tree, by: Vol, at: Entry, time: u64)
+    requires
+        wf(t),
+    ensures
+        unlink(t, by, at, time) matches Ok(u) ==> wf(u),
+{
+    if let Ok(u) = unlink(t, by, at, time) {
+        let child = target(t, at);
         assert(has_entry(t, at));
         assert forall|e: Entry| #[trigger] has_entry(u, e) implies u.contains_key(target(u, e))
-            && u[target(u, e)].link == Some(e) by {
+            && u[target(u, e)].links.contains(e) by {
             assert(has_entry(t, e));
         }
-        assert forall|i: Ino| #[trigger] u.contains_key(i) && u[i].link is Some implies has_entry(
+        assert forall|i: Ino, e: Entry| u.contains_key(i) && #[trigger] u[i].links.contains(e) implies has_entry(
             u,
-            u[i].link.unwrap(),
-        ) && target(u, u[i].link.unwrap()) == i by {
-            assert(has_entry(t, t[i].link.unwrap()));
+            e,
+        ) && target(u, e) == i by {
+            assert(t[i].links.contains(e));
+            assert(has_entry(t, e));
+        }
+        assert forall|i: Ino, a: Entry, b: Entry|
+            u.contains_key(i) && u[i].body is Dir && #[trigger] u[i].links.contains(a)
+                && #[trigger] u[i].links.contains(b) implies a == b by {
+            assert(t[i].links.contains(a) && t[i].links.contains(b));
+        }
+        assert forall|e: Entry| !u[ROOT].links.contains(e) by {
+            assert(!t[ROOT].links.contains(e));
         }
     }
 }
 
-proof fn rename_wf(t: Tree, from: Entry, to: Entry)
+proof fn rename_wf(t: Tree, by: Vol, from: Entry, to: Entry, time: u64)
     requires
         wf(t),
     ensures
-        rename(t, from, to) matches Ok(u) ==> wf(u),
+        rename(t, by, from, to, time) matches Ok(u) ==> wf(u),
 {
-    if let Ok(u) = rename(t, from, to) {
-        if from != to {
+    if let Ok(u) = rename(t, by, from, to, time) {
+        if u != t {
             let moved = target(t, from);
             assert(has_entry(t, from));
+            assert(t[moved].links.contains(from));
             if has_entry(t, to) {
-                assert(t[target(t, to)].link == Some(to));
+                assert(t[target(t, to)].links.contains(to));
             }
-            assert forall|e: Entry| #[trigger] has_entry(u, e) implies u.contains_key(
-                target(u, e),
-            ) && u[target(u, e)].link == Some(e) by {
+            assert forall|e: Entry| #[trigger] has_entry(u, e) implies u.contains_key(target(u, e))
+                && u[target(u, e)].links.contains(e) by {
                 if e != to {
                     assert(has_entry(t, e));
                 }
             }
-            assert forall|i: Ino| #[trigger] u.contains_key(i) && u[i].link is Some implies has_entry(
+            assert forall|i: Ino, e: Entry| u.contains_key(i) && #[trigger] u[i].links.contains(e) implies has_entry(
                 u,
-                u[i].link.unwrap(),
-            ) && target(u, u[i].link.unwrap()) == i by {
-                if i != moved {
-                    assert(has_entry(t, t[i].link.unwrap()));
+                e,
+            ) && target(u, e) == i by {
+                if e != to {
+                    assert(t[i].links.contains(e));
+                    assert(has_entry(t, e));
                 }
+            }
+            assert forall|i: Ino, a: Entry, b: Entry|
+                u.contains_key(i) && u[i].body is Dir && #[trigger] u[i].links.contains(a)
+                    && #[trigger] u[i].links.contains(b) implies a == b by {
+                if a != to {
+                    assert(t[i].links.contains(a));
+                }
+                if b != to {
+                    assert(t[i].links.contains(b));
+                }
+            }
+            assert forall|e: Entry| !u[ROOT].links.contains(e) by {
+                assert(!t[ROOT].links.contains(e));
             }
         }
     }
@@ -91,7 +180,7 @@ proof fn content_wf(t: Tree, ino: Ino, n: Node)
     requires
         wf(t),
         t.contains_key(ino),
-        n.link == t[ino].link,
+        n.links == t[ino].links,
         n.names() == t[ino].names(),
         n.body is Dir == t[ino].body is Dir,
     ensures
@@ -99,14 +188,22 @@ proof fn content_wf(t: Tree, ino: Ino, n: Node)
 {
     let u = t.insert(ino, n);
     assert forall|e: Entry| #[trigger] has_entry(u, e) implies u.contains_key(target(u, e))
-        && u[target(u, e)].link == Some(e) by {
+        && u[target(u, e)].links.contains(e) by {
         assert(has_entry(t, e));
     }
-    assert forall|i: Ino| #[trigger] u.contains_key(i) && u[i].link is Some implies has_entry(
-        u,
-        u[i].link.unwrap(),
-    ) && target(u, u[i].link.unwrap()) == i by {
-        assert(has_entry(t, t[i].link.unwrap()));
+    assert forall|i: Ino, e: Entry| u.contains_key(i) && #[trigger] u[i].links.contains(e) implies has_entry(u, e)
+        && target(u, e) == i by {
+        assert(t[i].links.contains(e));
+        assert(has_entry(t, e));
+    }
+    assert forall|i: Ino, a: Entry, b: Entry|
+        u.contains_key(i) && u[i].body is Dir && #[trigger] u[i].links.contains(a) && #[trigger] u[i].links.contains(
+            b,
+        ) implies a == b by {
+        assert(t[i].links.contains(a) && t[i].links.contains(b));
+    }
+    assert forall|e: Entry| !u[ROOT].links.contains(e) by {
+        assert(!t[ROOT].links.contains(e));
     }
 }
 
@@ -118,47 +215,64 @@ proof fn reap_wf(t: Tree, ino: Ino)
 {
     if let Ok(u) = reap(t, ino) {
         assert forall|e: Entry| #[trigger] has_entry(u, e) implies u.contains_key(target(u, e))
-            && u[target(u, e)].link == Some(e) by {
+            && u[target(u, e)].links.contains(e) by {
             assert(has_entry(t, e));
         }
-        assert forall|i: Ino| #[trigger] u.contains_key(i) && u[i].link is Some implies has_entry(
+        assert forall|i: Ino, e: Entry| u.contains_key(i) && #[trigger] u[i].links.contains(e) implies has_entry(
             u,
-            u[i].link.unwrap(),
-        ) && target(u, u[i].link.unwrap()) == i by {
-            let e = t[i].link.unwrap();
+            e,
+        ) && target(u, e) == i by {
+            assert(t[i].links.contains(e));
             assert(has_entry(t, e));
             if e.dir == ino {
                 assert(t[ino].names().dom().contains(e.name));
             }
         }
+        assert forall|i: Ino, a: Entry, b: Entry|
+            u.contains_key(i) && u[i].body is Dir && #[trigger] u[i].links.contains(a)
+                && #[trigger] u[i].links.contains(b) implies a == b by {
+            assert(t[i].links.contains(a) && t[i].links.contains(b));
+        }
     }
 }
 
-pub proof fn apply_preserves_wf(t: Tree, op: SpecOp)
+pub proof fn edit_preserves_wf(t: Tree, by: Vol, e: SpecEdit)
     requires
         wf(t),
     ensures
-        apply(t, op) matches Ok(u) ==> wf(u),
+        edit(t, by, e) matches Ok(u) ==> wf(u),
 {
-    match op {
-        Op::Create { at, ino, dir, meta } => create_wf(t, at, ino, dir, meta),
-        Op::Unlink { at } => unlink_wf(t, at),
-        Op::Rename { from, to } => rename_wf(t, from, to),
-        Op::Write { ino, off, data, mtime } => if let Ok(u) = write(t, ino, off, data, mtime) {
+    match e {
+        Edit::Create { at, ino, dir, meta } => create_wf(t, by, at, ino, dir, meta),
+        Edit::Unlink { at, time } => unlink_wf(t, by, at, time),
+        Edit::Rename { from, to, time } => rename_wf(t, by, from, to, time),
+        Edit::Link { ino, at, time } => link_wf(t, by, ino, at, time),
+        Edit::Write { ino, off, data, mtime } => if let Ok(u) = write(t, by, ino, off, data, mtime) {
             content_wf(t, ino, u[ino]);
         },
-        Op::Truncate { ino, len, mtime } => if let Ok(u) = truncate(t, ino, len, mtime) {
+        Edit::Truncate { ino, len, mtime } => if let Ok(u) = truncate(t, by, ino, len, mtime) {
             content_wf(t, ino, u[ino]);
         },
-        Op::SetMeta { ino, meta } => if let Ok(u) = set_meta(t, ino, meta) {
+        Edit::SetMeta { ino, meta } => if let Ok(u) = set_meta(t, by, ino, meta) {
             content_wf(t, ino, u[ino]);
         },
-        Op::Reap { ino } => reap_wf(t, ino),
+        Edit::SetXattr { ino, name, value, time } => if let Ok(u) = set_xattr(t, by, ino, name, value, time) {
+            content_wf(t, ino, u[ino]);
+        },
+        Edit::Reap { ino } => reap_wf(t, ino),
     }
 }
 
+/// An edit leaves a node as it was or makes it the editing volume's.
+pub proof fn edit_stamps(t: Tree, by: Vol, e: SpecEdit)
+    ensures
+        edit(t, by, e) matches Ok(u) ==> forall|i: Ino|
+            #[trigger] u.contains_key(i) ==> u[i].owner == by || (t.contains_key(i) && t[i] == u[i]),
+{
+}
+
 pub open spec fn same_but_names(a: Node, b: Node) -> bool {
-    a.meta == b.meta && a.link == b.link && a.body is Dir == b.body is Dir && a.data() == b.data()
+    a.meta == b.meta && a.links == b.links && a.xattrs == b.xattrs && a.owner == b.owner && a.body is Dir == b.body is Dir && a.data() == b.data()
 }
 
 /// Entries and links are inverse, so two well-formed trees that agree on
@@ -181,44 +295,23 @@ pub proof fn links_determine_names(a: Tree, b: Tree)
             x.contains_key(name) == y.contains_key(name) && (x.contains_key(name) ==> x[name] == y[name]) by {
             let e = Link { dir: i, name };
             if has_entry(a, e) {
-                assert(same_but_names(a[target(a, e)], b[target(a, e)]));
-                assert(b.contains_key(target(a, e)));
+                let found = target(a, e);
+                assert(a[found].links.contains(e));
+                assert(same_but_names(a[found], b[found]));
+                assert(b.contains_key(found) && b[found].links.contains(e));
             }
             if has_entry(b, e) {
-                assert(a.contains_key(target(b, e)));
-                assert(same_but_names(a[target(b, e)], b[target(b, e)]));
+                let found = target(b, e);
+                assert(b[found].links.contains(e));
+                assert(a.contains_key(found));
+                assert(same_but_names(a[found], b[found]));
+                assert(a[found].links.contains(e));
             }
         }
         assert(x =~= y);
         assert(a[i].body == b[i].body);
     }
     assert(a =~= b);
-}
-
-/// Inodes an operation may add to the tree.
-pub open spec fn created(op: SpecOp) -> Set<Ino> {
-    match op {
-        Op::Create { ino, .. } => set![ino],
-        _ => Set::empty(),
-    }
-}
-
-pub proof fn apply_adds_only_created(t: Tree, op: SpecOp)
-    requires
-        wf(t),
-    ensures
-        apply(t, op) matches Ok(u) ==> u.dom().subset_of(t.dom().union(created(op))),
-{
-    match op {
-        Op::Unlink { at } => {
-            assert(has_entry(t, at) ==> t.contains_key(target(t, at)));
-        },
-        Op::Rename { from, to } => {
-            assert(has_entry(t, from) ==> t.contains_key(target(t, from)));
-            assert(has_entry(t, to) ==> t.contains_key(target(t, to)));
-        },
-        _ => {},
-    }
 }
 
 } // verus!

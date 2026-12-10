@@ -1,5 +1,5 @@
 #[cfg(verus_keep_ghost)]
-use super::{history::*, op::*, state::*};
+use super::{edit::*, laws::*, state::*};
 use vstd::prelude::*;
 
 verus! {
@@ -15,11 +15,11 @@ pub open spec fn acyclic(t: Tree) -> bool {
     exists|rank: spec_fn(Ino) -> nat| ranked(t, rank)
 }
 
-pub proof fn init_acyclic()
+pub proof fn bare_acyclic()
     ensures
-        acyclic(init()),
+        acyclic(bare()),
 {
-    assert(ranked(init(), |i: Ino| 0nat));
+    assert(ranked(bare(), |i: Ino| 0nat));
 }
 
 proof fn same_parents(t: Tree, u: Tree)
@@ -56,7 +56,9 @@ proof fn only_dirs_have_nodes_under(t: Tree, top: Ino, i: Ino, fuel: nat)
     decreases fuel,
 {
     let p = parent(t, i).unwrap();
-    assert(has_entry(t, t[i].link.unwrap()));
+    let e = choose|e: Entry| t[i].links.contains(e);
+    assert(t[i].links.contains(e));
+    assert(has_entry(t, e));
     if p != top {
         only_dirs_have_nodes_under(t, top, p, (fuel - 1) as nat);
     }
@@ -81,14 +83,14 @@ pub proof fn descends_steps(t: Tree, top: Ino, i: Ino)
     }
 }
 
-proof fn create_acyclic(t: Tree, at: Entry, ino: Ino, dir: bool, meta: Meta)
+proof fn create_acyclic(t: Tree, by: Vol, at: Entry, ino: Ino, dir: bool, meta: Meta)
     requires
         wf(t),
         acyclic(t),
     ensures
-        create(t, at, ino, dir, meta) matches Ok(u) ==> acyclic(u),
+        create(t, by, at, ino, dir, meta) matches Ok(u) ==> acyclic(u),
 {
-    if let Ok(u) = create(t, at, ino, dir, meta) {
+    if let Ok(u) = create(t, by, at, ino, dir, meta) {
         let rank = choose|rank: spec_fn(Ino) -> nat| ranked(t, rank);
         let grown = |i: Ino|
             if i == ino {
@@ -99,29 +101,59 @@ proof fn create_acyclic(t: Tree, at: Entry, ino: Ino, dir: bool, meta: Meta)
         assert forall|i: Ino| #![trigger parent(u, i)] parent(u, i) is Some implies grown(i) == grown(
             parent(u, i).unwrap(),
         ) + 1 by {
-            if i != ino {
-                assert(parent(t, i) == parent(u, i));
-                assert(has_entry(t, t[i].link.unwrap()));
+            if i == ino {
+                assert(u[ino].links.contains(at));
+                let found = choose|e: Entry| u[ino].links.contains(e);
+                assert(u[ino].links.contains(found));
+            } else {
+                parent_follows_links(t, u, i);
+                let e = choose|e: Entry| t[i].links.contains(e);
+                assert(t[i].links.contains(e));
+                assert(has_entry(t, e));
             }
         }
         assert(ranked(u, grown));
     }
 }
 
+/// An edit that leaves every directory its links, or takes them away,
+/// leaves the parents that remain as they were.
+proof fn links_only_shrink(t: Tree, u: Tree)
+    requires
+        wf(t),
+        acyclic(t),
+        forall|i: Ino|
+            #[trigger] u.contains_key(i) && u[i].body is Dir ==> t.contains_key(i) && t[i].body is Dir && forall|
+                e: Entry,
+            |
+                u[i].links.contains(e) ==> t[i].links.contains(e),
+    ensures
+        acyclic(u),
+{
+    assert forall|i: Ino| #[trigger] parent(u, i) is Some implies parent(u, i) == parent(t, i) by {
+        let e = choose|e: Entry| u[i].links.contains(e);
+        assert(u[i].links.contains(e));
+        assert(t[i].links.contains(e));
+        parent_is_link(t, i, e);
+    }
+    same_parents(t, u);
+}
+
 /// Moving a subtree shifts its ranks to sit one above the new parent. The
 /// new parent keeps its rank because it is not in the subtree.
-proof fn rename_acyclic(t: Tree, from: Entry, to: Entry)
+proof fn rename_acyclic(t: Tree, by: Vol, from: Entry, to: Entry, time: u64)
     requires
         wf(t),
         acyclic(t),
     ensures
-        rename(t, from, to) matches Ok(u) ==> acyclic(u),
+        rename(t, by, from, to, time) matches Ok(u) ==> acyclic(u),
 {
-    if let Ok(u) = rename(t, from, to) {
-        if from != to {
+    if let Ok(u) = rename(t, by, from, to, time) {
+        if u != t {
             let rank = choose|rank: spec_fn(Ino) -> nat| ranked(t, rank);
             let moved = target(t, from);
             assert(has_entry(t, from));
+            assert(t[moved].links.contains(from));
             assert(!descends(t, moved, to.dir)) by {
                 if descends(t, moved, to.dir) && !(t[moved].body is Dir) {
                     let fuel = choose|fuel: nat| under(t, moved, to.dir, fuel);
@@ -141,7 +173,21 @@ proof fn rename_acyclic(t: Tree, from: Entry, to: Entry)
                 parent(u, i).unwrap(),
             ) + 1 by {
                 let p = parent(u, i).unwrap();
-                if i != moved {
+                let e = choose|e: Entry| u[i].links.contains(e);
+                assert(u[i].links.contains(e));
+                if i == moved {
+                    if e != to {
+                        assert(t[moved].links.contains(e));
+                    }
+                    assert(u[moved].links.contains(to));
+                    assert(p == to.dir);
+                } else {
+                    if e == to {
+                        assert(t[i].links.contains(e));
+                        assert(has_entry(t, to) && target(t, to) == i);
+                    }
+                    assert(t[i].links.contains(e));
+                    parent_is_link(t, i, e);
                     assert(parent(t, i) == Some(p));
                     descends_steps(t, moved, i);
                     if descends(t, moved, i) {
@@ -155,35 +201,23 @@ proof fn rename_acyclic(t: Tree, from: Entry, to: Entry)
     }
 }
 
-/// No operation closes a loop of parent links.
-pub proof fn apply_preserves_acyclic(t: Tree, op: SpecOp)
+/// No edit closes a loop of parent links.
+pub proof fn edit_preserves_acyclic(t: Tree, by: Vol, e: SpecEdit)
     requires
         wf(t),
         acyclic(t),
     ensures
-        apply(t, op) matches Ok(u) ==> acyclic(u),
+        edit(t, by, e) matches Ok(u) ==> acyclic(u),
 {
-    if let Ok(u) = apply(t, op) {
-        match op {
-            Op::Create { at, ino, dir, meta } => create_acyclic(t, at, ino, dir, meta),
-            Op::Rename { from, to } => rename_acyclic(t, from, to),
-            _ => same_parents(t, u),
-        }
-    }
-}
-
-pub proof fn replay_acyclic(ops: Seq<SpecOp>)
-    ensures
-        replay(ops) matches Some(tree) ==> acyclic(tree),
-    decreases ops.len(),
-{
-    if ops.len() == 0 {
-        init_acyclic();
-    } else {
-        replay_acyclic(ops.drop_last());
-        replay_wf(ops.drop_last());
-        if let Some(tree) = replay(ops.drop_last()) {
-            apply_preserves_acyclic(tree, ops.last());
+    if let Ok(u) = edit(t, by, e) {
+        match e {
+            Edit::Create { at, ino, dir, meta } => create_acyclic(t, by, at, ino, dir, meta),
+            Edit::Rename { from, to, time } => rename_acyclic(t, by, from, to, time),
+            Edit::Unlink { at, .. } => {
+                assert(has_entry(t, at));
+                links_only_shrink(t, u);
+            },
+            _ => links_only_shrink(t, u),
         }
     }
 }

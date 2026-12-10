@@ -286,3 +286,21 @@ impl Names {
             .map(|entry| (entry.name.as_slice(), entry.ino))
     }
 }
+
+impl Clone for Entry {
+    fn clone(&self) -> Entry {
+        Entry {
+            name: self.name.clone(),
+            ino: self.ino,
+        }
+    }
+}
+
+impl Clone for Names {
+    fn clone(&self) -> Names {
+        Names {
+            buckets: self.buckets.clone(),
+            map: self.map,
+        }
+    }
+}

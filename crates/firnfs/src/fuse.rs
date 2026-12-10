@@ -7,14 +7,15 @@ use crate::handles::Key;
 use firn_core::model::{Edit, Error, Ino, Meta, Vol, BLOCK, NAME_MAX, ROOT};
 use firn_core::store::StoreError;
 use firn_core::tree::Body;
+use firn_fuse::abi::ROOT_ID;
 use firn_fuse::abi::{
     AttrOut, EntryOut, InHeader, IoctlOut, OpenOut, SetattrIn, StatfsOut, WriteOut, FATTR_GID,
     FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE,
 };
-use firn_fuse::{forgets, Errno, Op, Out, Serve};
+use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Seconds the kernel may cache an entry or its attributes. Inside a
 /// volume this process is the only writer, so any length is safe.
@@ -32,6 +33,7 @@ pub struct Mount {
     /// stable under concurrent changes.
     listings: Mutex<HashMap<u64, Arc<[Listed]>>>,
     next_handle: AtomicU64,
+    kernel: OnceLock<Kernel>,
 }
 
 fn checked(name: &[u8]) -> Result<&[u8], Errno> {
@@ -86,6 +88,7 @@ impl Mount {
             engine,
             listings: Mutex::default(),
             next_handle: AtomicU64::new(1),
+            kernel: OnceLock::new(),
         }
     }
 
@@ -99,14 +102,13 @@ impl Mount {
         self.engine.handles().key(id).ok_or(libc::ESTALE)
     }
 
-    /// The reply that names `key`, with one more lookup held on it. Names
-    /// in the top directory are not cached: volumes come and go without
-    /// the kernel being told.
-    fn entry(&self, state: &State, key: Key, cached: bool) -> Result<EntryOut, Errno> {
+    /// The reply that names `key`, with one more lookup held on it, good
+    /// for `ttl` seconds.
+    fn entry(&self, state: &State, key: Key, ttl: u64) -> Result<EntryOut, Errno> {
         let attr = attr_of(state, key)?;
         Ok(EntryOut {
             nodeid: self.engine.handles().remember(key),
-            entry_valid: if cached { TTL } else { 0 },
+            entry_valid: ttl,
             attr_valid: TTL,
             attr,
             ..Default::default()
@@ -118,8 +120,8 @@ impl Mount {
             Key::Top => {
                 let state = self.engine.view();
                 let vol = vol_named(name).ok_or(libc::ENOENT)?;
-                let key = state.key(vol, ROOT).ok_or(libc::ENOENT)?;
-                return self.entry(&state, key, false);
+                let key = self.engine.key(&state, vol, ROOT).ok_or(libc::ENOENT)?;
+                return self.entry(&state, key, TTL);
             }
             Key::Node { vol, ino } => (vol, ino),
         };
@@ -136,9 +138,19 @@ impl Mount {
             }
             Err(e) => return Err(errno(e)),
         };
-        let key = state.key(vol, found).ok_or(libc::ENOENT)?;
-        if !self.engine.handles().breaking(header.pid, key) {
-            return self.entry(&state, key, true);
+        let key = self.engine.key(&state, vol, found).ok_or(libc::ENOENT)?;
+        let pending = self.engine.handles().breaking(header.pid);
+        if pending != Some(key) {
+            // A walk ends at the first thing that is neither a directory
+            // nor a symlink. If that is not the file the caller was
+            // turned away from, that file needs nothing.
+            let last = (state.node(vol, found)).is_some_and(|node| {
+                file_type(node) != libc::S_IFDIR && file_type(node) != libc::S_IFLNK
+            });
+            if pending.is_some() && last {
+                self.engine.handles().broke(header.pid, false);
+            }
+            return self.entry(&state, key, TTL);
         }
         // A change to this file was just turned away because another
         // volume owns it. The caller has come back by name, so the volume
@@ -153,8 +165,8 @@ impl Mount {
         if !refused {
             own.map_err(errno)?;
         }
-        let key = state.key(vol, found).ok_or(libc::ENOENT)?;
-        self.entry(&state, key, true)
+        let key = self.engine.key(&state, vol, found).ok_or(libc::ENOENT)?;
+        self.entry(&state, key, TTL)
     }
 
     /// `Ok` if a file named `key` may change. A file a sealed volume owns
@@ -202,7 +214,7 @@ impl Mount {
             self.engine.reap_if_unreferenced(&mut state, vol, ino);
             return Err(errno(e));
         }
-        self.entry(&state, Key::Node { vol, ino }, true)
+        self.entry(&state, Key::Node { vol, ino }, TTL)
     }
 
     fn remove(&self, parent: u64, name: &[u8], dir: bool) -> Result<(), Errno> {
@@ -398,6 +410,13 @@ impl Mount {
             }
         };
         self.engine.fsync().map_err(errno)?;
+        if cmd == control::DROP {
+            // The kernel still has the volume's name and all it looked up
+            // below it. A failure here leaves those to go stale by
+            // themselves: nothing behind them answers any more.
+            let name = vol.to_string();
+            let _ = (self.kernel.get()).map(|kernel| kernel.forget_name(ROOT_ID, name.as_bytes()));
+        }
         out.put(&IoctlOut::default())?;
         match made {
             Some(made) => {
@@ -410,6 +429,10 @@ impl Mount {
 }
 
 impl Serve for Mount {
+    fn attach(&self, kernel: Kernel) {
+        let _ = self.kernel.set(kernel);
+    }
+
     fn serve(&self, header: &InHeader, op: Op<'_>, out: &mut Out<'_>) -> Result<(), Errno> {
         let id = header.nodeid;
         let regular = |mode: u32, umask: u32| libc::S_IFREG | mode & !umask & PERM_MASK;
@@ -450,6 +473,10 @@ impl Serve for Mount {
                 name,
                 newname,
             } => self.rename(id, name, args.newdir, newname, args.flags),
+            // Without sharing no open needs an answer. The kernel stops
+            // sending open and release once open is refused this way, and
+            // keeps its page cache across opens.
+            Op::Open(_) if !self.engine.shared() => Err(libc::ENOSYS),
             Op::Open(args) => {
                 let reads = args.flags as i32 & libc::O_ACCMODE == libc::O_RDONLY;
                 if !reads || args.flags as i32 & libc::O_TRUNC != 0 {

@@ -115,14 +115,14 @@ impl Handles {
         libc::ESTALE
     }
 
-    /// Whether `thread` looks `key` up because a change to it was just
-    /// answered with `ESTALE`.
-    pub fn breaking(&self, thread: u32, key: Key) -> bool {
-        self.breaks.get(&thread).is_some_and(|b| b.key == key)
+    /// The file `thread` was last turned away from, if it has not come
+    /// back for it yet.
+    pub fn breaking(&self, thread: u32) -> Option<Key> {
+        self.breaks.get(&thread).map(|b| b.key)
     }
 
     /// Ends the break `thread` asked for. `refused` when the volume it
-    /// looked in cannot change.
+    /// looked in cannot change: the retry is then told so.
     pub fn broke(&mut self, thread: u32, refused: bool) {
         match self.breaks.get_mut(&thread) {
             Some(b) if refused => b.refused = true,

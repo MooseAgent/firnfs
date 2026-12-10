@@ -63,6 +63,8 @@ pub const CACHE_SYMLINKS: u64 = 1 << 23;
 pub const INIT_EXT: u64 = 1 << 30;
 pub const OVER_IO_URING: u64 = 1 << 41;
 
+pub const NOTIFY_INVAL_ENTRY: i32 = 3;
+
 pub const FATTR_MODE: u32 = 1 << 0;
 pub const FATTR_UID: u32 = 1 << 1;
 pub const FATTR_GID: u32 = 1 << 2;
@@ -172,6 +174,12 @@ pod!(CreateIn (16) {
     mode: u32,
     umask: u32,
     open_flags: u32,
+});
+
+pod!(NotifyInvalEntryOut (16) {
+    parent: u64,
+    namelen: u32,
+    flags: u32,
 });
 
 pod!(OpenIn (8) {

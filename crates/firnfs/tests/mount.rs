@@ -36,6 +36,8 @@ const MOUNT_OPTIONS: Option<&str> = option_env!("FIRNFS_MOUNT_OPTIONS");
 struct Bench {
     root: PathBuf,
     server: Option<Child>,
+    /// Further `firnfs mount` options.
+    options: &'static [&'static str],
 }
 
 impl Bench {
@@ -53,7 +55,11 @@ impl Bench {
             .arg("64M")
             .status();
         assert!(mkfs.unwrap().success());
-        Some(Bench { root, server: None })
+        Some(Bench {
+            root,
+            server: None,
+            options: &[],
+        })
     }
 
     /// Where the filesystem is mounted: the directory of its volumes.
@@ -102,7 +108,8 @@ impl Bench {
             .arg("mount")
             .arg(self.root.join("img"))
             .arg(self.top())
-            .args(MOUNT_OPTIONS.unwrap_or_default().split_whitespace());
+            .args(MOUNT_OPTIONS.unwrap_or_default().split_whitespace())
+            .args(self.options);
         self.server = Some(server.spawn().unwrap());
         let device = fs::metadata(&self.root).unwrap().dev();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -260,9 +267,20 @@ fn space_comes_back_after_overwrites() {
 /// was through all of it.
 #[test]
 fn forks_agree_with_plain_copies() {
-    let Some(mut bench) = Bench::new("forks") else {
+    forks_agree("forks", &[]);
+}
+
+/// The same with every volume's files its own to the kernel.
+#[test]
+fn unshared_forks_agree_with_plain_copies() {
+    forks_agree("unshared", &["--unshared"]);
+}
+
+fn forks_agree(name: &str, options: &'static [&'static str]) {
+    let Some(mut bench) = Bench::new(name) else {
         return;
     };
+    bench.options = options;
     bench.mount();
     let plain = |vol: u64| bench.reference().join(vol.to_string());
     fs::create_dir(plain(1)).unwrap();

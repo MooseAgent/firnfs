@@ -35,6 +35,9 @@ probe  measures the device that holds <image> and prints values for
        the tuning options; it writes a scratch file beside the image
        and removes it
 
+--unshared          forks do not share cached pages, and opening a file
+                    costs no round trip; for a filesystem that is not
+                    forked
 --relaxed           fsync returns at once; a crash may lose one commit
                     interval of acknowledged work, never its ordering
 --writeback-cache   let the kernel batch small writes; faster for many
@@ -136,11 +139,13 @@ fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
 fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failure> {
     let mut tuning = Tuning::default();
     let mut durability = Durability::Strict;
+    let mut shared = true;
     let mut transport = firn_fuse::Options::default();
     let mut options = options.iter();
     while let Some(option) = options.next() {
         match *option {
             "--relaxed" => durability = Durability::Relaxed,
+            "--unshared" => shared = false,
             "--writeback-cache" => transport.writeback_cache = true,
             "--io-uring" => transport.require_io_uring = true,
             "--commit-ms" => {
@@ -151,7 +156,7 @@ fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failur
             _ => return Err(USAGE.into()),
         }
     }
-    let engine = Engine::open(FileDisk::open(image)?, durability, tuning)
+    let engine = Engine::open(FileDisk::open(image)?, durability, shared, tuning)
         .map_err(|e| format!("recover: {e:?}"))?;
     // Root may serve other users and let files be devices or setuid,
     // which a container's root filesystem needs. `fusermount3` grants

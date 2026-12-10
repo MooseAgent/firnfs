@@ -31,6 +31,9 @@ pub struct Engine {
     /// `state` is taken only for the short steps between flushes.
     committing: Mutex<()>,
     durability: Durability,
+    /// Whether a file no fork has changed is one inode to the kernel in
+    /// all of them. See `Engine::key`.
+    shared: bool,
 }
 
 pub struct State {
@@ -68,6 +71,7 @@ impl Engine {
     pub fn open(
         disk: FileDisk,
         durability: Durability,
+        shared: bool,
         tuning: Tuning,
     ) -> Result<Arc<Engine>, StoreError> {
         let mut store = Store::recover(disk)?;
@@ -102,6 +106,7 @@ impl Engine {
             handles: Mutex::default(),
             committing: Mutex::default(),
             durability,
+            shared,
         });
         engine.spawn_committer(tuning.commit_every);
         Ok(engine)
@@ -119,6 +124,22 @@ impl Engine {
         self.state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn shared(&self) -> bool {
+        self.shared
+    }
+
+    /// What the kernel is to call node `ino` of `vol`: for a file, its
+    /// owner and inode, so that forks share what none of them changed.
+    /// Without sharing, and for a directory, the volume and inode.
+    pub fn key(&self, state: &State, vol: Vol, ino: Ino) -> Option<Key> {
+        let node = state.node(vol, ino)?;
+        let vol = match node.body {
+            Body::File(_) if self.shared => node.owner,
+            _ => vol,
+        };
+        Some(Key::Node { vol, ino })
     }
 
     /// The caller holds `state`, either way.
@@ -210,16 +231,6 @@ impl State {
 
     pub fn node(&self, vol: Vol, ino: Ino) -> Option<&Node> {
         self.volume(vol)?.fs.nodes().get(ino)
-    }
-
-    /// What the kernel is to call node `ino` of `vol`.
-    pub fn key(&self, vol: Vol, ino: Ino) -> Option<Key> {
-        let node = self.node(vol, ino)?;
-        let vol = match node.body {
-            Body::Dir(_) => vol,
-            Body::File(_) => node.owner,
-        };
-        Some(Key::Node { vol, ino })
     }
 
     /// A full device may be mostly garbage, so checkpoint once before giving

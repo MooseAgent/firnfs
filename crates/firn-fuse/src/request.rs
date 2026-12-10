@@ -44,6 +44,12 @@ pub enum Op<'a> {
         name: &'a [u8],
         newname: &'a [u8],
     },
+    /// One more name, under the directory the request is for, for the
+    /// node `target`.
+    Link {
+        target: u64,
+        name: &'a [u8],
+    },
     Open(OpenIn),
     Release,
     Read(ReadIn),
@@ -102,6 +108,7 @@ pub fn fixed_len(opcode: u32) -> usize {
         RENAME => size_of::<RenameIn>(),
         RENAME2 => size_of::<Rename2In>(),
         READ | WRITE | READDIR => size_of::<ReadIn>(),
+        LINK => size_of::<LinkIn>(),
         OPEN | OPENDIR => size_of::<OpenIn>(),
         RELEASE | RELEASEDIR => size_of::<ReleaseIn>(),
         IOCTL => size_of::<IoctlIn>(),
@@ -165,6 +172,10 @@ pub fn decode<'a>(opcode: u32, fixed: &[u8], rest: &'a [u8]) -> Option<Op<'a>> {
                 newname: self::name(rest)?.0,
             }
         }
+        LINK => Op::Link {
+            target: read::<LinkIn>(fixed)?.oldnodeid,
+            name: name(rest)?.0,
+        },
         OPEN => Op::Open(read(fixed)?),
         RELEASE => Op::Release,
         READ => Op::Read(read(fixed)?),

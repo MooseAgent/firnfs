@@ -62,6 +62,11 @@ impl Handles {
         self.ids.contains_key(&key)
     }
 
+    /// The id the kernel knows `key` by, if it knows it.
+    pub fn id(&self, key: Key) -> Option<u64> {
+        self.ids.get(&key).copied()
+    }
+
     /// The id for `key`, with one more lookup held on it.
     pub fn remember(&mut self, key: Key) -> u64 {
         let id = *self.ids.entry(key).or_insert_with(|| {

@@ -38,6 +38,7 @@ pub const MKDIR: u32 = 9;
 pub const UNLINK: u32 = 10;
 pub const RMDIR: u32 = 11;
 pub const RENAME: u32 = 12;
+pub const LINK: u32 = 13;
 pub const OPEN: u32 = 14;
 pub const READ: u32 = 15;
 pub const WRITE: u32 = 16;
@@ -180,6 +181,10 @@ pod!(NotifyInvalEntryOut (16) {
     parent: u64,
     namelen: u32,
     flags: u32,
+});
+
+pod!(LinkIn (8) {
+    oldnodeid: u64,
 });
 
 pod!(OpenIn (8) {

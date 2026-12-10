@@ -1,6 +1,6 @@
 //! FUSE requests in, core operations out.
 
-use crate::attr::{attr, errno, file_type, nanos, now, top_attr, PERM_MASK, TOP_INO};
+use crate::attr::{attr, errno, file_type, nanos, now, top_attr, PERM_MASK, SPECIAL, TOP_INO};
 use crate::control;
 use crate::engine::{link, Engine, State};
 use crate::handles::Key;
@@ -15,7 +15,9 @@ use firn_fuse::abi::{
 use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 
 /// Seconds the kernel may cache an entry or its attributes. Inside a
 /// volume this process is the only writer, so any length is safe.
@@ -33,7 +35,10 @@ pub struct Mount {
     /// stable under concurrent changes.
     listings: Mutex<HashMap<u64, Arc<[Listed]>>>,
     next_handle: AtomicU64,
-    kernel: OnceLock<Kernel>,
+    /// Names the kernel is to forget, as directory id and name. Sent
+    /// from a thread of its own: the kernel may make the sender wait for
+    /// the very request that found the name stale.
+    stale: OnceLock<Mutex<Sender<(u64, Vec<u8>)>>>,
 }
 
 fn checked(name: &[u8]) -> Result<&[u8], Errno> {
@@ -88,7 +93,7 @@ impl Mount {
             engine,
             listings: Mutex::default(),
             next_handle: AtomicU64::new(1),
-            kernel: OnceLock::new(),
+            stale: OnceLock::new(),
         }
     }
 
@@ -165,8 +170,49 @@ impl Mount {
         if !refused {
             own.map_err(errno)?;
         }
+        self.renamed_key(&state, vol, found, pending, Some((dir, name)));
         let key = self.engine.key(&state, vol, found).ok_or(libc::ENOENT)?;
         self.entry(&state, key, TTL)
+    }
+
+    fn forget_name(&self, dir: u64, name: &[u8]) {
+        if let Some(stale) = self.stale.get() {
+            let stale = stale
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Nobody listens once the filesystem is unmounted.
+            let _ = stale.send((dir, name.to_vec()));
+        }
+    }
+
+    /// Call after an edit to file `ino` of `vol` that the kernel knew as
+    /// `before`. If the edit made the file the volume's own, the kernel
+    /// still holds the old inode under each of the file's names, and
+    /// would go on reading the shared file through them. Makes it look
+    /// them up again, all but `fresh`, which the caller's reply renews.
+    fn renamed_key(
+        &self,
+        state: &State,
+        vol: Vol,
+        ino: Ino,
+        before: Option<Key>,
+        fresh: Option<(Ino, &[u8])>,
+    ) {
+        if before.is_none() || self.engine.key(state, vol, ino) == before {
+            return;
+        }
+        let Some(node) = state.node(vol, ino) else {
+            return;
+        };
+        for link in &node.links {
+            if fresh == Some((link.dir, link.name.as_slice())) {
+                continue;
+            }
+            let dir = Key::Node { vol, ino: link.dir };
+            if let Some(dir) = self.engine.handles().id(dir) {
+                self.forget_name(dir, &link.name);
+            }
+        }
     }
 
     /// `Ok` if a file named `key` may change. A file a sealed volume owns
@@ -230,8 +276,10 @@ impl Mount {
             (false, true) => return Err(libc::EISDIR),
             _ => {}
         }
+        let before = self.engine.key(&state, vol, child);
         let at = link(parent, name);
         state.edit(vol, Edit::Unlink { at }).map_err(errno)?;
+        self.renamed_key(&state, vol, child, before, None);
         self.engine.reap_if_unreferenced(&mut state, vol, child);
         Ok(())
     }
@@ -254,16 +302,48 @@ impl Mount {
             return Err(libc::EXDEV);
         }
         let mut state = self.engine.lock();
+        let moved = state.store().lookup(vol, parent, name).map_err(errno)?;
         let replaced = state.store().lookup(vol, newparent, newname).ok();
         if flags & libc::RENAME_NOREPLACE != 0 && replaced.is_some() {
             return Err(libc::EEXIST);
         }
+        let key = |state: &State, ino| self.engine.key(state, vol, ino);
+        let before = (
+            key(&state, moved),
+            replaced.and_then(|ino| key(&state, ino)),
+        );
         let (from, to) = (link(parent, name), link(newparent, newname));
         state.edit(vol, Edit::Rename { from, to }).map_err(errno)?;
+        self.renamed_key(&state, vol, moved, before.0, None);
         if let Some(replaced) = replaced {
+            self.renamed_key(&state, vol, replaced, before.1, None);
             self.engine.reap_if_unreferenced(&mut state, vol, replaced);
         }
         Ok(())
+    }
+
+    /// One more name for a file. The request names the file by an id
+    /// that may be shared between forks, and the directory says which
+    /// fork is meant.
+    fn link(&self, header: &InHeader, target: u64, name: &[u8]) -> Result<EntryOut, Errno> {
+        let (vol, parent) = within(self.key(header.nodeid)?)?;
+        let name = checked(name)?;
+        let (_, ino) = within(self.key(target)?)?;
+        let mut state = self.engine.lock();
+        let before = self.engine.key(&state, vol, ino);
+        if before != Some(self.key(target)?) {
+            return Err(libc::EXDEV);
+        }
+        let at = link(parent, name);
+        state
+            .edit(vol, Edit::Link { ino, at })
+            .map_err(|e| match e {
+                StoreError::Fs(Error::IsDir) => libc::EPERM,
+                e => errno(e),
+            })?;
+        self.renamed_key(&state, vol, ino, before, Some((parent, name)));
+        let key = self.engine.key(&state, vol, ino).ok_or(libc::ENOENT)?;
+        self.entry(&state, key, TTL)
     }
 
     fn setattr(&self, header: &InHeader, set: &SetattrIn) -> Result<AttrOut, Errno> {
@@ -412,10 +492,8 @@ impl Mount {
         self.engine.fsync().map_err(errno)?;
         if cmd == control::DROP {
             // The kernel still has the volume's name and all it looked up
-            // below it. A failure here leaves those to go stale by
-            // themselves: nothing behind them answers any more.
-            let name = vol.to_string();
-            let _ = (self.kernel.get()).map(|kernel| kernel.forget_name(ROOT_ID, name.as_bytes()));
+            // below it. Nothing behind them answers any more.
+            self.forget_name(ROOT_ID, vol.to_string().as_bytes());
         }
         out.put(&IoctlOut::default())?;
         match made {
@@ -430,7 +508,15 @@ impl Mount {
 
 impl Serve for Mount {
     fn attach(&self, kernel: Kernel) {
-        let _ = self.kernel.set(kernel);
+        let (stale, names) = channel::<(u64, Vec<u8>)>();
+        if self.stale.set(Mutex::new(stale)).is_ok() {
+            thread::spawn(move || {
+                for (dir, name) in names {
+                    // A failure leaves the name to go stale by itself.
+                    let _ = kernel.forget_name(dir, &name);
+                }
+            });
+        }
     }
 
     fn serve(&self, header: &InHeader, op: Op<'_>, out: &mut Out<'_>) -> Result<(), Errno> {
@@ -457,10 +543,13 @@ impl Serve for Mount {
                 out.put(&self.create(header, name, false, libc::S_IFLNK | 0o777, target)?)
             }
             Op::Mknod { args, name } => {
-                if args.mode & libc::S_IFMT != libc::S_IFREG {
-                    return Err(libc::EPERM);
-                }
-                out.put(&self.create(header, name, false, regular(args.mode, args.umask), &[])?)
+                let kind = args.mode & libc::S_IFMT;
+                let mode = match kind {
+                    libc::S_IFREG => regular(args.mode, args.umask),
+                    _ if SPECIAL.contains(&kind) => kind | args.mode & !args.umask & PERM_MASK,
+                    _ => return Err(libc::EPERM),
+                };
+                out.put(&self.create(header, name, false, mode, &[])?)
             }
             Op::Mkdir { args, name } => {
                 let mode = libc::S_IFDIR | args.mode & !args.umask & PERM_MASK;
@@ -476,6 +565,7 @@ impl Serve for Mount {
             // Without sharing no open needs an answer. The kernel stops
             // sending open and release once open is refused this way, and
             // keeps its page cache across opens.
+            Op::Link { target, name } => out.put(&self.link(header, target, name)?),
             Op::Open(_) if !self.engine.shared() => Err(libc::ENOSYS),
             Op::Open(args) => {
                 let reads = args.flags as i32 & libc::O_ACCMODE == libc::O_RDONLY;

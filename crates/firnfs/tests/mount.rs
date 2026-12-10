@@ -160,7 +160,8 @@ fn step(rng: &mut Rng, root: &Path) -> String {
     let (a, b) = (path(), path());
     let bytes: Vec<u8> = (0..rng.below(5000)).map(|_| rng.next() as u8).collect();
     let offset = rng.below(8000);
-    let outcome = match rng.below(9) {
+    let outcome = match rng.below(10) {
+        9 => fs::hard_link(&a, &b),
         0 => fs::create_dir(&a),
         1 => File::create(&a).and_then(|mut file| file.write_all(&bytes)),
         2 => File::options()
@@ -192,13 +193,19 @@ fn snapshot(root: &Path) -> Vec<(PathBuf, String)> {
             let content = if meta.is_symlink() {
                 format!("-> {:?}", fs::read_link(&path).unwrap())
             } else if meta.is_dir() {
-                "dir".to_string()
+                // Link counts of directories are not compared.
+                out.push((
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    format!("{:o} dir", meta.mode()),
+                ));
+                walk(root, &path, out);
+                continue;
             } else {
                 format!("{:?}", fs::read(&path).unwrap())
             };
             out.push((
                 path.strip_prefix(root).unwrap().to_path_buf(),
-                format!("{:o} {content}", meta.mode()),
+                format!("{:o} {} {content}", meta.mode(), meta.nlink()),
             ));
             if meta.is_dir() {
                 walk(root, &path, out);
@@ -414,5 +421,45 @@ fn a_sealed_volume_refuses_every_change() {
     assert!(
         bench.control("drop", 0).is_err(),
         "dropped the empty volume"
+    );
+}
+
+/// Two names of one file stay one file in a fork: a write through either
+/// shows through the other, though the kernel first knew both as the
+/// parent's shared inode.
+#[test]
+fn hard_links_in_a_fork_stay_one_file() {
+    let Some(mut bench) = Bench::new("links") else {
+        return;
+    };
+    bench.mount();
+    let (one, two) = (bench.mnt().join("one"), bench.mnt().join("two"));
+    fs::write(&one, b"base").unwrap();
+    fs::hard_link(&one, &two).unwrap();
+    assert_eq!(fs::metadata(&one).unwrap().nlink(), 2);
+    bench.seal(1);
+    let fork = bench.fork(1);
+    let (one, two) = (bench.vol(fork).join("one"), bench.vol(fork).join("two"));
+    assert_eq!(fs::read(&two).unwrap(), b"base");
+    assert_eq!(fs::read(&one).unwrap(), b"base");
+    fs::write(&one, b"changed").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read(&two).unwrap() != b"changed" {
+        assert!(
+            Instant::now() < deadline,
+            "the other name kept the old file"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    fs::remove_file(&one).unwrap();
+    assert_eq!(fs::metadata(&two).unwrap().nlink(), 1);
+    assert_eq!(fs::read(bench.mnt().join("two")).unwrap(), b"base");
+
+    let pipe = bench.vol(fork).join("pipe");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    assert_eq!(
+        fs::metadata(&pipe).unwrap().mode() & libc::S_IFMT,
+        libc::S_IFIFO
     );
 }

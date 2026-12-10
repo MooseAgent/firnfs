@@ -21,11 +21,17 @@ pub fn nanos(secs: u64, nsec: u32) -> u64 {
     secs.saturating_mul(NANOS).saturating_add(nsec as u64)
 }
 
+/// What a file can be besides a regular one. Each is a file to the core,
+/// told apart by its mode. Devices are missing: a node has no device
+/// number to give them.
+pub const SPECIAL: [u32; 3] = [libc::S_IFLNK, libc::S_IFIFO, libc::S_IFSOCK];
+
 /// The `S_IFMT` bits of a node.
 pub fn file_type(node: &Node) -> u32 {
+    let kind = node.meta.mode & libc::S_IFMT;
     match node.body {
         Body::Dir(_) => libc::S_IFDIR,
-        Body::File(_) if node.meta.mode & libc::S_IFMT == libc::S_IFLNK => libc::S_IFLNK,
+        Body::File(_) if SPECIAL.contains(&kind) => kind,
         Body::File(_) => libc::S_IFREG,
     }
 }

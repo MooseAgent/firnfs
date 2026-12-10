@@ -35,11 +35,11 @@ impl<'a> View for Frame<&'a [u8]> {
     }
 }
 
-pub const FIXED: usize = 73;
+pub const FIXED: usize = 65;
 
 pub open spec fn fixed(f: SpecFrame) -> Seq<u8> {
-    seq![f.tag] + le64(f.vol) + le64(f.a) + le64(f.b) + le64(f.meta.mode as u64) + le64(f.meta.uid as u64) + le64(
-        f.meta.gid as u64,
+    seq![f.tag] + le64(f.vol) + le64(f.a) + le64(f.b) + le64(pair(f.meta.mode, f.meta.rdev)) + le64(
+        pair(f.meta.uid, f.meta.gid),
     ) + le64(f.meta.mtime) + le64(f.s.len() as u64) + le64(f.t.len() as u64)
 }
 
@@ -56,11 +56,11 @@ pub open spec fn dec_frame(b: Seq<u8>) -> Option<(SpecFrame, int)> {
     if b.len() < FIXED {
         None
     } else {
-        let (mode, uid, gid) = (u64_at(b, 25), u64_at(b, 33), u64_at(b, 41));
-        let s_len = u64_at(b, 57) as int;
-        let t_len = u64_at(b, 65) as int;
+        let (kind, ids) = (u64_at(b, 25), u64_at(b, 33));
+        let s_len = u64_at(b, 49) as int;
+        let t_len = u64_at(b, 57) as int;
         let end = FIXED + s_len + t_len;
-        if end > b.len() || mode > u32::MAX || uid > u32::MAX || gid > u32::MAX {
+        if end > b.len() {
             None
         } else {
             Some(
@@ -71,10 +71,11 @@ pub open spec fn dec_frame(b: Seq<u8>) -> Option<(SpecFrame, int)> {
                         a: u64_at(b, 9),
                         b: u64_at(b, 17),
                         meta: Meta {
-                            mode: mode as u32,
-                            uid: uid as u32,
-                            gid: gid as u32,
-                            mtime: u64_at(b, 49),
+                            mode: lo(kind),
+                            rdev: hi(kind),
+                            uid: lo(ids),
+                            gid: hi(ids),
+                            mtime: u64_at(b, 41),
                         },
                         s: b.subrange(FIXED as int, FIXED + s_len),
                         t: b.subrange(FIXED + s_len, end),
@@ -94,16 +95,16 @@ pub proof fn dec_inverts_enc(f: SpecFrame, rest: Seq<u8>)
         enc_frame(f).len() == FIXED + f.s.len() + f.t.len(),
 {
     le_inverts();
+    pair_inverts();
     let b = enc_frame(f) + rest;
     assert(b.subrange(1, 9) =~= le64(f.vol));
     assert(b.subrange(9, 17) =~= le64(f.a));
     assert(b.subrange(17, 25) =~= le64(f.b));
-    assert(b.subrange(25, 33) =~= le64(f.meta.mode as u64));
-    assert(b.subrange(33, 41) =~= le64(f.meta.uid as u64));
-    assert(b.subrange(41, 49) =~= le64(f.meta.gid as u64));
-    assert(b.subrange(49, 57) =~= le64(f.meta.mtime));
-    assert(b.subrange(57, 65) =~= le64(f.s.len() as u64));
-    assert(b.subrange(65, 73) =~= le64(f.t.len() as u64));
+    assert(b.subrange(25, 33) =~= le64(pair(f.meta.mode, f.meta.rdev)));
+    assert(b.subrange(33, 41) =~= le64(pair(f.meta.uid, f.meta.gid)));
+    assert(b.subrange(41, 49) =~= le64(f.meta.mtime));
+    assert(b.subrange(49, 57) =~= le64(f.s.len() as u64));
+    assert(b.subrange(57, 65) =~= le64(f.t.len() as u64));
     assert(b.subrange(FIXED as int, FIXED + f.s.len()) =~= f.s);
     assert(b.subrange(FIXED + f.s.len(), FIXED + f.s.len() + f.t.len()) =~= f.t);
 }
@@ -125,7 +126,6 @@ pub proof fn dec_ignores_rest(b: Seq<u8>, rest: Seq<u8>)
     assert(c.subrange(41, 49) =~= b.subrange(41, 49));
     assert(c.subrange(49, 57) =~= b.subrange(49, 57));
     assert(c.subrange(57, 65) =~= b.subrange(57, 65));
-    assert(c.subrange(65, 73) =~= b.subrange(65, 73));
     assert(c.subrange(FIXED as int, FIXED + f.s.len()) =~= f.s);
     assert(c.subrange(FIXED + f.s.len(), end) =~= f.t);
 }
@@ -138,9 +138,8 @@ pub fn put_frame(out: &mut Vec<u8>, f: &Frame<&[u8]>)
     put_u64(out, f.vol);
     put_u64(out, f.a);
     put_u64(out, f.b);
-    put_u64(out, f.meta.mode as u64);
-    put_u64(out, f.meta.uid as u64);
-    put_u64(out, f.meta.gid as u64);
+    put_u64(out, paired(f.meta.mode, f.meta.rdev));
+    put_u64(out, paired(f.meta.uid, f.meta.gid));
     put_u64(out, f.meta.mtime);
     put_u64(out, f.s.len() as u64);
     put_u64(out, f.t.len() as u64);
@@ -164,14 +163,12 @@ pub fn get_frame(buf: &[u8], pos: usize) -> (got: Option<(Frame<Vec<u8>>, usize)
     if left < FIXED {
         return None;
     }
-    let (mode, uid, gid) = (get_u64(buf, pos, 25), get_u64(buf, pos, 33), get_u64(buf, pos, 41));
-    let s_len = get_u64(buf, pos, 57);
-    let t_len = get_u64(buf, pos, 65);
+    let (mode, rdev) = halves(get_u64(buf, pos, 25));
+    let (uid, gid) = halves(get_u64(buf, pos, 33));
+    let s_len = get_u64(buf, pos, 49);
+    let t_len = get_u64(buf, pos, 57);
     let room = (left - FIXED) as u64;
     if s_len > room || t_len > room - s_len {
-        return None;
-    }
-    if mode > u32::MAX as u64 || uid > u32::MAX as u64 || gid > u32::MAX as u64 {
         return None;
     }
     let s_at = pos + FIXED;
@@ -185,12 +182,7 @@ pub fn get_frame(buf: &[u8], pos: usize) -> (got: Option<(Frame<Vec<u8>>, usize)
         vol: get_u64(buf, pos, 1),
         a: get_u64(buf, pos, 9),
         b: get_u64(buf, pos, 17),
-        meta: Meta {
-            mode: mode as u32,
-            uid: uid as u32,
-            gid: gid as u32,
-            mtime: get_u64(buf, pos, 49),
-        },
+        meta: Meta { mode, rdev, uid, gid, mtime: get_u64(buf, pos, 41) },
         s: slice_to_vec(slice_subrange(buf, s_at, t_at)),
         t: slice_to_vec(slice_subrange(buf, t_at, next)),
     };

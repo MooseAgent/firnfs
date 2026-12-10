@@ -118,7 +118,7 @@ impl Fs {
         nodes.put(
             ROOT,
             Node {
-                meta: Meta { mode: 0o40755, uid: 0, gid: 0, mtime: 0 },
+                meta: Meta { mode: 0o40755, rdev: 0, uid: 0, gid: 0, mtime: 0 },
                 links: Vec::new(),
                 body: Body::Dir(Names::new()),
                 xattrs: Xattrs::new(),

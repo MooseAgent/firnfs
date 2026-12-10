@@ -19,6 +19,43 @@ pub proof fn le_inverts()
     lemma_auto_spec_u64_to_from_le_bytes();
 }
 
+/// Two 32-bit values in one 64-bit word, `lo` in the low half.
+pub open spec fn pair(lo: u32, hi: u32) -> u64 {
+    lo as u64 | (hi as u64) << 32
+}
+
+pub open spec fn lo(x: u64) -> u32 {
+    (x & 0xffff_ffff) as u32
+}
+
+pub open spec fn hi(x: u64) -> u32 {
+    (x >> 32) as u32
+}
+
+pub proof fn pair_inverts()
+    ensures
+        forall|a: u32, b: u32| lo(#[trigger] pair(a, b)) == a && hi(pair(a, b)) == b,
+{
+    assert forall|a: u32, b: u32| lo(#[trigger] pair(a, b)) == a && hi(pair(a, b)) == b by {
+        assert(((a as u64 | (b as u64) << 32) & 0xffff_ffff) as u32 == a && ((a as u64 | (b as u64) << 32) >> 32) as u32
+            == b) by (bit_vector);
+    }
+}
+
+pub fn paired(a: u32, b: u32) -> (x: u64)
+    ensures
+        x == pair(a, b),
+{
+    a as u64 | (b as u64) << 32
+}
+
+pub fn halves(x: u64) -> (ab: (u32, u32))
+    ensures
+        ab == (lo(x), hi(x)),
+{
+    ((x & 0xffff_ffff) as u32, (x >> 32) as u32)
+}
+
 pub fn put_u64(out: &mut Vec<u8>, x: u64)
     ensures
         final(out)@ == old(out)@ + le64(x),

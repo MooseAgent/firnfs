@@ -122,6 +122,7 @@ fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let meta = Meta {
         mode: libc::S_IFDIR | 0o755,
+        rdev: 0,
         uid,
         gid,
         mtime: attr::now(),

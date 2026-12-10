@@ -23,6 +23,8 @@ pub const XATTR_MAX: usize = 0x1_0000;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Meta {
     pub mode: u32,
+    /// The device a device node stands for. Zero for anything else.
+    pub rdev: u32,
     pub uid: u32,
     pub gid: u32,
     pub mtime: u64,
@@ -127,7 +129,7 @@ pub open spec fn wf(t: Tree) -> bool {
 }
 
 pub open spec fn root_meta() -> Meta {
-    Meta { mode: 0o40755, uid: 0, gid: 0, mtime: 0 }
+    Meta { mode: 0o40755, rdev: 0, uid: 0, gid: 0, mtime: 0 }
 }
 
 /// A tree with nothing but its root.

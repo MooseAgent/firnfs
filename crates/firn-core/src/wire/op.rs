@@ -40,7 +40,7 @@ pub const SET_XATTR: u8 = 13;
 pub const DROP_XATTR: u8 = 14;
 
 pub open spec fn stamp(mtime: u64) -> Meta {
-    Meta { mode: 0, uid: 0, gid: 0, mtime }
+    Meta { mode: 0, rdev: 0, uid: 0, gid: 0, mtime }
 }
 
 pub open spec fn enc_extent(at: Extent) -> Seq<u8> {
@@ -211,7 +211,7 @@ pub proof fn dec_inverts_enc_op(op: SpecStoredOp, rest: Seq<u8>)
 }
 
 /// Encoded size of any `Write`.
-pub const WRITE_LEN: usize = 89;
+pub const WRITE_LEN: usize = 81;
 
 pub proof fn write_has_fixed_len(op: SpecStoredOp)
     requires
@@ -242,7 +242,7 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
         put_u64(&mut extent, data.addr);
         put_u64(&mut extent, data.len);
     }
-    let zero = Meta { mode: 0, uid: 0, gid: 0, mtime: 0 };
+    let zero = Meta { mode: 0, rdev: 0, uid: 0, gid: 0, mtime: 0 };
     let f = match op {
         Op::Fork { from, to } => Frame { tag: FORK, vol: *to, a: *from, b: 0, meta: zero, s: none, t: none },
         Op::Seal { vol } => Frame { tag: SEAL, vol: *vol, a: 0, b: 0, meta: zero, s: none, t: none },

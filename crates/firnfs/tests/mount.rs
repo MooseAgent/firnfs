@@ -750,3 +750,40 @@ fn changes_take_privileges_from_a_file() {
     bench.mount();
     assert_eq!(mode(&file), 0o755);
 }
+
+/// A device node keeps its number, in a fork and across a remount, and
+/// opens the device. Only root may make one.
+#[test]
+fn a_device_node_keeps_its_number() {
+    // SAFETY: no arguments, cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipped: not root");
+        return;
+    }
+    let Some(mut bench) = Bench::new("device") else {
+        return;
+    };
+    bench.mount();
+    let null = bench.mnt().join("null");
+    let number = libc::makedev(1, 3);
+    let path = c_str(null.as_os_str().as_bytes());
+    // SAFETY: the path ends in a zero byte.
+    assert_eq!(
+        unsafe { libc::mknod(path.as_ptr(), libc::S_IFCHR | 0o666, number) },
+        0
+    );
+    bench.seal(1);
+    let fork = bench.fork(1);
+    let check = |bench: &Bench| {
+        for node in [&null, &bench.vol(fork).join("null")] {
+            let meta = fs::metadata(node).unwrap();
+            assert_eq!(meta.mode() & libc::S_IFMT, libc::S_IFCHR);
+            assert_eq!(meta.rdev(), number);
+            assert_eq!(fs::read(node).unwrap(), b"");
+        }
+    };
+    check(&bench);
+    bench.unmount();
+    bench.mount();
+    check(&bench);
+}

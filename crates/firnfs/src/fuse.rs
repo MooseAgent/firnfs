@@ -253,7 +253,7 @@ impl Mount {
         header: &InHeader,
         name: &[u8],
         dir: bool,
-        mode: u32,
+        (mode, rdev): (u32, u32),
         content: &[u8],
     ) -> Result<EntryOut, Errno> {
         let (vol, parent) = within(self.key(header.nodeid)?)?;
@@ -262,6 +262,7 @@ impl Mount {
         let ino = state.alloc_ino();
         let meta = Meta {
             mode,
+            rdev,
             uid: header.uid,
             gid: header.gid,
             mtime: now(),
@@ -390,6 +391,7 @@ impl Mount {
                 (true, false) => nanos(set.mtime, set.mtimensec),
                 (false, _) => old.mtime,
             },
+            ..old
         };
         if meta != old {
             let set = Edit::SetMeta { ino, meta };
@@ -617,20 +619,22 @@ impl Serve for Mount {
                 out.bytes(&target.map_err(errno)?)
             }
             Op::Symlink { name, target } => {
-                out.put(&self.create(header, name, false, libc::S_IFLNK | 0o777, target)?)
+                out.put(&self.create(header, name, false, (libc::S_IFLNK | 0o777, 0), target)?)
             }
             Op::Mknod { args, name } => {
                 let kind = args.mode & libc::S_IFMT;
-                let mode = match kind {
-                    libc::S_IFREG => regular(args.mode, args.umask),
-                    _ if SPECIAL.contains(&kind) => kind | args.mode & !args.umask & PERM_MASK,
+                let special = kind | args.mode & !args.umask & PERM_MASK;
+                let node = match kind {
+                    libc::S_IFREG => (regular(args.mode, args.umask), 0),
+                    libc::S_IFCHR | libc::S_IFBLK => (special, args.rdev),
+                    _ if SPECIAL.contains(&kind) => (special, 0),
                     _ => return Err(libc::EPERM),
                 };
-                out.put(&self.create(header, name, false, mode, &[])?)
+                out.put(&self.create(header, name, false, node, &[])?)
             }
             Op::Mkdir { args, name } => {
                 let mode = libc::S_IFDIR | args.mode & !args.umask & PERM_MASK;
-                out.put(&self.create(header, name, true, mode, &[])?)
+                out.put(&self.create(header, name, true, (mode, 0), &[])?)
             }
             Op::Unlink { name } => self.remove(id, name, false),
             Op::Rmdir { name } => self.remove(id, name, true),
@@ -704,7 +708,13 @@ impl Serve for Mount {
             }
             Op::Ioctl { cmd, data, .. } => self.control(header, cmd, data, out),
             Op::Create { args, name } => {
-                out.put(&self.create(header, name, false, regular(args.mode, args.umask), &[])?)?;
+                out.put(&self.create(
+                    header,
+                    name,
+                    false,
+                    (regular(args.mode, args.umask), 0),
+                    &[],
+                )?)?;
                 out.put(&OpenOut {
                     open_flags: FOPEN_KEEP_CACHE,
                     ..Default::default()

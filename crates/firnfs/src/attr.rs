@@ -22,9 +22,14 @@ pub fn nanos(secs: u64, nsec: u32) -> u64 {
 }
 
 /// What a file can be besides a regular one. Each is a file to the core,
-/// told apart by its mode. Devices are missing: a node has no device
-/// number to give them.
-pub const SPECIAL: [u32; 3] = [libc::S_IFLNK, libc::S_IFIFO, libc::S_IFSOCK];
+/// told apart by its mode.
+pub const SPECIAL: [u32; 5] = [
+    libc::S_IFLNK,
+    libc::S_IFIFO,
+    libc::S_IFSOCK,
+    libc::S_IFCHR,
+    libc::S_IFBLK,
+];
 
 /// The `S_IFMT` bits of a node.
 pub fn file_type(node: &Node) -> u32 {
@@ -59,6 +64,7 @@ pub fn top_attr() -> Attr {
 pub fn attr(ino: Ino, node: &Node) -> Attr {
     let Meta {
         mode,
+        rdev,
         uid,
         gid,
         mtime,
@@ -84,7 +90,7 @@ pub fn attr(ino: Ino, node: &Node) -> Attr {
         nlink,
         uid,
         gid,
-        rdev: 0,
+        rdev,
         blksize: BLOCK as u32,
         flags: 0,
     }

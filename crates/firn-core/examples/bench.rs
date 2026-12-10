@@ -16,6 +16,7 @@ const IMAGE: u64 = 2 << 30;
 const VOL: Vol = 1;
 const META: Meta = Meta {
     mode: 0o100644,
+    rdev: 0,
     uid: 0,
     gid: 0,
     mtime: 0,

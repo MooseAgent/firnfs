@@ -311,6 +311,7 @@ fn edit(
     let key = name();
     let meta = Meta {
         mode: rng.next() as u32,
+        rdev: rng.next() as u32,
         uid: 1,
         gid: 2,
         mtime: rng.next(),

@@ -142,7 +142,8 @@ impl Node {
             eq ==> self.alike(other),
     {
         let meta = self.meta.mode == other.meta.mode && self.meta.uid == other.meta.uid
-            && self.meta.gid == other.meta.gid && self.meta.mtime == other.meta.mtime;
+            && self.meta.gid == other.meta.gid && self.meta.mtime == other.meta.mtime
+            && self.meta.rdev == other.meta.rdev;
         let link = all_held(&self.links, &other.links) && all_held(&other.links, &self.links);
         proof {
             entries(self.links@).to_set_ensures();

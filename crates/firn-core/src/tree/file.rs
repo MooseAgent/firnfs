@@ -544,3 +544,12 @@ impl File {
         &self.blocks
     }
 }
+
+impl Clone for File {
+    fn clone(&self) -> File {
+        File {
+            size: self.size,
+            blocks: self.blocks.clone(),
+        }
+    }
+}

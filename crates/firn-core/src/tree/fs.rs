@@ -1,6 +1,7 @@
 use super::file::File;
 use super::names::Names;
 use super::node::{copy, same, Body, Node};
+use super::nodes::Nodes;
 #[cfg(verus_keep_ghost)]
 use crate::disk::below;
 use crate::disk::{Disk, Extent};
@@ -14,15 +15,10 @@ use crate::model::{Error, Ino, Link, Meta, Op, BLOCK, FILE_MAX, NAME_MAX, ROOT};
 use crate::stored::StoredOp;
 #[cfg(verus_keep_ghost)]
 use crate::stored::{covered, resolve};
-use std::collections::BTreeMap;
 use vstd::prelude::*;
 use vstd::slice::slice_to_vec;
-#[cfg(verus_keep_ghost)]
-use vstd::std_specs::btree::btree_map_inv;
 
 verus! {
-
-broadcast use vstd::std_specs::btree::group_btree_axioms;
 
 /// `got` and `post` are what the model prescribes: the new tree on success,
 /// the same error and an unchanged tree on failure.
@@ -34,7 +30,7 @@ pub open spec fn refines(pre: Tree, post: Tree, got: Result<(), Error>, want: Re
 }
 
 pub struct Fs {
-    nodes: BTreeMap<Ino, Node>,
+    nodes: Nodes,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -104,7 +100,7 @@ impl Fs {
     }
 
     spec fn sound(&self) -> bool {
-        &&& btree_map_inv(&self.nodes)
+        &&& self.nodes.inv()
         &&& forall|ino: Ino| #[trigger] self.nodes@.contains_key(ino) ==> self.nodes@[ino].inv()
     }
 
@@ -113,8 +109,8 @@ impl Fs {
             forall|body: Seq<u8>| #[trigger] fs.inv(body) && fs.tree(body) == init(),
             forall|allowed: spec_fn(int) -> bool| #[trigger] fs.confined(allowed),
     {
-        let mut nodes = BTreeMap::new();
-        nodes.insert(
+        let mut nodes = Nodes::new();
+        nodes.put(
             ROOT,
             Node {
                 meta: Meta { mode: 0o40755, uid: 0, gid: 0, mtime: 0 },
@@ -143,7 +139,7 @@ impl Fs {
                 None => !self.tree(body).contains_key(ino),
             },
     {
-        self.nodes.get(&ino)
+        self.nodes.get(ino)
     }
 
     fn take(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino) -> (node: Node)
@@ -158,7 +154,7 @@ impl Fs {
             node == old(self).nodes@[ino],
             final(self).nodes@ == old(self).nodes@.remove(ino),
     {
-        let node = self.nodes.remove(&ino).unwrap();
+        let node = self.nodes.take(ino);
         assert(self.tree(body) =~= old(self).tree(body).remove(ino));
         node
     }
@@ -172,7 +168,7 @@ impl Fs {
             final(self).tree(body) == old(self).tree(body).insert(ino, node.model(body)),
             final(self).nodes@ == old(self).nodes@.insert(ino, node),
     {
-        self.nodes.insert(ino, node);
+        self.nodes.put(ino, node);
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
     }
 
@@ -614,75 +610,35 @@ impl Fs {
         }
     }
 
-    pub fn len(&self, Ghost(body): Ghost<Seq<u8>>) -> (len: usize)
-        requires
-            self.inv(body),
+    /// A copy that shares its nodes with `self` until either changes.
+    pub fn fork(&self) -> (fs: Fs)
         ensures
-            len == self.tree(body).dom().len(),
+            fs == *self,
     {
-        assert(self.tree(body).dom() =~= self.nodes@.dom());
-        self.nodes.len()
+        Fs { nodes: self.nodes.fork() }
     }
 
-    /// Whether two trees are equal, given a superset of `other`'s inodes.
-    /// `false` may be a false negative only if `candidates` repeats nothing
-    /// and still misses; it is never a false positive.
-    pub fn equals(&self, Ghost(body): Ghost<Seq<u8>>, other: &Fs, candidates: &Vec<Ino>) -> (eq: bool)
+    /// Whether two trees are equal. Never a false positive. Parts the two
+    /// share are not walked.
+    pub fn equals(&self, Ghost(body): Ghost<Seq<u8>>, other: &Fs) -> (eq: bool)
         requires
             self.inv(body),
             other.inv(body),
-            forall|i: Ino| #[trigger] other.tree(body).contains_key(i) ==> i == ROOT || candidates@.contains(i),
         ensures
             eq ==> self.tree(body) == other.tree(body),
     {
-        if self.len(Ghost(body)) != other.len(Ghost(body)) || !self.agrees_at(Ghost(body), other, ROOT) {
-            return false;
-        }
-        let mut n = 0;
-        while n < candidates.len()
-            invariant
-                n <= candidates.len(),
-                self.sound(),
-                other.sound(),
-                forall|k: int| 0 <= k < n ==> Self::agree(self.tree(body), other.tree(body), #[trigger] candidates@[k]),
-            decreases candidates.len() - n,
-        {
-            if !self.agrees_at(Ghost(body), other, candidates[n]) {
-                return false;
-            }
-            n += 1;
-        }
+        let eq = self.nodes.alike(&other.nodes);
         proof {
-            assert forall|i: Ino| other.tree(body).contains_key(i) implies Self::agree(self.tree(body), other.tree(body), i) by {
-                if i != ROOT {
-                    assert(candidates@.contains(i));
-                    let k = choose|k: int| 0 <= k < candidates@.len() && candidates@[k] == i;
-                    assert(Self::agree(self.tree(body), other.tree(body), candidates@[k]));
+            if eq {
+                let (a, b) = (self.tree(body), other.tree(body));
+                assert(a.dom() =~= b.dom());
+                assert forall|i: Ino| a.contains_key(i) implies model::same_but_names(#[trigger] a[i], b[i]) by {
+                    assert(self.nodes@[i].alike(&other.nodes@[i]));
                 }
+                model::links_determine_names(a, b);
             }
-            assert(other.tree(body).dom().subset_of(self.tree(body).dom()));
-            vstd::set_lib::lemma_subset_equality(other.tree(body).dom(), self.tree(body).dom());
-            model::links_determine_names(self.tree(body), other.tree(body));
         }
-        true
-    }
-
-    spec fn agree(a: Tree, b: Tree, ino: Ino) -> bool {
-        b.contains_key(ino) ==> a.contains_key(ino) && model::same_but_names(a[ino], b[ino])
-    }
-
-    fn agrees_at(&self, Ghost(body): Ghost<Seq<u8>>, other: &Fs, ino: Ino) -> (yes: bool)
-        requires
-            self.sound(),
-            other.sound(),
-        ensures
-            yes ==> Self::agree(self.tree(body), other.tree(body), ino),
-    {
-        match (self.peek(Ghost(body), ino), other.peek(Ghost(body), ino)) {
-            (_, None) => true,
-            (Some(mine), Some(theirs)) => mine.same_but_names(theirs),
-            (None, Some(_)) => false,
-        }
+        eq
     }
 
     pub fn apply(&mut self, op: &StoredOp, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
@@ -720,7 +676,7 @@ impl Fs {
 
 } // verus!
 impl Fs {
-    pub fn nodes(&self) -> &BTreeMap<Ino, Node> {
+    pub fn nodes(&self) -> &Nodes {
         &self.nodes
     }
 }

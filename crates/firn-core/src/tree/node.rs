@@ -76,12 +76,23 @@ impl Node {
         }
     }
 
+    /// The two stand for model nodes that differ at most in directory
+    /// contents, whatever the device holds.
+    pub open spec fn alike(&self, other: &Node) -> bool {
+        forall|body: Seq<u8>| model::same_but_names(#[trigger] self.model(body), other.model(body))
+    }
+
+    pub proof fn alike_itself(&self)
+        ensures
+            self.alike(self),
+    {
+    }
+
     /// Directory contents are not compared: in a well-formed tree the
     /// links determine them.
     pub fn same_but_names(&self, other: &Node) -> (eq: bool)
         ensures
-            eq ==> forall|body: Seq<u8>|
-                model::same_but_names(#[trigger] self.model(body), other.model(body)),
+            eq ==> self.alike(other),
     {
         let meta = self.meta.mode == other.meta.mode && self.meta.uid == other.meta.uid
             && self.meta.gid == other.meta.gid && self.meta.mtime == other.meta.mtime;
@@ -212,3 +223,15 @@ impl Node {
 }
 
 } // verus!
+impl Clone for Node {
+    fn clone(&self) -> Node {
+        Node {
+            meta: self.meta,
+            link: self.link.clone(),
+            body: match &self.body {
+                Body::File(file) => Body::File(file.clone()),
+                Body::Dir(names) => Body::Dir(names.clone()),
+            },
+        }
+    }
+}

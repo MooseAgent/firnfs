@@ -72,13 +72,7 @@ impl Engine {
     ) -> Result<Arc<Engine>, StoreError> {
         let mut store = Store::recover(disk)?;
         store.set_hash_budget(tuning.hash_budget);
-        let next_ino = store
-            .fs()
-            .nodes()
-            .keys()
-            .next_back()
-            .map_or(ROOT, |last| *last)
-            + 1;
+        let next_ino = store.fs().nodes().last().unwrap_or(ROOT) + 1;
         let mut state = State {
             store,
             next_ino,
@@ -203,7 +197,7 @@ impl State {
     }
 
     pub fn node(&self, ino: Ino) -> Option<&Node> {
-        self.store.fs().nodes().get(&ino)
+        self.store.fs().nodes().get(ino)
     }
 
     /// A full device may be mostly garbage, so checkpoint once before giving
@@ -268,8 +262,8 @@ impl State {
 
     fn reap_orphans(&mut self) -> Result<(), StoreError> {
         let orphans: Vec<Ino> = (self.store.fs().nodes().iter())
-            .filter(|(ino, node)| **ino != ROOT && node.link.is_none())
-            .map(|(ino, _)| *ino)
+            .filter(|(ino, node)| *ino != ROOT && node.link.is_none())
+            .map(|(ino, _)| ino)
             .collect();
         orphans
             .into_iter()

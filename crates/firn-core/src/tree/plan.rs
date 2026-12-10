@@ -69,21 +69,21 @@ verus! {
 pub fn plan(fs: &Fs) -> Vec<StoredOp> {
     let nodes = fs.nodes();
     let mut ops = Vec::new();
-    for (&ino, node) in nodes {
+    for (ino, node) in nodes.iter() {
         if ino != ROOT && node.link.is_none() {
             let scratch = || Link { dir: ROOT, name: SCRATCH.to_vec() };
             create(&mut ops, scratch(), ino, node);
             ops.push(StoredOp::Unlink { at: scratch() });
         }
     }
-    if let Some(root) = nodes.get(&ROOT) {
+    if let Some(root) = nodes.get(ROOT) {
         ops.push(StoredOp::SetMeta { ino: ROOT, meta: root.meta });
     }
     let mut dirs = vec![ROOT];
     while let Some(dir) = dirs.pop() {
-        let Some(Node { body: Body::Dir(names), .. }) = nodes.get(&dir) else { continue };
+        let Some(Node { body: Body::Dir(names), .. }) = nodes.get(dir) else { continue };
         for (name, ino) in names.iter() {
-            let Some(node) = nodes.get(&ino) else { continue };
+            let Some(node) = nodes.get(ino) else { continue };
             create(&mut ops, Link { dir, name: name.to_vec() }, ino, node);
             if matches!(node.body, Body::Dir(_)) {
                 dirs.push(ino);

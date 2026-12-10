@@ -199,10 +199,10 @@ type Dump = Vec<(
 )>;
 
 fn dump(store: &Store<SimDisk>) -> Dump {
-    let node = |(ino, node): (&Ino, &firn_core::tree::Node)| {
+    let node = |(ino, node): (Ino, &firn_core::tree::Node)| {
         let link = node.link.as_ref().map(|link| (link.dir, link.name.clone()));
         let body = match &node.body {
-            Body::File(_) => Ok(store.read(*ino, 0, usize::MAX).expect("read")),
+            Body::File(_) => Ok(store.read(ino, 0, usize::MAX).expect("read")),
             Body::Dir(names) => {
                 let mut listed: Vec<_> = names
                     .iter()
@@ -212,7 +212,7 @@ fn dump(store: &Store<SimDisk>) -> Dump {
                 Err(listed)
             }
         };
-        (*ino, node.meta, link, body)
+        (ino, node.meta, link, body)
     };
     store.fs().nodes().iter().map(node).collect()
 }
@@ -220,7 +220,7 @@ fn dump(store: &Store<SimDisk>) -> Dump {
 /// One random operation. Model errors and a full device are expected
 /// outcomes; anything else is passed up.
 fn step(rng: &mut Rng, store: &mut Store<SimDisk>, next_ino: &mut Ino) -> Result<(), StoreError> {
-    let inos: Vec<Ino> = store.fs().nodes().keys().copied().collect();
+    let inos: Vec<Ino> = store.fs().nodes().iter().map(|(ino, _)| ino).collect();
     let mut ino = || inos[rng.below(inos.len() as u64) as usize];
     let (a, b) = (ino(), ino());
     let mut name = || vec![b'a' + rng.below(4) as u8];

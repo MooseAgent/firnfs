@@ -276,12 +276,10 @@ impl Image {
         self.fs.lookup(Ghost(body), dir, name)
     }
 
-    /// Whether two images hold the same tree. `made` must list every inode
-    /// of `other` but the root. Never a false positive.
+    /// Whether two images hold the same tree. Never a false positive.
     pub fn same_tree(
         &self,
         other: &Image,
-        made: &Vec<Ino>,
         Ghost(mine): Ghost<Seq<SpecStoredOp>>,
         Ghost(theirs): Ghost<Seq<SpecStoredOp>>,
         Ghost(body): Ghost<Seq<u8>>,
@@ -289,17 +287,10 @@ impl Image {
         requires
             self.inv(mine, body),
             other.inv(theirs, body),
-            forall|i: Ino| #[trigger] other.tree(body).contains_key(i) ==> i == ROOT || made@.contains(i),
         ensures
             eq ==> self.tree(body) == other.tree(body),
     {
-        proof {
-            assert forall|i: Ino| #[trigger] other.fs.tree(body).contains_key(i) implies i == ROOT
-                || made@.contains(i) by {
-                assert(other.tree(body).contains_key(i));
-            }
-        }
-        self.fs.equals(Ghost(body), &other.fs, made)
+        self.fs.equals(Ghost(body), &other.fs)
     }
 
     /// The image as it stands after the device changed only where `old`,

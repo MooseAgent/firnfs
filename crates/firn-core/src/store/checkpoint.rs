@@ -12,8 +12,7 @@ use crate::disk::DiskView;
 use crate::disk::{Crashed, Disk};
 use crate::hash::Hasher;
 #[cfg(verus_keep_ghost)]
-use crate::model::{apply_adds_only_created, created, replay, replay_wf};
-use crate::model::{Ino, Op};
+use crate::model::{replay, replay_wf};
 #[cfg(verus_keep_ghost)]
 use crate::model::{SpecOp, ROOT};
 use crate::stored::SpecStoredOp;
@@ -60,7 +59,6 @@ impl<D: Disk> Store<D> {
         }
         let steps = plan(self.image.fs());
         let mut image = Image::new(self.layout, Ghost(body));
-        let mut made: Vec<Ino> = Vec::new();
         let mut log: Vec<u8> = Vec::new();
         let ghost mut ops = Seq::<SpecStoredOp>::empty();
         let mut n = 0;
@@ -72,7 +70,6 @@ impl<D: Disk> Store<D> {
                 all_encodable(ops),
                 log@ == enc_log(ops),
                 log@.len() <= self.layout.room,
-                forall|i: Ino| #[trigger] image.tree(body).contains_key(i) ==> i == ROOT || made@.contains(i),
             decreases steps.len() - n,
         {
             let op = &steps[n];
@@ -80,31 +77,11 @@ impl<D: Disk> Store<D> {
                 Some(len) if len as u64 <= self.layout.room - log.len() as u64 => {},
                 _ => return Err(StoreError::NoSpace),
             }
-            let ghost before = image.tree(body);
-            let ghost known = made@;
-            proof {
-                image.tree_is_replay(ops, body);
-                replay_wf(resolve_all(ops, body));
-            }
             if image.absorb(op, Ghost(ops), Ghost(body)).is_err() {
                 return Err(StoreError::BadPlan);
             }
-            if let Op::Create { ino, .. } = op {
-                made.push(*ino);
-            }
             put_op(&mut log, op);
             proof {
-                apply_adds_only_created(before, resolve(op@, body));
-                assert forall|i: Ino| #[trigger] image.tree(body).contains_key(i) implies i == ROOT
-                    || made@.contains(i) by {
-                    assert(before.dom().union(created(resolve(op@, body))).contains(i));
-                    if before.contains_key(i) && i != ROOT {
-                        let k = choose|k: int| 0 <= k < known.len() && known[k] == i;
-                        assert(made@[k] == i);
-                    } else if i != ROOT {
-                        assert(made@.last() == i);
-                    }
-                }
                 if op@ is Write {
                     crate::wire::write_has_fixed_len(op@);
                 }
@@ -113,7 +90,7 @@ impl<D: Disk> Store<D> {
             }
             n += 1;
         }
-        if !self.image.same_tree(&image, &made, Ghost(mine), Ghost(ops), Ghost(body)) {
+        if !self.image.same_tree(&image, Ghost(mine), Ghost(ops), Ghost(body)) {
             return Err(StoreError::BadPlan);
         }
         Ok((image, log, Ghost(ops)))

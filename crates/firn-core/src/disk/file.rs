@@ -110,9 +110,15 @@ impl FileDisk {
                 file.write_all_at(&zeros[..step], at)?;
                 at += step as u64;
             }
-            file.sync_all()?;
         }
+        file.sync_all()?;
         drop(file);
+        // the name too: a crash could lose a formatted image
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        File::open(dir)?.sync_all()?;
         Self::open(path)
     }
 

@@ -1,3 +1,6 @@
+//! The edits: every way one tree changes, and what each does or why it
+//! fails.
+
 #[cfg(verus_keep_ghost)]
 use super::privilege::*;
 use super::state::*;
@@ -30,8 +33,8 @@ pub enum Edit<N, D> {
     Rename { from: Link<N>, to: Link<N>, time: u64 },
     /// Gives the file `ino` one more name.
     Link { ino: Ino, at: Link<N>, time: u64 },
-    Write { ino: Ino, off: u64, data: D, mtime: u64 },
-    Truncate { ino: Ino, len: u64, mtime: u64 },
+    Write { ino: Ino, off: u64, data: D, time: u64 },
+    Truncate { ino: Ino, len: u64, time: u64 },
     SetMeta { ino: Ino, meta: Meta },
     /// Sets the extended attribute `name` of `ino`, or removes it.
     SetXattr { ino: Ino, name: N, value: Option<N>, time: u64 },
@@ -130,8 +133,8 @@ pub open spec fn unlinked(n: Node, at: Entry, time: u64, by: Vol) -> Node {
     Node { links: n.links.remove(at), ..changed(n, time, by) }
 }
 
-pub open spec fn with_data(n: Node, data: Seq<u8>, mtime: u64, by: Vol) -> Node {
-    Node { body: Body::File(data), ..modified(n, mtime, by) }
+pub open spec fn with_data(n: Node, data: Seq<u8>, time: u64, by: Vol) -> Node {
+    Node { body: Body::File(data), ..modified(n, time, by) }
 }
 
 pub open spec fn fresh(at: Entry, dir: bool, meta: Meta, by: Vol) -> Node {
@@ -257,7 +260,7 @@ pub open spec fn link(t: Tree, by: Vol, ino: Ino, at: Entry, time: u64) -> Resul
     }
 }
 
-pub open spec fn write(t: Tree, by: Vol, ino: Ino, off: u64, data: Seq<u8>, mtime: u64) -> Result<
+pub open spec fn write(t: Tree, by: Vol, ino: Ino, off: u64, data: Seq<u8>, time: u64) -> Result<
     Tree,
     Error,
 > {
@@ -268,11 +271,11 @@ pub open spec fn write(t: Tree, by: Vol, ino: Ino, off: u64, data: Seq<u8>, mtim
     } else if !block_aligned(t[ino].data().len(), off as nat, data.len()) {
         Err(Error::Invalid)
     } else {
-        Ok(t.insert(ino, with_data(t[ino], spliced(t[ino].data(), off as nat, data), mtime, by)))
+        Ok(t.insert(ino, with_data(t[ino], spliced(t[ino].data(), off as nat, data), time, by)))
     }
 }
 
-pub open spec fn truncate(t: Tree, by: Vol, ino: Ino, len: u64, mtime: u64) -> Result<Tree, Error> {
+pub open spec fn truncate(t: Tree, by: Vol, ino: Ino, len: u64, time: u64) -> Result<Tree, Error> {
     if let Err(e) = file_at(t, ino) {
         Err(e)
     } else if len > FILE_MAX {
@@ -280,7 +283,7 @@ pub open spec fn truncate(t: Tree, by: Vol, ino: Ino, len: u64, mtime: u64) -> R
     } else if len % BLOCK != 0 && len < t[ino].data().len() {
         Err(Error::Invalid)
     } else {
-        Ok(t.insert(ino, with_data(t[ino], resized(t[ino].data(), len as nat), mtime, by)))
+        Ok(t.insert(ino, with_data(t[ino], resized(t[ino].data(), len as nat), time, by)))
     }
 }
 
@@ -336,8 +339,8 @@ pub open spec fn edit(t: Tree, by: Vol, e: SpecEdit) -> Result<Tree, Error> {
         Edit::Unlink { at, time } => unlink(t, by, at, time),
         Edit::Rename { from, to, time } => rename(t, by, from, to, time),
         Edit::Link { ino, at, time } => link(t, by, ino, at, time),
-        Edit::Write { ino, off, data, mtime } => write(t, by, ino, off, data, mtime),
-        Edit::Truncate { ino, len, mtime } => truncate(t, by, ino, len, mtime),
+        Edit::Write { ino, off, data, time } => write(t, by, ino, off, data, time),
+        Edit::Truncate { ino, len, time } => truncate(t, by, ino, len, time),
         Edit::SetMeta { ino, meta } => set_meta(t, by, ino, meta),
         Edit::SetXattr { ino, name, value, time } => set_xattr(t, by, ino, name, value, time),
         Edit::Reap { ino } => reap(t, ino),

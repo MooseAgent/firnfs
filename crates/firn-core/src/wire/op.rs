@@ -1,3 +1,5 @@
+//! Operations as frames, and back.
+
 use super::frame::*;
 use super::int::*;
 use crate::disk::Extent;
@@ -39,8 +41,8 @@ pub const SET_XATTR: u8 = 13;
 
 pub const DROP_XATTR: u8 = 14;
 
-pub open spec fn stamp(mtime: u64) -> Meta {
-    Meta { mode: 0, rdev: 0, uid: 0, gid: 0, mtime, ctime: 0 }
+pub open spec fn stamp(time: u64) -> Meta {
+    Meta { mode: 0, rdev: 0, uid: 0, gid: 0, mtime: time, ctime: 0 }
 }
 
 pub open spec fn enc_extent(at: Extent) -> Seq<u8> {
@@ -93,21 +95,21 @@ pub open spec fn edit_frame(vol: Vol, e: SpecStoredEdit) -> SpecFrame {
             t: to.name,
         },
         Edit::Link { ino, at, time } => Frame { tag: LINK, vol, a: at.dir, b: ino, meta: stamp(time), s: at.name, t: none },
-        Edit::Write { ino, off, data, mtime } => Frame {
+        Edit::Write { ino, off, data, time } => Frame {
             tag: WRITE,
             vol,
             a: ino,
             b: off,
-            meta: stamp(mtime),
+            meta: stamp(time),
             s: enc_extent(data),
             t: none,
         },
-        Edit::Truncate { ino, len, mtime } => Frame {
+        Edit::Truncate { ino, len, time } => Frame {
             tag: TRUNCATE,
             vol,
             a: ino,
             b: len,
-            meta: stamp(mtime),
+            meta: stamp(time),
             s: none,
             t: none,
         },
@@ -144,11 +146,11 @@ pub open spec fn edit_of(f: SpecFrame) -> Option<SpecStoredEdit> {
         Some(Edit::Link { ino: f.b, at, time: f.meta.mtime })
     } else if f.tag == WRITE {
         match dec_extent(f.s) {
-            Some(data) => Some(Edit::Write { ino: f.a, off: f.b, data, mtime: f.meta.mtime }),
+            Some(data) => Some(Edit::Write { ino: f.a, off: f.b, data, time: f.meta.mtime }),
             None => None,
         }
     } else if f.tag == TRUNCATE {
-        Some(Edit::Truncate { ino: f.a, len: f.b, mtime: f.meta.mtime })
+        Some(Edit::Truncate { ino: f.a, len: f.b, time: f.meta.mtime })
     } else if f.tag == SET_META {
         Some(Edit::SetMeta { ino: f.a, meta: f.meta })
     } else if f.tag == SET_XATTR {
@@ -290,21 +292,21 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
                     s: at.name.as_slice(),
                     t: none,
                 },
-                Edit::Write { ino, off, mtime, .. } => Frame {
+                Edit::Write { ino, off, time, .. } => Frame {
                     tag: WRITE,
                     vol,
                     a: *ino,
                     b: *off,
-                    meta: Meta { mtime: *mtime, ..zero },
+                    meta: Meta { mtime: *time, ..zero },
                     s: extent.as_slice(),
                     t: none,
                 },
-                Edit::Truncate { ino, len, mtime } => Frame {
+                Edit::Truncate { ino, len, time } => Frame {
                     tag: TRUNCATE,
                     vol,
                     a: *ino,
                     b: *len,
-                    meta: Meta { mtime: *mtime, ..zero },
+                    meta: Meta { mtime: *time, ..zero },
                     s: none,
                     t: none,
                 },
@@ -397,9 +399,9 @@ fn op_of(f: Frame<Vec<u8>>) -> (op: Option<StoredOp>)
         }
         assert(f.s@.skip(0) =~= f.s@);
         let data = Extent { addr: get_u64(f.s.as_slice(), 0, 0), len: get_u64(f.s.as_slice(), 0, 8) };
-        Edit::Write { ino: f.a, off: f.b, data, mtime: f.meta.mtime }
+        Edit::Write { ino: f.a, off: f.b, data, time: f.meta.mtime }
     } else if tag == TRUNCATE {
-        Edit::Truncate { ino: f.a, len: f.b, mtime: f.meta.mtime }
+        Edit::Truncate { ino: f.a, len: f.b, time: f.meta.mtime }
     } else if tag == SET_META {
         Edit::SetMeta { ino: f.a, meta: f.meta }
     } else if tag == SET_XATTR {

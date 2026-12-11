@@ -1,3 +1,5 @@
+//! The one record every logged operation is written as.
+
 use super::int::*;
 use crate::model::Meta;
 use vstd::prelude::*;

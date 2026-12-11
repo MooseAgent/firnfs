@@ -1,3 +1,6 @@
+//! What a tree is: nodes by inode, each with its names, and the rule
+//! that ties directory entries to the links of what they name.
+
 use vstd::prelude::*;
 
 verus! {

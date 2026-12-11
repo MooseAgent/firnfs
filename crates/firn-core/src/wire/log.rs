@@ -1,3 +1,5 @@
+//! A log: operations one after another.
+
 #[cfg(verus_keep_ghost)]
 use super::{frame::dec_ignores_rest, op::*};
 #[cfg(verus_keep_ghost)]

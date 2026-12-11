@@ -1,3 +1,5 @@
+//! The `firnfs` command.
+
 mod attr;
 mod control;
 mod engine;

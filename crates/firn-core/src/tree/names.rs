@@ -1,3 +1,5 @@
+//! A directory's names.
+
 #[cfg(verus_keep_ghost)]
 use crate::digest::digest;
 use crate::digest::{mix_more, START};
@@ -10,29 +12,6 @@ use vstd::std_specs::btree::btree_map_inv;
 verus! {
 
 broadcast use vstd::std_specs::btree::group_btree_axioms;
-
-fn same_bytes(a: &[u8], b: &[u8]) -> (eq: bool)
-    ensures
-        eq == (a@ == b@),
-{
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len()
-        invariant
-            i <= a.len() == b.len(),
-            forall|j: int| 0 <= j < i ==> a@[j] == b@[j],
-        decreases a.len() - i,
-    {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    assert(a@ =~= b@);
-    true
-}
 
 struct Entry {
     name: Vec<u8>,
@@ -53,7 +32,13 @@ fn find(bucket: &Vec<Entry>, name: &[u8]) -> (at: Option<usize>)
             forall|j: int| 0 <= j < i ==> (#[trigger] bucket[j]).name@ != name@,
         decreases bucket.len() - i,
     {
-        if same_bytes(bucket[i].name.as_slice(), name) {
+        let same = bucket[i].name.as_slice() == name;
+        assert(same == (bucket[i as int].name@ == name@)) by {
+            if same {
+                assert(bucket[i as int].name@ =~= name@);
+            }
+        }
+        if same {
             return Some(i);
         }
         i += 1;

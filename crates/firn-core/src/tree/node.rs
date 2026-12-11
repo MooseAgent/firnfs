@@ -1,3 +1,5 @@
+//! One node as memory holds it, and the changes edits make to it.
+
 use super::file::File;
 use super::names::Names;
 use super::xattrs::Xattrs;
@@ -386,7 +388,7 @@ impl Node {
         self.owner = by;
     }
 
-    pub fn write(&mut self, off: u64, at: Extent, mtime: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
+    pub fn write(&mut self, off: u64, at: Extent, time: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
             old(self).body is File,
@@ -399,7 +401,7 @@ impl Node {
             final(self).model(body) == with_data(
                 old(self).model(body),
                 model::spliced(old(self).model(body).data(), off as nat, at.of(body)),
-                mtime,
+                time,
                 by,
             ),
             forall|allowed: spec_fn(int) -> bool|
@@ -417,12 +419,12 @@ impl Node {
             },
             Body::Dir(_) => {},
         }
-        self.meta.mtime = mtime;
-        self.meta.ctime = mtime;
+        self.meta.mtime = time;
+        self.meta.ctime = time;
         self.owner = by;
     }
 
-    pub fn resize(&mut self, len: u64, mtime: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
+    pub fn resize(&mut self, len: u64, time: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
             old(self).body is File,
@@ -433,7 +435,7 @@ impl Node {
             final(self).model(body) == with_data(
                 old(self).model(body),
                 model::resized(old(self).model(body).data(), len as nat),
-                mtime,
+                time,
                 by,
             ),
             forall|allowed: spec_fn(int) -> bool|
@@ -448,8 +450,8 @@ impl Node {
             },
             Body::Dir(_) => {},
         }
-        self.meta.mtime = mtime;
-        self.meta.ctime = mtime;
+        self.meta.mtime = time;
+        self.meta.ctime = time;
         self.owner = by;
     }
 }

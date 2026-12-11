@@ -1,3 +1,5 @@
+//! The device the server runs on: a file or a block device.
+
 #[cfg(verus_keep_ghost)]
 use super::DiskView;
 use super::{Crashed, Disk, Done, IoError, Pending};

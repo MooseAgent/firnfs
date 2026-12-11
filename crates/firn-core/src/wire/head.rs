@@ -1,3 +1,5 @@
+//! The head: the small record that names a committed log.
+
 use super::int::*;
 #[cfg(verus_keep_ghost)]
 use crate::hash::{blake3, dec_digest, dec_digest_inverts_enc, enc_digest, sealed};
@@ -7,7 +9,7 @@ use vstd::slice::slice_subrange;
 
 verus! {
 
-/// "firnfs", NUL, format version 4.
+/// "firnfs", NUL, and the format version: 7.
 pub const MAGIC: u64 = 0x0700_7366_6e72_6966;
 
 /// Bytes before the seal.

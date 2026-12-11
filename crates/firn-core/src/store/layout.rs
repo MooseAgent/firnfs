@@ -1,3 +1,5 @@
+//! How the device is divided between the logs and data.
+
 use crate::model::BLOCK;
 use vstd::prelude::*;
 

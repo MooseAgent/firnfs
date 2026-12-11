@@ -1,3 +1,6 @@
+//! The connection to the kernel: the handshake, and requests in and
+//! replies out over `/dev/fuse`.
+
 use crate::abi::*;
 use crate::request::{decode, fixed_len, read, Errno, Op, Out};
 use crate::uring;

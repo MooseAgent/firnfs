@@ -1,3 +1,5 @@
+//! No directory lies below itself, and no edit makes one.
+
 #[cfg(verus_keep_ghost)]
 use super::{edit::*, laws::*, state::*};
 use vstd::prelude::*;

@@ -1,3 +1,5 @@
+//! The volumes and the blocks they use.
+
 use super::error::StoreError;
 use super::layout::Layout;
 use super::marks::Marks;

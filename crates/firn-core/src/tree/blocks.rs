@@ -1,3 +1,5 @@
+//! Where a file's blocks are, in chunks that copies share.
+
 use super::arc::{edit, shared};
 use crate::disk::Extent;
 use std::sync::Arc;

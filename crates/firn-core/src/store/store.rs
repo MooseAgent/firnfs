@@ -413,7 +413,7 @@ impl<D: Disk> Store<D> {
         ino: Ino,
         off: u64,
         data: &[u8],
-        mtime: u64,
+        time: u64,
         Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
     ) -> (done: Result<usize, StoreError>)
         requires
@@ -429,7 +429,7 @@ impl<D: Disk> Store<D> {
                 == old(self).flushing(),
             match done {
                 Ok(n) => {
-                    let op = Op::Edit { vol, edit: Edit::Write { ino, off, data: data@.take(n as int), mtime } };
+                    let op = Op::Edit { vol, edit: Edit::Write { ino, off, data: data@.take(n as int), time } };
                     &&& !final(self).failed()
                     &&& 0 < n <= data.len()
                     &&& apply(old(self)@, op) == Ok::<Space, Error>(final(self)@)
@@ -448,7 +448,7 @@ impl<D: Disk> Store<D> {
         }
         let run = self.place(data, Ghost(allowed))?;
         let n = run.len as usize;
-        let op = Op::Edit { vol, edit: Edit::Write { ino, off, data: run, mtime } };
+        let op = Op::Edit { vol, edit: Edit::Write { ino, off, data: run, time } };
         self.record(&op, slice_subrange(data, 0, n))?;
         Ok(n)
     }
@@ -677,7 +677,7 @@ impl<D: Disk> Store<D> {
     }
 
     /// `write_run_within` under the tightest contract.
-    pub fn write_run(&mut self, vol: Vol, ino: Ino, off: u64, data: &[u8], mtime: u64) -> (done: Result<usize, StoreError>)
+    pub fn write_run(&mut self, vol: Vol, ino: Ino, off: u64, data: &[u8], time: u64) -> (done: Result<usize, StoreError>)
         requires
             old(self).inv(),
             data.len() > 0,
@@ -690,7 +690,7 @@ impl<D: Disk> Store<D> {
             ino,
             off,
             data,
-            mtime,
+            time,
             Ghost(|c: Crashed| recovered(c) == Some(durable) || recovered(c) == Some(durable + flushing)),
         )
     }

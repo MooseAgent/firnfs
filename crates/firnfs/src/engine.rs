@@ -269,13 +269,13 @@ impl State {
         ino: Ino,
         off: u64,
         data: &[u8],
-        mtime: u64,
+        time: u64,
         fsetid: bool,
     ) -> Result<(), StoreError> {
         if data.is_empty() {
             return Ok(());
         }
-        self.retrying(|state| state.store.pwrite(vol, ino, off, data, mtime, fsetid))
+        self.retrying(|state| state.store.pwrite(vol, ino, off, data, time, fsetid))
     }
 
     pub fn truncate(
@@ -283,10 +283,10 @@ impl State {
         vol: Vol,
         ino: Ino,
         len: u64,
-        mtime: u64,
+        time: u64,
         fsetid: bool,
     ) -> Result<(), StoreError> {
-        self.retrying(|state| state.store.ptruncate(vol, ino, len, mtime, fsetid))
+        self.retrying(|state| state.store.ptruncate(vol, ino, len, time, fsetid))
     }
 
     /// A new volume that starts as a copy of `from`, which must be sealed.

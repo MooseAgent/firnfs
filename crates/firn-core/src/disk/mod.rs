@@ -7,7 +7,6 @@
 //! for a head.
 
 #[cfg(verus_keep_ghost)]
-#[cfg(verus_keep_ghost)]
 use crate::hash::sealed;
 #[cfg(verus_keep_ghost)]
 use crate::wire::HEAD_LEN;

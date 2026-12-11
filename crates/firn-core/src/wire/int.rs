@@ -1,3 +1,5 @@
+//! Integers as little-endian bytes.
+
 use vstd::bytes::*;
 use vstd::prelude::*;
 use vstd::slice::slice_subrange;

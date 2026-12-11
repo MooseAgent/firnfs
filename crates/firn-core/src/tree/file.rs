@@ -1,3 +1,5 @@
+//! A file's bytes, as blocks on the device.
+
 #[cfg(verus_keep_ghost)]
 use super::blocks::{alike, stored};
 use super::blocks::{Blocks, CHUNK};

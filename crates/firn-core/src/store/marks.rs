@@ -1,3 +1,5 @@
+//! Which data blocks are taken.
+
 use super::layout::Layout;
 use crate::disk::Extent;
 use crate::model::BLOCK;

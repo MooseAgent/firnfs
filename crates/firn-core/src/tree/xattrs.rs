@@ -1,3 +1,5 @@
+//! A node's extended attributes.
+
 use vstd::prelude::*;
 use vstd::slice::slice_to_vec;
 

@@ -1,3 +1,5 @@
+//! Why the store refuses.
+
 use crate::model::Error;
 use vstd::prelude::*;
 

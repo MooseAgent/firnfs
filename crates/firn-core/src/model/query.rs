@@ -1,3 +1,5 @@
+//! What can be asked of a tree without changing it.
+
 #[cfg(verus_keep_ghost)]
 use super::{edit::*, state::*};
 use vstd::prelude::*;

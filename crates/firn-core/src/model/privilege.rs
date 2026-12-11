@@ -122,23 +122,23 @@ pub open spec fn lends(s: Space, vol: Vol, ino: Ino) -> bool {
 
 /// `pwrite` as asked for by a caller who may keep set-id bits (`fsetid`)
 /// or may not.
-pub open spec fn pwrite_by(s: Space, vol: Vol, ino: Ino, off: u64, data: Seq<u8>, mtime: u64, fsetid: bool) -> Result<
+pub open spec fn pwrite_by(s: Space, vol: Vol, ino: Ino, off: u64, data: Seq<u8>, time: u64, fsetid: bool) -> Result<
     Space,
     Error,
 > {
     if !fsetid && lends(s, vol, ino) {
         Err(Error::Privileged)
     } else {
-        pwrite_in(s, vol, ino, off, data, mtime)
+        pwrite_in(s, vol, ino, off, data, time)
     }
 }
 
 /// `ftruncate` as asked for by such a caller.
-pub open spec fn ptruncate_by(s: Space, vol: Vol, ino: Ino, len: u64, mtime: u64, fsetid: bool) -> Result<Space, Error> {
+pub open spec fn ptruncate_by(s: Space, vol: Vol, ino: Ino, len: u64, time: u64, fsetid: bool) -> Result<Space, Error> {
     if !fsetid && lends(s, vol, ino) {
         Err(Error::Privileged)
     } else {
-        ptruncate_in(s, vol, ino, len, mtime)
+        ptruncate_in(s, vol, ino, len, time)
     }
 }
 
@@ -199,12 +199,12 @@ pub proof fn born_plain(meta: Meta)
 }
 
 /// A caller who may not keep set-id bits changes no byte under them.
-pub proof fn set_id_bytes_are_kept(s: Space, vol: Vol, ino: Ino, off: u64, data: Seq<u8>, len: u64, mtime: u64)
+pub proof fn set_id_bytes_are_kept(s: Space, vol: Vol, ino: Ino, off: u64, data: Seq<u8>, len: u64, time: u64)
     requires
         lends(s, vol, ino),
     ensures
-        pwrite_by(s, vol, ino, off, data, mtime, false) is Err,
-        ptruncate_by(s, vol, ino, len, mtime, false) is Err,
+        pwrite_by(s, vol, ino, off, data, time, false) is Err,
+        ptruncate_by(s, vol, ino, len, time, false) is Err,
 {
 }
 

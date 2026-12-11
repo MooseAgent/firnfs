@@ -1,3 +1,5 @@
+//! Histories: the volumes a sequence of operations builds from nothing.
+
 #[cfg(verus_keep_ghost)]
 use super::{lineage::*, space::*};
 use vstd::prelude::*;

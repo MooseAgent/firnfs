@@ -165,7 +165,7 @@ impl Volumes {
             },
     {
         match self.get(vol, Ghost(body)) {
-            Some(v) => v.fs.lookup(Ghost(body), dir, name),
+            Some(v) => v.fs.lookup(dir, name, Ghost(body)),
             None => Err(Error::NotFound),
         }
     }
@@ -184,7 +184,7 @@ impl Volumes {
             },
     {
         match self.get(vol, Ghost(body)) {
-            Some(v) => v.fs.size(Ghost(body), ino),
+            Some(v) => v.fs.size(ino, Ghost(body)),
             None => Err(Error::NotFound),
         }
     }
@@ -196,7 +196,7 @@ impl Volumes {
             yes == model::lends(self.space(body), vol, ino),
     {
         match self.get(vol, Ghost(body)) {
-            Some(v) => v.fs.set_id(Ghost(body), ino),
+            Some(v) => v.fs.set_id(ino, Ghost(body)),
             None => false,
         }
     }
@@ -505,7 +505,7 @@ impl Volumes {
                 assert(self.space(body)[mine.parent] == other.space(body)[mine.parent]);
                 mine.fs.equals_since(&was.fs, &theirs.fs, &their_was.fs, Ghost(body))
             },
-            None => mine.fs.equals(Ghost(body), &theirs.fs),
+            None => mine.fs.equals(&theirs.fs, Ghost(body)),
         };
         Some(same)
     }

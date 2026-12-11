@@ -1,3 +1,6 @@
+//! Every edit keeps a tree well-formed and leaves its mark on what it
+//! touches.
+
 #[cfg(verus_keep_ghost)]
 use super::{edit::*, state::*};
 use vstd::prelude::*;
@@ -247,10 +250,10 @@ pub proof fn edit_preserves_wf(t: Tree, by: Vol, e: SpecEdit)
         Edit::Unlink { at, time } => unlink_wf(t, by, at, time),
         Edit::Rename { from, to, time } => rename_wf(t, by, from, to, time),
         Edit::Link { ino, at, time } => link_wf(t, by, ino, at, time),
-        Edit::Write { ino, off, data, mtime } => if let Ok(u) = write(t, by, ino, off, data, mtime) {
+        Edit::Write { ino, off, data, time } => if let Ok(u) = write(t, by, ino, off, data, time) {
             content_wf(t, ino, u[ino]);
         },
-        Edit::Truncate { ino, len, mtime } => if let Ok(u) = truncate(t, by, ino, len, mtime) {
+        Edit::Truncate { ino, len, time } => if let Ok(u) = truncate(t, by, ino, len, time) {
             content_wf(t, ino, u[ino]);
         },
         Edit::SetMeta { ino, meta } => if let Ok(u) = set_meta(t, by, ino, meta) {

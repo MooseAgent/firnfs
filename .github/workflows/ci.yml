@@ -42,8 +42,18 @@ jobs:
           echo Y | sudo tee "$flag"
           FIRNFS_MOUNT_OPTIONS=--io-uring cargo test -p firnfs
 
+  # The snapshotter and real containers on it, once for each way of mounting.
+  # The tests are in snapshotter/ and run the same way on any Linux host; this
+  # job only installs what they need.
   snapshotter:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        mount: ["", "--unshared"]
+    name: snapshotter ${{ matrix.mount || '(shared)' }}
+    env:
+      FIRNFS_MOUNT_OPTIONS: ${{ matrix.mount }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -56,10 +66,33 @@ jobs:
         run: |
           test -z "$(gofmt -l .)"
           go vet ./...
+          go vet -tags containers ./...
           go build ./...
       - name: Run containerd's snapshotter suite as root
         working-directory: snapshotter
         run: |
           sudo modprobe fuse
           go test -c -o snapshotter.test .
-          sudo env FIRNFS="$GITHUB_WORKSPACE/target/debug/firnfs" ./snapshotter.test -test.root -test.v
+          sudo --preserve-env=FIRNFS_MOUNT_OPTIONS env FIRNFS="$GITHUB_WORKSPACE/target/debug/firnfs" \
+            ./snapshotter.test -test.root -test.v
+      # The daemon is the release the snapshotter is built against: go.mod
+      # names the version once, for both.
+      - name: Install containerd
+        working-directory: snapshotter
+        run: |
+          version=$(go list -m -f '{{.Version}}' github.com/containerd/containerd/v2)
+          archive="containerd-${version#v}-linux-amd64.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -sSfLO "https://github.com/containerd/containerd/releases/download/${version}/${archive}"
+          curl -sSfLO "https://github.com/containerd/containerd/releases/download/${version}/${archive}.sha256sum"
+          sha256sum -c "${archive}.sha256sum"
+          sudo tar -xzf "$archive" -C /usr/local
+          sudo containerd --version
+          sudo runc --version
+      - name: Run containers
+        working-directory: snapshotter
+        timeout-minutes: 15
+        run: |
+          go test -tags containers -c -o containers.test .
+          sudo --preserve-env=FIRNFS_MOUNT_OPTIONS env FIRNFS="$GITHUB_WORKSPACE/target/debug/firnfs" \
+            ./containers.test -test.run Containers -test.v

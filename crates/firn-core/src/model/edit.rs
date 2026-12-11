@@ -264,8 +264,6 @@ pub open spec fn truncate(t: Tree, by: Vol, ino: Ino, len: u64, time: u64) -> Re
         Err(e)
     } else if len > FILE_MAX {
         Err(Error::TooBig)
-    } else if len % BLOCK != 0 && len < t[ino].data().len() {
-        Err(Error::Invalid)
     } else {
         Ok(t.insert(ino, with_data(t[ino], resized(t[ino].data(), len as nat), time, by)))
     }

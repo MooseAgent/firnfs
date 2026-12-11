@@ -354,7 +354,7 @@ fn edit(
             let data: Vec<u8> = (0..size.max(1)).map(|_| rng.next() as u8).collect();
             return store.pwrite(vol, a, off, &data, meta.mtime, rng.below(2) == 0);
         }
-        7 => return store.ptruncate(vol, a, size, meta.mtime, rng.below(2) == 0),
+        7 => return store.truncate(vol, a, size, meta.mtime, rng.below(2) == 0),
         8 => Edit::SetMeta { ino: a, meta },
         _ => Edit::Reap { ino: a },
     };
@@ -604,7 +604,7 @@ fn a_checkpoint_restates_a_big_file_by_what_changed() {
                 };
                 let off = block * BLOCK + ragged;
                 let done = match rng.below(4) {
-                    0 => store.ptruncate(vol, file, off, 0, true),
+                    0 => store.truncate(vol, file, off, 0, true),
                     _ => {
                         let len = 1 + rng.below(3 * BLOCK);
                         store.pwrite(vol, file, off, &bytes(&mut rng, len), 0, true)

@@ -590,12 +590,9 @@ impl Fs {
                 model::truncate(old(self).tree(body), by, ino, len, time),
             ),
     {
-        let size = self.size_of(ino, Ghost(body))?;
+        self.size_of(ino, Ghost(body))?;
         if len > FILE_MAX {
             return Err(Error::TooBig);
-        }
-        if len % BLOCK != 0 && len < size {
-            return Err(Error::Invalid);
         }
         let mut node = self.take(ino, Ghost(body));
         node.resize(len, time, by, Ghost(body));

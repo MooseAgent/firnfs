@@ -21,17 +21,6 @@ pub open spec fn pwrite(t: Tree, by: Vol, ino: Ino, off: u64, data: Seq<u8>, tim
     }
 }
 
-/// `truncate` without alignment rule
-pub open spec fn ptruncate(t: Tree, by: Vol, ino: Ino, len: u64, time: u64) -> Result<Tree, Error> {
-    if let Err(e) = file_at(t, ino) {
-        Err(e)
-    } else if len > FILE_MAX {
-        Err(Error::TooBig)
-    } else {
-        Ok(t.insert(ino, with_data(t[ino], resized(t[ino].data(), len as nat), time, by)))
-    }
-}
-
 pub open spec fn pwrite_in(s: Space, vol: Vol, ino: Ino, off: u64, data: Seq<u8>, time: u64) -> Result<
     Space,
     Error,
@@ -40,17 +29,6 @@ pub open spec fn pwrite_in(s: Space, vol: Vol, ino: Ino, off: u64, data: Seq<u8>
         Err(e)
     } else {
         match pwrite(s[vol].tree, vol, ino, off, data, time) {
-            Ok(tree) => Ok(with_tree(s, vol, tree)),
-            Err(e) => Err(e),
-        }
-    }
-}
-
-pub open spec fn ptruncate_in(s: Space, vol: Vol, ino: Ino, len: u64, time: u64) -> Result<Space, Error> {
-    if let Err(e) = open_at(s, vol) {
-        Err(e)
-    } else {
-        match ptruncate(s[vol].tree, vol, ino, len, time) {
             Ok(tree) => Ok(with_tree(s, vol, tree)),
             Err(e) => Err(e),
         }
@@ -110,22 +88,6 @@ pub proof fn spliced_in_pieces(data: Seq<u8>, at: nat, a: Seq<u8>, b: Seq<u8>)
         spliced(spliced(data, at, a), at + a.len(), b) == spliced(data, at, a + b),
 {
     assert(spliced(spliced(data, at, a), at + a.len(), b) =~= spliced(data, at, a + b));
-}
-
-pub proof fn cut_is_aligned_cut_and_write(data: Seq<u8>, len: nat)
-    requires
-        len < data.len(),
-    ensures
-        block_floor(len) <= len,
-        spliced(resized(data, block_floor(len)), block_floor(len), data.subrange(block_floor(len) as int, len as int))
-            == resized(data, len),
-{
-    let floor = block_floor(len);
-    assert(floor <= len) by (nonlinear_arith)
-        requires
-            floor == len / BLOCK as nat * BLOCK as nat,
-    ;
-    assert(spliced(resized(data, floor), floor, data.subrange(floor as int, len as int)) =~= resized(data, len));
 }
 
 } // verus!

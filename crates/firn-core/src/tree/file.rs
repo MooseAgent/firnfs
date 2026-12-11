@@ -440,31 +440,80 @@ impl File {
         }
     }
 
-    /// shrinking forgets blocks past new end
+    /// shrinking forgets blocks past new end, and shortens the one it
+    /// ends in: no data moves
     pub fn resize(&mut self, len: u64, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
             len <= FILE_MAX,
-            len % BLOCK == 0 || len >= old(self).size(),
         ensures
             final(self).inv(),
             final(self).bytes(body) == resized(old(self).bytes(body), len as nat),
             forall|allowed: spec_fn(int) -> bool|
                 old(self).confined(allowed) ==> #[trigger] final(self).confined(allowed),
     {
-        let keep = (len / BLOCK) as usize;
+        let (keep, rest) = ((len / BLOCK) as usize, len % BLOCK);
+        let ghost before = self.blocks@;
         if len < self.size && keep < self.blocks.len() {
-            self.blocks.truncate(keep);
+            if rest == 0 {
+                self.blocks.truncate(keep);
+            } else {
+                self.blocks.truncate(keep + 1);
+                let last = self.blocks.get(keep);
+                if last.len > rest {
+                    self.blocks.set(keep, Extent { addr: last.addr, len: rest });
+                }
+            }
         }
         self.size = len;
         proof {
+            let now = self.blocks@;
+            assert forall|k: int| 0 <= k < now.len() implies {
+                &&& now[k].addr == before[k].addr
+                &&& now[k].len <= before[k].len
+                &&& (k != keep || len >= old(self).size) ==> now[k] == before[k]
+                &&& len < old(self).size ==> k * BLOCK + (#[trigger] now[k]).len <= len
+            } by {
+                if len < old(self).size {
+                    assert(k < keep ==> k * BLOCK + BLOCK <= keep * BLOCK) by (nonlinear_arith);
+                    assert(keep * BLOCK + rest == len) by (nonlinear_arith)
+                        requires
+                            keep == len / BLOCK,
+                            rest == len % BLOCK,
+                    ;
+                }
+            }
             let want = resized(old(self).bytes(body), len as nat);
-            assert forall|j: int| 0 <= j < len implies byte(self.blocks@, body, j) == want[j] by {
+            assert forall|j: int| 0 <= j < len implies byte(now, body, j) == want[j] by {
+                let (k, r) = (j / BLOCK as int, j % BLOCK as int);
                 if j < old(self).size {
-                    assert(old(self).bytes(body)[j] == byte(old(self).blocks@, body, j));
+                    assert(old(self).bytes(body)[j] == byte(before, body, j));
+                    assert(k == keep ==> r < rest) by (nonlinear_arith)
+                        requires
+                            j < len,
+                            k == j / BLOCK as int,
+                            r == j % BLOCK as int,
+                            keep == len / BLOCK,
+                            rest == len % BLOCK,
+                    ;
+                    assert(k <= keep) by (nonlinear_arith)
+                        requires
+                            0 <= j < len,
+                            k == j / BLOCK as int,
+                            keep == len / BLOCK,
+                    ;
                 }
             }
             assert(self.bytes(body) =~= want);
+            assert forall|allowed: spec_fn(int) -> bool| old(self).confined(allowed) implies #[trigger] self.confined(
+                allowed,
+            ) by {
+                assert forall|k: int, r: int| 0 <= k < now.len() && 0 <= r < (#[trigger] now[k]).len implies allowed(
+                    #[trigger] (now[k].addr + r),
+                ) by {
+                    assert(allowed(before[k].addr + r));
+                }
+            }
         }
     }
 

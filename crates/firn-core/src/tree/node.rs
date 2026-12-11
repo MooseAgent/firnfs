@@ -419,7 +419,6 @@ impl Node {
             old(self).inv(),
             old(self).body is File,
             len <= FILE_MAX,
-            len % BLOCK == 0 || len >= old(self).model(body).data().len(),
         ensures
             final(self).inv(),
             final(self).model(body) == with_data(

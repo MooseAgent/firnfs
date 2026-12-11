@@ -268,7 +268,7 @@ impl State {
         time: u64,
         fsetid: bool,
     ) -> Result<(), StoreError> {
-        self.retrying(|state| state.store.ptruncate(vol, ino, len, time, fsetid))
+        self.retrying(|state| state.store.truncate(vol, ino, len, time, fsetid))
     }
 
     pub fn fork(&mut self, from: Vol, wanted: Option<Vol>) -> Result<Vol, StoreError> {

@@ -1,4 +1,4 @@
-//! any-offset write and truncate on aligned ones
+//! any-offset write on aligned ones, and who may change a set-id file
 
 use super::error::StoreError;
 #[cfg(verus_keep_ghost)]
@@ -7,9 +7,8 @@ use super::store::Store;
 use crate::disk::{Crashed, Disk};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
-    apply, block_floor, cut_is_aligned_cut_and_write, file_at, ptruncate_by, ptruncate_in,
-    pwrite_by, pwrite_in, spliced, spliced_in_pieces, widened, widened_is_aligned_and_same,
-    with_data, with_tree, zeros, Space,
+    apply, file_at, pwrite_by, pwrite_in, spliced, spliced_in_pieces, truncate_by, widened,
+    widened_is_aligned_and_same, with_data, with_tree, zeros, Space,
 };
 use crate::model::{Edit, Error, Ino, Op, Vol, BLOCK, FILE_MAX};
 use vstd::prelude::*;
@@ -58,30 +57,6 @@ proof fn piece_extends(
     spliced_in_pieces(was, start as nat, run.take(done as int), piece);
     assert(after[vol].tree =~= spliced_in(before, vol, ino, start as nat, run.take((done + piece.len()) as int), time)[vol].tree);
     assert(after =~= spliced_in(before, vol, ino, start as nat, run.take((done + piece.len()) as int), time));
-}
-
-proof fn cut_then_write(start: Space, cut: Space, end: Space, vol: Vol, ino: Ino, len: u64, floor: u64, time: u64)
-    requires
-        start.contains_key(vol),
-        file_at(start[vol].tree, ino) is Ok,
-        len < start[vol].tree[ino].data().len(),
-        len <= FILE_MAX,
-        floor == len - len % BLOCK,
-        apply(start, Op::Edit { vol, edit: Edit::Truncate { ino, len: floor, time } }) == Ok::<Space, Error>(cut),
-        pwrite_in(cut, vol, ino, floor, start[vol].tree[ino].data().subrange(floor as int, len as int), time)
-            == Ok::<Space, Error>(end),
-    ensures
-        ptruncate_in(start, vol, ino, len, time) == Ok::<Space, Error>(end),
-{
-    let tree = start[vol].tree;
-    let was = tree[ino].data();
-    cut_is_aligned_cut_and_write(was, len as nat);
-    assert(block_floor(len as nat) == floor) by (nonlinear_arith)
-        requires
-            floor == len - len % BLOCK,
-    ;
-    assert(end[vol].tree =~= tree.insert(ino, with_data(tree[ino], was.subrange(0, len as int), time, vol)));
-    assert(end =~= with_tree(start, vol, end[vol].tree));
 }
 
 impl<D: Disk> Store<D> {
@@ -245,52 +220,6 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// cut inside block: cut at block start, write kept part back.
-    /// on error, cut may lack the write
-    pub fn ptruncate_within(
-        &mut self,
-        vol: Vol,
-        ino: Ino,
-        len: u64,
-        time: u64,
-        Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
-    ) -> (done: Result<(), StoreError>)
-        requires
-            old(self).inv(),
-            forall|c: Crashed|
-                (recovered(c) == Some(old(self).durable()) || recovered(c) == Some(
-                    old(self).durable() + old(self).flushing(),
-                )) ==> #[trigger] allowed(c),
-        ensures
-            final(self).inv(),
-            !final(self).failed() ==> final(self).durable() == old(self).durable() && final(self).flushing() == old(
-                self,
-            ).flushing(),
-            done is Ok ==> !final(self).failed() && ptruncate_in(old(self)@, vol, ino, len, time) == Ok::<Space, Error>(
-                final(self)@,
-            ),
-    {
-        let size = self.size(vol, ino)?;
-        if len > FILE_MAX {
-            return Err(StoreError::Fs(Error::TooBig));
-        }
-        let kept = len % BLOCK;
-        if len >= size || kept == 0 {
-            return self.mutate(&Op::Edit { vol, edit: Edit::Truncate { ino, len, time } });
-        }
-        let ghost start = self@;
-        let floor = len - kept;
-        let edge = self.read(vol, ino, floor, kept as usize)?;
-        self.mutate(&Op::Edit { vol, edit: Edit::Truncate { ino, len: floor, time } })?;
-        let ghost cut = self@;
-        assert(edge@ =~= start[vol].tree[ino].data().subrange(floor as int, len as int));
-        self.pwrite_within(vol, ino, floor, edge.as_slice(), time, Ghost(allowed))?;
-        proof {
-            cut_then_write(start, cut, self@, vol, ino, len, floor, time);
-        }
-        Ok(())
-    }
-
     /// tightest contract
     pub fn pwrite(&mut self, vol: Vol, ino: Ino, off: u64, data: &[u8], time: u64, fsetid: bool) -> (done: Result<
         (),
@@ -317,28 +246,21 @@ impl<D: Disk> Store<D> {
         )
     }
 
-    /// tightest contract
-    pub fn ptruncate(&mut self, vol: Vol, ino: Ino, len: u64, time: u64, fsetid: bool) -> (done: Result<
-        (),
-        StoreError,
-    >)
+    /// any length: no data moves. error changes nothing
+    pub fn truncate(&mut self, vol: Vol, ino: Ino, len: u64, time: u64, fsetid: bool) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            done is Ok ==> ptruncate_by(old(self)@, vol, ino, len, time, fsetid) == Ok::<Space, Error>(final(self)@),
+            match done {
+                Ok(()) => truncate_by(old(self)@, vol, ino, len, time, fsetid) == Ok::<Space, Error>(final(self)@),
+                Err(_) => final(self)@ == old(self)@ && final(self).pending() == old(self).pending(),
+            },
     {
         if !fsetid && self.lends(vol, ino)? {
             return Err(StoreError::Fs(Error::Privileged));
         }
-        let ghost (durable, flushing) = (self.durable(), self.flushing());
-        self.ptruncate_within(
-            vol,
-            ino,
-            len,
-            time,
-            Ghost(|c: Crashed| recovered(c) == Some(durable) || recovered(c) == Some(durable + flushing)),
-        )
+        self.mutate(&Op::Edit { vol, edit: Edit::Truncate { ino, len, time } })
     }
 }
 

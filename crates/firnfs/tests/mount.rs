@@ -285,6 +285,54 @@ fn space_comes_back_after_overwrites() {
     assert_eq!(fs::read(bench.mnt().join("big")).unwrap(), block);
 }
 
+/// cut inside a block with no block free: was cut at the block's
+/// start, and the retry after reclaim zeroed what should have stayed
+#[test]
+fn a_cut_on_a_full_device_keeps_what_is_before_it() {
+    let Some(mut bench) = Bench::new("full") else {
+        return;
+    };
+    bench.mount();
+    let kept: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+    let victim = bench.mnt().join("victim");
+    fs::write(&victim, &kept).unwrap();
+    let fill = File::create(bench.mnt().join("fill")).unwrap();
+    let chunk = vec![0xaau8; 64 << 10];
+    while fill
+        .write_all_at(&chunk, fill.metadata().unwrap().len())
+        .is_ok()
+        && fill.sync_all().is_ok()
+    {}
+    drop(fill);
+    for len in [6000u64, 4097, 100] {
+        File::options()
+            .write(true)
+            .open(&victim)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        bench.unmount();
+        bench.mount();
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            kept[..len as usize],
+            "cut at {len}"
+        );
+    }
+    // grown again: zeros, not what was cut
+    File::options()
+        .write(true)
+        .open(&victim)
+        .unwrap()
+        .set_len(5000)
+        .unwrap();
+    bench.unmount();
+    bench.mount();
+    let grown = fs::read(&victim).unwrap();
+    assert_eq!(grown[..100], kept[..100]);
+    assert!(grown[100..].iter().all(|byte| *byte == 0));
+}
+
 /// forks match plain copies. sealed parent unchanged
 #[test]
 fn forks_agree_with_plain_copies() {

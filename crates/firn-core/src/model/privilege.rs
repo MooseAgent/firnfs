@@ -115,11 +115,11 @@ pub open spec fn pwrite_by(s: Space, vol: Vol, ino: Ino, off: u64, data: Seq<u8>
     }
 }
 
-pub open spec fn ptruncate_by(s: Space, vol: Vol, ino: Ino, len: u64, time: u64, fsetid: bool) -> Result<Space, Error> {
+pub open spec fn truncate_by(s: Space, vol: Vol, ino: Ino, len: u64, time: u64, fsetid: bool) -> Result<Space, Error> {
     if !fsetid && lends(s, vol, ino) {
         Err(Error::Privileged)
     } else {
-        ptruncate_in(s, vol, ino, len, time)
+        apply(s, Op::Edit { vol, edit: Edit::Truncate { ino, len, time } })
     }
 }
 
@@ -180,7 +180,7 @@ pub proof fn set_id_bytes_are_kept(s: Space, vol: Vol, ino: Ino, off: u64, data:
         lends(s, vol, ino),
     ensures
         pwrite_by(s, vol, ino, off, data, time, false) is Err,
-        ptruncate_by(s, vol, ino, len, time, false) is Err,
+        truncate_by(s, vol, ino, len, time, false) is Err,
 {
 }
 

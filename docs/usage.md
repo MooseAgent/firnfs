@@ -94,7 +94,6 @@ Set `FIRNFS_MOUNT_OPTIONS=--unshared` to run it without page sharing. `-test.run
 | --- | --- |
 | `--unshared` | Forks do not share cached pages, and opening a file costs no round trip |
 | `--relaxed` | `fsync` returns at once |
-| `--writeback-cache` | The kernel batches small writes |
 | `--io-uring` | Fail unless requests travel over io_uring |
 | `--commit-ms <n>` | Commit pending work every `n` milliseconds. Default 50 |
 | `--hash-budget <size>` | Data a commit hashes to save a second flush. Default 128K |
@@ -109,9 +108,11 @@ By default forks share the kernel's cached pages for files they have not changed
 - By default `fsync` commits before it returns.
 - With `--relaxed`, `fsync` returns at once. A crash can lose up to one commit interval of acknowledged work. Ordering still holds. This is unsafe for programs that acknowledge something to another machine after `fsync`.
 
-### Writeback cache
+### Writes held by the kernel
 
-With `--writeback-cache` the kernel batches small writes before sending them. Many small overwrites get faster. Create, unlink and `fsync` get slower, because the kernel then owns file times and sends them in requests of their own.
+A `write` returns once the kernel has the data in its cache. The kernel sends it on in batches: at `fsync`, when the file is closed, or after a few seconds. This is what ext4 does too, and `fsync` means the same as there.
+
+One thing follows for volumes. A volume is sealed as the server has it, and a write the kernel still holds for an open file is refused afterwards. Seal a volume when nothing has files open for writing in it, or run `sync -f <mountpoint>` first.
 
 ### io_uring
 

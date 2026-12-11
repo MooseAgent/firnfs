@@ -27,6 +27,9 @@ What firnfs does differently from other Linux filesystems, and what it cannot do
 - No rename or hard link from one volume to another. Both fail with `EXDEV`.
 - Inode numbers are per volume. Two volumes show the same number for a file one was forked with, on one device number. Tools that walk several volumes at once and match files by device and inode will take a file and its fork's changed copy for one file.
 - No access time. `atime` is reported as `mtime`.
+- The kernel keeps a regular file's size and times and tells the server. Its stamps come from a coarse clock, so two changes a few milliseconds apart can carry the same time.
+- A write the kernel still holds for an open file when its volume is sealed is refused afterwards. See [usage.md](usage.md#writes-held-by-the-kernel).
+- A dropped volume's number cannot be given to a new fork until the filesystem is mounted again. The kernel may still cache what was under it.
 - No POSIX ACLs. The two ACL attribute names are refused, because an ACL would be stored and not enforced. Other extended attributes are stored. A value is at most 64 KiB, and a node's names at most 64 KiB together.
 - No file locks beyond what the kernel does locally.
 - A directory's link count is 1.
@@ -38,6 +41,8 @@ What firnfs does differently from other Linux filesystems, and what it cannot do
 Forks share one page cache for the files they have not changed. The kernel was not designed for that, and it has costs. `firnfs mount --unshared` has none of them. [Sharing between forks](design.md#sharing-between-forks) explains why they happen.
 
 - Opening a file costs a round trip to the server.
+- When a fork first changes a file that has several names, its other names in that fork follow a moment later. Until the kernel has dropped them they show the file as the fork inherited it, content and link count. The window is the time one message takes to reach the kernel; the tests wait for it. See [roadmap.md](roadmap.md#before-it-holds-data-you-care-about).
+- When a fork removes, renames or links a name of a file it shares, the change time the kernel shows for that file moves in the other forks as well, until the kernel drops the inode. The stored time and every other attribute stay as they were.
 - A descriptor opened before a file's first change in its fork keeps reading the file the fork inherited.
 - A change through a read-only descriptor to a file the fork has not changed yet fails with `ESTALE`. The same change by path works. `systemd-tmpfiles` changes modes this way, so its `z` and `Z` lines fail on files that came with the image, with "Stale file handle". systemd itself boots and reports `running`.
 - A first change to a file made from outside a mount namespace takes off a mount that namespace has on the file. For a container that means a write from the host to a file such as `/etc/hosts` in the container's volume. We have not seen containerd or runc do this to a running container.
@@ -78,10 +83,6 @@ Forks share one page cache for the files they have not changed. The kernel was n
 - An image whose services depend on `systemd-tmpfiles` `z` or `Z` lines needs `--unshared`. See [Page sharing](#page-sharing).
 - containerd removes a snapshot in the background, so a removed container's volume is dropped a moment after the removal returns.
 - A snapshot's name and its volume are recorded in two places, containerd's database and the filesystem. A crash between the two can leave a volume no snapshot names. It is dropped when its number comes round again.
-
-## Options that are not ready
-
-- `--writeback-cache` fails two of the mount tests. One compares times at a finer grain than the kernel keeps them at when it owns them. In the other a file's link count reads 0 where it is 1, and the cause is not known yet. CI does not run the tests with this option.
 
 ## Platform
 

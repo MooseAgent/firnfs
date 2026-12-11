@@ -24,7 +24,8 @@ firnfs should become a filesystem you can put data you care about on, and a good
 2. Tests from outside: the POSIX test suites that apply, random file operations checked against a plain file for days, and crash runs on a real device.
 3. A smaller unproved shell. Attributes, directory listings, inode allocation, the lock, the table of kernel ids and the copy on first write are trusted. The last two decide which bytes a container sees and deserve a model of their own.
 4. Clear behaviour at the edges: a full device, an I/O error, a device that drops flushes.
-5. The benchmark scripts in the repository, so every number in [performance.md](performance.md) can be reproduced.
+5. The remaining benchmark scripts in the repository. `bench/cases.sh` and the container test reproduce their tables; the volume, overlayfs and `/usr` tables in [performance.md](performance.md) still come from scripts run by hand.
+6. The other names of a file a fork has just changed, redirected at once. Today they follow a moment later, see [limits.md](limits.md#page-sharing). A request that reaches the shared file in between should be sent back to look its name up again, the way a first write already is.
 
 ## Performance
 
@@ -32,11 +33,10 @@ firnfs should become a filesystem you can put data you care about on, and a good
 
 In the order the [container measurements](performance.md#containers) suggest:
 
-1. The kernel's writeback cache as the default. It removes the two requests that follow every write and batches small writes, and it is the largest single gain measured. First the link count that reads wrong under it has to be found, and the set-id rules checked against a kernel that holds writes back.
-2. A commit in one device write: the commit record at the end of the log write, in place of a separate head write. It is most of what an `fsync` costs the server.
-3. Directory entries returned with their attributes on a first listing, and no `opendir` at all, which needs a way to tell the kernel that the list of volumes changed.
-4. `copy_file_range` as shared blocks, so a copy inside a volume costs what a fork does.
-5. Opens that need no answer under page sharing. Today each one is a round trip so that a first write can be turned back by name.
+1. A commit in one device write: the commit record at the end of the log write, in place of a separate head write. It is most of what an `fsync` costs the server.
+2. Opens that need no answer under page sharing. Today each one is a round trip so that a first write can be turned back by name. They are the two requests a cached read of a small file still costs.
+3. `copy_file_range` as shared blocks, so a copy of a large file inside a volume costs what a fork does and takes no space. PostgreSQL 18 can copy a template database this way. For small files it replaces one write with one request, so it does not help trees of them.
+4. The requests the kernel sends on its own account: its stamp after every unlink, and the capability attribute it asks for before a write and after every change of owner. They are between a quarter and a half of the requests in removing or unpacking a tree, and nothing in the protocol turns them off today.
 
 ### In the server
 

@@ -13,7 +13,75 @@ firnfs is ahead where copies are involved. A fork takes 75 microseconds at any s
 
 It is level with ext4 and overlayfs at starting containers, at reading and writing file data, and at `fsync`.
 
-It is behind at work made of many small requests, because each one is a round trip to user space. Creating and removing files is several times slower than ext4, unpacking an image takes two to three times as long as on overlayfs, and PostgreSQL on a container's root commits about 60% as many transactions. This is not yet competitive with a mature in-kernel filesystem for metadata-heavy or write-heavy work.
+It is level with ext4 at builds, at a database on a plain mount, and at cached reads and status checks over io_uring. See [Work people pay for](#work-people-pay-for).
+
+It is behind at trees of small files, because each request is a round trip to user space. Unpacking, copying or removing one is three to four times slower than ext4 over io_uring and about seven times on `/dev/fuse`, and unpacking an image takes 1.7 to 2.5 times as long as on overlayfs. In a container PostgreSQL commits 55% to 75% as many transactions as on overlayfs. This is not yet competitive with a mature in-kernel filesystem for work made of small files.
+
+## Work people pay for
+
+`bench/cases.sh` runs the work firnfs is for, and the everyday work around it, on firnfs and on ext4 in a loop-mounted image beside it. Each case starts from what people do today without firnfs. Two runs on `/dev/fuse` and three over io_uring; CI runs the script on every push and puts the tables in the job's summary.
+
+### A sandbox from a prepared environment
+
+An agent or a CI job starts from a checked-out, built tree (Redis 7.2.4: 1,700 files, 64 MiB built), changes one file, and rebuilds. Today that is a copy of the tree, or a fresh checkout and a full build, which took 20 s here. Ten sandboxes, per sandbox:
+
+| | Copy on ext4 | Fork on firnfs |
+| --- | --- | --- |
+| Make it | 106 to 148 ms | 1.9 to 2.2 ms |
+| `git status`, one change, rebuild | 1.44 to 1.53 s | 1.45 to 1.61 s |
+| Space | 63.9 MiB | 26.4 MiB |
+| Discard it | 25 to 27 ms | 2.3 to 3.9 ms |
+
+The fork's 2 ms is the `firnfs fork` command with its durable commit. The copy grows with the tree and the fork does not. The 26 MiB is what the rebuild wrote: one object file and the binaries linked from it.
+
+### A fresh database for every test
+
+A 333 MiB PostgreSQL 16 fixture. Each test gets its own copy, runs one update and discards it. The usual way is `CREATE DATABASE ... TEMPLATE` inside one server. On firnfs the fixture's directory is a sealed volume, and a test forks it and starts a server on the fork.
+
+| Reset | Seconds per test |
+| --- | --- |
+| Template copy, on ext4 | 0.75 to 0.83 |
+| Template copy, on firnfs | 1.27 to 1.48 |
+| Fork and start a server, on firnfs | 0.24 to 0.25 |
+
+Nearly all of the 0.25 s is PostgreSQL starting and stopping. It does not grow with the fixture, and it works for any engine. The template copy does grow, and on firnfs it is slower than on ext4 because PostgreSQL 16 copies through 8 KiB reads and writes.
+
+### A quiet sandbox beside a busy one
+
+`git status` 200 times in one sandbox, alone and then while another unpacks and removes an archive in a loop. Milliseconds, median and 99th percentile:
+
+| | Alone | Beside the busy one |
+| --- | --- | --- |
+| ext4 | 4.4 to 4.9, 5.4 to 7.0 | 4.7 to 5.0, 8.5 to 10.4 |
+| firnfs, `/dev/fuse` | 5.8 to 6.4, 7.1 to 11.0 | 7.7 to 8.7, 12.9 to 13.0 |
+| firnfs, io_uring | 4.7 to 4.9, 7.1 to 7.6 | 5.0 to 5.5, 9.3 to 10.3 |
+
+This is two sandboxes on two cores. It says the one lock is not what a neighbour feels at this size. It says nothing about hundreds of sandboxes on many cores, which has not been run.
+
+### Everyday work
+
+The same command on both, with its `sync` charged to it. The ratio is firnfs over ext4, so below 1 is faster. Requests are what the firnfs server answered.
+
+| Work | `/dev/fuse` | io_uring | Requests |
+| --- | --- | --- | --- |
+| Build, 20 s | 1.00 to 1.01 | 0.97 to 1.03 | 24,000 |
+| Rebuild after one change, 3.3 s | 1.09 to 1.11 | 1.05 to 1.10 | 10,400 |
+| `git status`, again | 1.4 | 1.0 to 1.1 | 155 |
+| `git status`, after remount | 3.1 | 1.4 to 1.6 | 1,977 |
+| Search every file, again | 2.1 to 3.3 | 1.3 to 1.6 | 3,197 |
+| Search every file, after remount | 1.7 to 2.4 | 0.5 to 0.8 | 5,629 |
+| 2,000 SQLite inserts, each synced | 0.76 to 0.85 | 0.53 to 0.60 | 40,400 |
+| `pgbench -c 4`, write transactions | 0.88 | 0.88 to 1.03 | |
+| `pgbench -S -c 4`, read transactions | 0.98 to 0.99 | 0.94 to 0.99 | |
+| Clone a repository | 2.1 | 1.5 to 1.7 | 13,800 |
+| Check out another commit and back | 2.5 | 2.0 to 2.7 | 6,700 |
+| Unpack an archive of 1,600 files | 7.2 to 7.9 | 3.5 to 4.0 | 17,900 |
+| Copy the built tree | 6.8 to 6.9 | 4.4 to 4.5 | 29,200 |
+| Remove the copy | 6.0 to 6.7 | 3.1 to 3.6 | 7,900 |
+
+For `pgbench` the ratio is ext4 over firnfs, so that below 1 still means firnfs is slower. The `git status` rows are one or two runs.
+
+The rows sort by how many requests a second of the work sends. Builds, tests, a database and cached reads send few and are level with ext4. A tree of small files written, copied or removed sends 11 to 18 requests per file and is three to four times slower over io_uring, seven on `/dev/fuse`. Both images sit in the host's page cache, so "after remount" measures the filesystem's own caches, not the disk.
 
 ## Volumes
 
@@ -57,28 +125,28 @@ overlayfs copies a file to the top layer before the first write to it, and looks
 
 ## Containers
 
-The same work in containers on firnfs and on overlayfs, under one containerd 2.4.2 with runc. Three to five runs, most of them on an 8 or 12 GiB image file with every block written once. CI runs this on every push and puts the table in the job's summary.
+The same work in containers on firnfs and on overlayfs, under one containerd 2.4.2 with runc, on an 8 GiB image file with every block written once. One run per firnfs column at the current commit; the overlayfs column is the range of those two runs. CI runs this on every push and puts the table in the job's summary.
 
 | Workload | firnfs, `/dev/fuse` | firnfs, io_uring | overlayfs on ext4 |
 | --- | --- | --- | --- |
-| Unpack `python:3.13-slim` | 3.1 to 3.7 s | 1.6 to 2.3 s | 0.9 to 1.7 s |
-| Unpack `postgres:17` | 6.0 to 7.4 s | 3.4 to 5.5 s | 2.1 to 3.3 s |
-| Create, start and remove a container | 82 to 111 ms | 93 to 102 ms | 94 to 135 ms |
-| Start Python with seven imports, cached | 89 to 117 ms | 92 to 128 ms | 71 to 111 ms |
-| `cp -a` of Python's standard library, then `sync` | 0.75 to 0.90 s | 0.45 to 0.66 s | 0.06 to 0.59 s |
-| `find / -xdev`, cached | 0.06 s | 0.04 s | 0.01 s |
-| Read every file under `/usr` | 0.46 to 0.52 s | 0.32 to 0.35 s | 0.07 to 0.11 s |
-| `rm -rf` of the copy | 0.11 to 0.13 s | 0.08 to 0.09 s | 0.14 to 0.21 s |
-| `initdb` | 0.86 to 1.07 s | 0.66 to 0.75 s | 0.47 to 0.69 s |
-| `pgbench -i -s 20`, which loads 2 million rows | 4.4 to 5.3 s | 3.5 to 3.8 s | 1.6 to 2.2 s |
-| `pgbench -c 4`, write transactions | 2,400 to 3,000 /s | 3,400 to 4,700 /s | 5,300 to 7,600 /s |
-| `pgbench -S -c 4`, read transactions | 14,600 to 20,900 /s | 29,300 to 33,100 /s | 40,000 to 83,700 /s |
-| Commit the loaded database as a layer | under 10 ms | under 10 ms | under 10 ms |
-| Start PostgreSQL in a container on that layer | 111 to 117 ms | 111 ms | 108 to 110 ms |
-| First update and checkpoint in that container | 71 to 112 ms | 71 to 73 ms | 250 to 800 ms |
-| `pgbench -c 4` in that container | 2,400 to 3,500 /s | 4,100 to 4,800 /s | 5,100 to 7,200 /s |
+| Unpack `python:3.13-slim` | 3.95 s | 2.89 s | 1.20 to 1.57 s |
+| Unpack `postgres:17` | 6.64 s | 5.05 s | 2.90 to 2.97 s |
+| Create, start and remove a container | 101 ms | 110 ms | 111 ms |
+| Start Python with seven imports, cached | 122 ms | 147 ms | 97 to 108 ms |
+| `cp -a` of Python's standard library, then `sync` | 0.72 s | 0.65 s | 0.08 to 0.09 s |
+| `find / -xdev`, cached | 0.03 s | 0.03 s | 0.01 s |
+| Read every file under `/usr` | 0.27 s | 0.28 s | 0.09 to 0.10 s |
+| `rm -rf` of the copy | 0.15 s | 0.07 s | 0.57 to 0.64 s |
+| `initdb` | 0.92 s | 0.88 s | 0.66 to 0.67 s |
+| `pgbench -i -s 20`, which loads 2 million rows | 2.87 s | 3.06 s | 2.06 to 2.07 s |
+| `pgbench -c 4`, write transactions | 3,049 /s | 4,118 /s | 5,505 to 5,530 /s |
+| `pgbench -S -c 4`, read transactions | 39,259 /s | 36,053 /s | 61,590 to 63,612 /s |
+| Commit the loaded database as a layer | 0.01 s | 0.01 s | under 0.01 s |
+| Start PostgreSQL in a container on that layer | 116 ms | 113 ms | 110 ms |
+| First update and checkpoint in that container | 126 ms | 102 ms | 346 to 350 ms |
+| `pgbench -c 4` in that container | 2,526 /s | 3,605 /s | 5,289 to 5,321 /s |
 
-Without page sharing the cached Python start took 94 to 101 ms on both transports. The other rows were within the noise of the shared ones.
+Three to five runs before the writeback cache was always on had read transactions at 14,600 to 20,900 per second on `/dev/fuse` and 29,300 to 33,100 over io_uring, and the load at 4.4 to 5.3 s and 3.5 to 3.8 s. Unpacking did not get faster: `python:3.13-slim` over io_uring took 1.6 to 2.3 s in those runs and 2.9 s in this one. In this run the server spent 170 microseconds in each write of the unpack, against 8 in the same work on a quiet mount, which we have not explained.
 
 firnfs is ahead where a container first writes to a large file of its image, and level at starting containers. It is behind at everything that is many small requests.
 
@@ -152,14 +220,17 @@ Over `/dev/fuse` a round trip costs about 28 microseconds on this VM when the se
 `firnfs stats` counts the requests a mount served, and the container test records them for each row.
 
 - Unpacking an image sends about 17 requests per file. containerd sets owner, mode and times in separate calls, and the kernel asks for the capability attribute again after each one. Our reading of the kernel is that a reply with attributes makes it forget that the file has none; that was not checked against this kernel's source.
-- A database commit is a write and an `fsync`, and after a write the kernel asks for the file's size again and then for its capability attribute. One run sent 85,000 requests for 30,000 transactions.
+- A database commit is a write and an `fsync`. One run sent 51,700 writes and 31,600 `fsync` for about 41,000 transactions, and little else.
 - With page sharing every open and close is a round trip, and so is every `ioctl` on a file, which Python sends for files it opens. A cached Python start sends 160 opens, 160 closes and 120 ioctls.
-- A cached directory listing costs an `opendir` and a `releasedir`.
+- A cached directory listing costs nothing, and a cached `git status` of 1,700 files sends 155 requests.
+- After an unlink, and before a change of owner, mode or times, the kernel sends the file's times in a request of its own. Unpacking sends four to six `setattr` per file, about three of them the program's own calls.
 - The first write to a file after its attributes were fetched costs one more round trip: the kernel asks whether the file has capabilities to drop, and remembers the answer.
 
 ### The writeback cache
 
-The kernel's writeback cache is off by default. With `--writeback-cache` the kernel keeps size and times itself, asks for neither, and batches small writes. Over io_uring the container run then did 5,240 write transactions and 50,000 read transactions per second, loaded the database in 2.6 s and unpacked `postgres:17` in 3.7 s. Random 4 KiB overwrites through the mount rose to between 66,000 and 91,000 per second. The kernel then sends file times in requests of their own: create fell by about 20%, unlink by 35%, and append with `fsync` by 40%. The option fails two of the mount tests today, see [limits.md](limits.md#options-that-are-not-ready), so it is not the default.
+The kernel's writeback cache is always on. The kernel keeps size and times itself, asks for neither, and batches small writes. `bench/cases.sh` on `/dev/fuse` before and after it became the only mode, together with cached listings and volume names: SQLite inserts went from 1.35 times ext4's time to 0.76 to 0.85, `pgbench` reads from 0.74 of ext4's rate to 0.98, a template copy of the 333 MiB database from 3.4 s to between 1.3 and 1.5 s, a cached search of every file from 5.1 times to between 2.1 and 3.3, and the quiet sandbox's median `git status` from 8.2 ms to about 6. The before figures are one run.
+
+The price is the times the kernel now sends in requests of their own. Removing a tree went from 4.7 times ext4's time to between 6.0 and 6.7, and unpacking an image in a container did not get faster.
 
 ### Commit
 
@@ -181,7 +252,8 @@ Closing the gap needs fewer requests per operation, direct I/O to the device so 
 
 | Numbers | How |
 | --- | --- |
+| Work people pay for | `sudo bench/cases.sh target/release/firnfs`, with io_uring on or off |
 | The store alone | `cargo run --release --example bench -- <scratch image path>` |
 | Containers | `-test.run Workloads` in `snapshotter/`, see [usage.md](usage.md#containerd) |
 | Requests per operation | `firnfs stats <mountpoint>` |
-| Volumes, overlayfs, ext4, the `/usr` tree, tools | Scripts run by hand that are not in the repository yet |
+| Volumes, overlayfs, the older ext4 rows, the `/usr` tree, tools | Scripts run by hand that are not in the repository yet |

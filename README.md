@@ -93,10 +93,19 @@ Beside overlayfs on ext4, same machine:
 | First 4 KiB write to a 4 GiB file from the layer below | 0.3 ms | 7.2 s |
 | Look up a missing name, 30 layers | 184,000 /s | 15,000 /s |
 | Look up a missing name, 1 layer | 164,000 /s | 262,000 /s |
-| Create, start and remove a container | 93 to 102 ms | 94 to 135 ms |
-| First update in a container on a loaded PostgreSQL database | 71 to 73 ms | 250 to 800 ms |
-| `pgbench`, write transactions on the container's root | 3,400 to 4,700 /s | 5,300 to 7,600 /s |
-| Unpack `postgres:17` | 3.4 to 5.5 s | 2.1 to 3.3 s |
+| Create, start and remove a container | 110 ms | 111 ms |
+| First update in a container on a loaded PostgreSQL database | 102 ms | 350 ms |
+| `pgbench`, write transactions on the container's root | 4,118 /s | 5,505 /s |
+| Unpack `postgres:17` | 5.05 s | 2.97 s |
+
+Beside what people do without it, on ext4:
+
+| | firnfs | ext4 |
+| --- | --- | --- |
+| A sandbox from a built tree of 64 MiB | 2 ms, a fork | 106 to 148 ms, a copy |
+| A fresh 333 MiB PostgreSQL database for a test | 0.25 s, a fork and a server | 0.75 to 0.83 s, a template copy |
+| Build in the sandbox | 20.0 to 20.5 s | 19.4 to 21.1 s |
+| Unpack an archive of 1,600 small files | 0.21 to 0.25 s | 0.06 to 0.07 s |
 
 Beside ext4 on the same disk:
 
@@ -108,7 +117,7 @@ Beside ext4 on the same disk:
 
 firnfs does not copy files and does not get slower with depth. Reading and writing data is close to ext4. Work that is many small requests is slower, because each request is a round trip to user space.
 
-Results collected on a 2-core cloud VM running Linux 6.18, with firnfs over io_uring. Runs there vary by up to a factor of two. The container rows come from `snapshotter/workloads_test.go`, which CI also runs. [docs/performance.md](docs/performance.md) has the method, the other workloads, and where the time goes.
+Results collected on a 2-core cloud VM running Linux 6.18, with firnfs over io_uring. Runs there vary by up to a factor of two. The container rows come from `snapshotter/workloads_test.go` and the sandbox and database rows from `bench/cases.sh`; CI runs both. [docs/performance.md](docs/performance.md) has the method, the other workloads, and where the time goes.
 
 ## What is proved
 

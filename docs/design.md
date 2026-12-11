@@ -126,7 +126,7 @@ That lookup names the directory, so it names the fork. firnfs makes the file the
 ### What sharing costs
 
 - The server has to answer `open`, which it otherwise leaves to the kernel. That is one more round trip per open and one for the close. See [performance.md](performance.md).
-- A descriptor opened before a file's first change in its fork keeps reading the shared file. A file's first change behaves like a replacement by rename, with the inode number kept. overlayfs documents the same behaviour for shared memory maps. Every later open sees the fork's file, and so does every other name of it: the kernel is told to drop them.
+- A descriptor opened before a file's first change in its fork keeps reading the shared file. A file's first change behaves like a replacement by rename, with the inode number kept. overlayfs documents the same behaviour for shared memory maps. Every later open sees the fork's file, and so does every other name of it once the kernel has dropped them, a moment later: see [limits.md](limits.md#page-sharing).
 - A change through a descriptor that was opened read-only, such as `fchmod`, fails with `ESTALE` on a file its fork has not changed. The kernel retries by path only. The same goes for a path through `/proc/self/fd` to a descriptor opened with `O_PATH`, which is how `systemd-tmpfiles` changes modes and owners: a `z` line for a file that came with the image fails. Changes to directories, and to files the fork has already changed, are not affected.
 - A file's first change gives its name a new kernel inode, and the kernel takes off whatever was mounted on the old one, as it does when a file on a network filesystem is replaced under a mount. Docker and Kubernetes mount `/etc/hosts`, `/etc/resolv.conf` and `/etc/hostname` over files in the root. A write from inside the container goes to the mounted file and leaves the one underneath alone. A write to the file underneath, from the host through the volume's directory, takes the container's mount off.
 - Two forks that lock an inherited file through read-only descriptors lock one kernel inode, and so each other. A lock taken through a descriptor opened for writing is the fork's own.
@@ -139,6 +139,34 @@ That lookup names the directory, so it names the fork. firnfs makes the file the
 FUSE passthrough to a backing file shares the backing file's cache, but the kernel ties an inode to one backing file while it is open, so a writer cannot switch it under a reader.
 
 Extent maps for passthrough (FUSE 7.47) would share at block granularity with an inode per fork, which is the better answer. So far they work on DAX devices only.
+
+## What the kernel caches
+
+Every request is a round trip to user space, so firnfs lets the kernel answer what it can, and corrects it only where it would otherwise be wrong.
+
+### Names and attributes
+
+Inside a volume the kernel is the only writer, so a name or an attribute it holds stays true, and it may keep them for an hour. Two things change behind it: a fork or a drop changes the top directory, and a file's first change in a fork changes which inode its names lead to. For those the server tells the kernel what to drop.
+
+There are two kinds of message. One drops a name. It takes the directory's lock in the kernel, which a request the server has not answered yet may hold, so it goes from a thread of its own and arrives a moment later. The other makes the kernel ask for an inode's attributes again. It takes no lock a request can hold, so the server sends it before the reply, and the caller's next call already asks.
+
+A drop uses the second kind on the volume's root. A later walk through the name checks the root's permissions first, is told the volume is gone, and looks the name up again. So volume names are cached like any other, and a dropped one stops resolving when the drop returns.
+
+### Listings
+
+The server answers the first `opendir` with `ENOSYS`. The kernel then sends neither it nor `releasedir`, keeps each listing in the directory's cached pages, and at the start of a listing compares the directory's change count and mtime with the ones it cached. Changes inside a volume go through the kernel and move the count. The top directory's mtime moves at every fork and drop, and the kernel is made to ask for it.
+
+A listing answers what a lookup of each entry would (`READDIRPLUS`) when the kernel expects lookups to follow, so a walk that looks at every entry costs a request per listing, not per entry. Each such entry holds one kernel reference, as a lookup does.
+
+### Writes and times
+
+The kernel's writeback cache is on: a `write` returns once the kernel has the page, and pages reach the server in batches. The kernel then owns a regular file's size and times and sends the times in requests of their own. A write that comes from the cache keeps the times the store has, so the store ends with the kernel's.
+
+After an unlink, a rename or a link the kernel stamps the file and sends the stamp. When a fork still shares the file with its sealed parent, the stamp arrives for the shared inode. The operation has already stamped the fork's copy, so the server answers and stores nothing. By then the kernel has also taken a link off the shared inode, which every fork sees, so the server makes it ask for the attributes again.
+
+### What this rests on
+
+The kernel behaviour above was read in the Linux 6.18 source (`fs/fuse/dir.c`, `readdir.c`, `inode.c`, `file.c`). Most of it is not a documented interface. The mount tests check each consequence: listings after changes, forks and drops, link counts in other forks after an unlink, and a dropped volume's name. CI runs them on its kernel.
 
 ## Set-id files
 

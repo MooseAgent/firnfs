@@ -182,6 +182,19 @@ impl Volumes {
         }
     }
 
+    pub fn open(&self, vol: Vol, Ghost(body): Ghost<Seq<u8>>) -> (open: Result<(), Error>)
+        requires
+            self.inv(body),
+        ensures
+            open == model::open_at(self.space(body), vol),
+    {
+        match self.get(vol, Ghost(body)) {
+            Some(v) if v.sealed => Err(Error::ReadOnly),
+            Some(_) => Ok(()),
+            None => Err(Error::NotFound),
+        }
+    }
+
     pub fn lends(&self, vol: Vol, ino: Ino, Ghost(body): Ghost<Seq<u8>>) -> (yes: bool)
         requires
             self.inv(body),

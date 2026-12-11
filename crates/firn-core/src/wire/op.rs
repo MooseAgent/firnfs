@@ -339,6 +339,7 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
 pub fn op_len(op: &StoredOp) -> (len: Option<usize>)
     ensures
         len matches Some(len) ==> len == enc_op(op@).len(),
+        (op@ matches Op::Edit { edit, .. } && edit is Write) ==> len == Some(WRITE_LEN),
 {
     let (s, t) = match op {
         Op::Edit { edit: Edit::Create { at, .. }, .. } => (at.name.len(), 0),

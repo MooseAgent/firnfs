@@ -218,7 +218,8 @@ impl State {
         self.volume(vol)?.fs.nodes().get(ino)
     }
 
-    /// full device may be garbage: checkpoint once, retry
+    /// full device may be garbage: checkpoint once, retry.
+    /// sound: a store operation that fails changed nothing
     fn retrying<T>(
         &mut self,
         mut attempt: impl FnMut(&mut Self) -> Result<T, StoreError>,
@@ -244,7 +245,6 @@ impl State {
         self.store.read(vol, ino, off, len)
     }
 
-    /// retry repeats the applied part: harmless
     pub fn write(
         &mut self,
         vol: Vol,

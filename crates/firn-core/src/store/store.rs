@@ -12,8 +12,10 @@ use crate::disk::DiskView;
 use crate::disk::{Crashed, Disk, Done, Extent, IoError, Pending};
 use crate::hash::Hasher;
 #[cfg(verus_keep_ghost)]
-use crate::model::{apply, file_at, init, lends, lookup, read, replay, tree_of};
-use crate::model::{Edit, Error, Ino, Op, Space, Vol, BLOCK, FILE_MAX};
+use crate::model::FILE_MAX;
+#[cfg(verus_keep_ghost)]
+use crate::model::{apply, file_at, init, lends, lookup, open_at, read, replay, tree_of};
+use crate::model::{Edit, Error, Ino, Op, Space, Vol, BLOCK};
 #[cfg(verus_keep_ghost)]
 use crate::model::{Link, SpecOp};
 #[cfg(verus_keep_ghost)]
@@ -21,7 +23,7 @@ use crate::stored::{extent, resolve, resolve_all};
 use crate::stored::{SpecStoredOp, StoredOp};
 use crate::tree::{ReadError, Volumes};
 #[cfg(verus_keep_ghost)]
-use crate::wire::{all_encodable, dec_log, enc_log};
+use crate::wire::{all_encodable, dec_log, enc_log, enc_op};
 use crate::wire::{op_len, put_op, Head, WRITE_LEN};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -30,7 +32,7 @@ use vstd::slice::slice_subrange;
 
 verus! {
 
-/// writes go through `write_run`: data on device first
+/// writes go through `pwrite`: data on device first
 pub open spec fn writes(op: SpecStoredOp) -> bool {
     op matches Op::Edit { edit, .. } && edit is Write
 }
@@ -177,6 +179,11 @@ impl<D: Disk> Store<D> {
         }
     }
 
+    /// log bytes free for more pending ops
+    pub(super) open spec fn room(&self) -> int {
+        self.layout.room - self.reach() - self.held@.len() - self.wait@.len() - self.pend@.len()
+    }
+
     /// writes since flush began miss log and batch data
     pub(super) open spec fn clear(late: Set<int>, layout: Layout, flushing: Seq<SpecStoredOp>) -> bool {
         &&& forall|a: int| #[trigger] late.contains(a) ==> a >= layout.data_at
@@ -277,7 +284,7 @@ impl<D: Disk> Store<D> {
         assert(resolve_all(self.all(), body) =~= self.durable() + self.flushing() + self.pending());
     }
 
-    /// memory only. writes go through `write_run`
+    /// memory only. writes go through `pwrite`
     pub fn mutate(&mut self, op: &StoredOp) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),
@@ -317,6 +324,21 @@ impl<D: Disk> Store<D> {
         self.record(op, none.as_slice())
     }
 
+    pub(super) fn free(&self) -> (free: u64)
+        requires
+            self.inv(),
+            !self.failed,
+        ensures
+            free == self.room(),
+    {
+        let reach = if self.flying {
+            self.next.len
+        } else {
+            self.head.len
+        };
+        self.layout.room - reach - self.held.len() as u64 - self.wait.len() as u64 - self.pend.len() as u64
+    }
+
     /// `chunk`: op's data, already on device
     pub(super) fn record(&mut self, op: &StoredOp, chunk: &[u8]) -> (done: Result<(), StoreError>)
         requires
@@ -334,23 +356,29 @@ impl<D: Disk> Store<D> {
                     let did = resolve(op@, old(self).disk.model().body);
                     &&& apply(old(self)@, did) == Ok::<Space, Error>(final(self)@)
                     &&& final(self).pending() == old(self).pending().push(did)
+                    &&& final(self).room() == old(self).room() - enc_op(op@).len()
                 },
                 Err(e) => {
                     &&& final(self)@ == old(self)@
                     &&& final(self).pending() == old(self).pending()
+                    &&& final(self).room() == old(self).room()
                     &&& e matches StoreError::Fs(e) ==> apply(
                         old(self)@,
                         resolve(op@, old(self).disk.model().body),
                     ) == Err::<Space, Error>(e)
+                    // a placed write with room fails only as the model says
+                    &&& e is Fs || !(writes(op@) && WRITE_LEN <= old(self).room() && old(self).image.placed(
+                        extent(op@),
+                    ))
                 },
             },
     {
-        let reach = if self.flying {
-            self.next.len
-        } else {
-            self.head.len
-        };
-        let free = self.layout.room - reach - self.held.len() as u64 - self.wait.len() as u64 - self.pend.len() as u64;
+        let free = self.free();
+        proof {
+            if writes(op@) {
+                crate::wire::write_has_fixed_len(op@);
+            }
+        }
         match op_len(op) {
             Some(len) if len as u64 <= free => {},
             _ => return Err(StoreError::NoSpace),
@@ -380,54 +408,6 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// one run of free blocks. returns bytes taken, caller repeats.
-    /// only free blocks written: crash-safe at any point
-    pub fn write_run_within(
-        &mut self,
-        vol: Vol,
-        ino: Ino,
-        off: u64,
-        data: &[u8],
-        time: u64,
-        Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
-    ) -> (done: Result<usize, StoreError>)
-        requires
-            old(self).inv(),
-            data.len() > 0,
-            forall|c: Crashed|
-                (recovered(c) == Some(old(self).durable()) || recovered(c) == Some(
-                    old(self).durable() + old(self).flushing(),
-                )) ==> #[trigger] allowed(c),
-        ensures
-            final(self).inv(),
-            !final(self).failed() ==> final(self).durable() == old(self).durable() && final(self).flushing()
-                == old(self).flushing(),
-            match done {
-                Ok(n) => {
-                    let op = Op::Edit { vol, edit: Edit::Write { ino, off, data: data@.take(n as int), time } };
-                    &&& !final(self).failed()
-                    &&& 0 < n <= data.len()
-                    &&& apply(old(self)@, op) == Ok::<Space, Error>(final(self)@)
-                    &&& final(self).pending() == old(self).pending().push(op)
-                },
-                Err(_) => final(self).failed() || (final(self)@ == old(self)@ && final(self).pending() == old(
-                    self,
-                ).pending()),
-            },
-    {
-        if self.failed {
-            return Err(StoreError::Io);
-        }
-        if data.len() as u64 > FILE_MAX {
-            return Err(StoreError::Fs(Error::TooBig));
-        }
-        let run = self.place(data, Ghost(allowed))?;
-        let n = run.len as usize;
-        let op = Op::Edit { vol, edit: Edit::Write { ino, off, data: run, time } };
-        self.record(&op, slice_subrange(data, 0, n))?;
-        Ok(n)
-    }
-
     /// no op names the run yet: histories read as before
     pub(super) fn place(&mut self, data: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (run: Result<
         Extent,
@@ -445,21 +425,24 @@ impl<D: Disk> Store<D> {
             final(self).inv(),
             !final(self).failed() ==> final(self)@ == old(self)@ && final(self).durable() == old(self).durable()
                 && final(self).flushing() == old(self).flushing() && final(self).pending() == old(self).pending(),
+            !final(self).failed() ==> final(self).room() == old(self).room() && final(self).image.extends(
+                &old(self).image,
+            ),
             match run {
                 Ok(run) => {
+                    let (was, now) = (old(self).disk.model().body, final(self).disk.model().body);
                     &&& !final(self).failed()
                     &&& 0 < run.len <= data.len()
-                    &&& run.of(final(self).disk.model().body) == data@.take(run.len as int)
+                    &&& run.len == data.len() || run.len % BLOCK == 0
+                    &&& run.of(now) == data@.take(run.len as int)
+                    &&& final(self).image.placed(run)
+                    &&& run.frames(was, now)
+                    &&& final(self).image.took(&old(self).image, run)
                 },
-                Err(_) => true,
+                Err(_) => !final(self).failed() ==> final(self).disk.model().body == old(self).disk.model().body,
             },
     {
-        let reach = if self.flying {
-            self.next.len
-        } else {
-            self.head.len
-        };
-        let free = self.layout.room - reach - self.held.len() as u64 - self.wait.len() as u64 - self.pend.len() as u64;
+        let free = self.free();
         if free < WRITE_LEN as u64 {
             return Err(StoreError::NoSpace);
         }
@@ -487,8 +470,21 @@ impl<D: Disk> Store<D> {
             self.failed = true;
             return Err(StoreError::Io);
         }
+        let ghost took = run;
         let run = Extent { addr: run.addr, len: n as u64 };
         assert(run.of(written.body) =~= data@.take(n as int));
+        proof {
+            assert(run.frames(idle.body, written.body));
+            assert(self.layout.in_data(run.addr + run.len - 1));
+            assert(self.image.took(&before, run)) by {
+                assert forall|a: int|
+                    #![trigger self.image.marked(a)]
+                    #![trigger before.marked(a)]
+                    run.holds(a) implies !before.marked(a) && self.image.marked(a) by {
+                    assert(took.addr <= a < took.addr + took.len);
+                }
+            }
+        }
         Ok(run)
     }
 
@@ -545,6 +541,26 @@ impl<D: Disk> Store<D> {
             return Err(StoreError::Io);
         }
         Ok(self.image.lends(vol, ino, Ghost(self.all()), Ghost(self.disk.model().body)))
+    }
+
+    /// Err: volume missing or sealed
+    pub fn open(&self, vol: Vol) -> (open: Result<(), StoreError>)
+        requires
+            self.inv(),
+        ensures
+            match open {
+                Ok(()) => !self.failed() && open_at(self@, vol) is Ok,
+                Err(StoreError::Fs(e)) => !self.failed() && open_at(self@, vol) == Err::<(), Error>(e),
+                Err(_) => true,
+            },
+    {
+        if self.failed {
+            return Err(StoreError::Io);
+        }
+        match self.image.open(vol, Ghost(self.all()), Ghost(self.disk.model().body)) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(StoreError::Fs(e)),
+        }
     }
 
     pub fn size(&self, vol: Vol, ino: Ino) -> (size: Result<u64, StoreError>)
@@ -644,25 +660,6 @@ impl<D: Disk> Store<D> {
     {
         let ghost found = recovered(Crashed { head: disk.model().head, body: disk.model().body });
         Self::recover_within(disk, Ghost(|c: Crashed| recovered(c) == found))
-    }
-
-    /// tightest contract
-    pub fn write_run(&mut self, vol: Vol, ino: Ino, off: u64, data: &[u8], time: u64) -> (done: Result<usize, StoreError>)
-        requires
-            old(self).inv(),
-            data.len() > 0,
-        ensures
-            final(self).inv(),
-    {
-        let ghost (durable, flushing) = (self.durable(), self.flushing());
-        self.write_run_within(
-            vol,
-            ino,
-            off,
-            data,
-            time,
-            Ghost(|c: Crashed| recovered(c) == Some(durable) || recovered(c) == Some(durable + flushing)),
-        )
     }
 
     /// tightest contract

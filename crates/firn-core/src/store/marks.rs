@@ -111,6 +111,9 @@ impl Marks {
             final(self).inv(),
             final(self).extends(old(self)),
             ok ==> forall|a: int| at.addr <= a < at.addr + at.len ==> #[trigger] final(self).marked(a),
+            at.len > 0 && final(self).layout().in_data(at.addr as int) && final(self).layout().in_data(
+                at.addr + at.len - 1,
+            ) ==> ok,
     {
         if at.len == 0 {
             return true;

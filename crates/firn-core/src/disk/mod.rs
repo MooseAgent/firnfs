@@ -270,6 +270,16 @@ impl Extent {
     pub open spec fn within(self, size: nat) -> bool {
         self.addr + self.len <= size
     }
+
+    pub open spec fn holds(self, a: int) -> bool {
+        self.addr <= a < self.addr + self.len
+    }
+
+    /// `now` differs from `was` inside only
+    pub open spec fn frames(self, was: Seq<u8>, now: Seq<u8>) -> bool {
+        &&& now.len() == was.len()
+        &&& forall|a: int| 0 <= a < was.len() && !self.holds(a) ==> #[trigger] now[a] == was[a]
+    }
 }
 
 /// write must prove its crash states are in `allowed`

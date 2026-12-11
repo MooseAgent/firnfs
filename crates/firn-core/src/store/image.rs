@@ -6,7 +6,7 @@ use crate::disk::below;
 use crate::disk::{Disk, Extent};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
-    apply, file_at, init, lends, lookup, read, replay, tree_of, Link, Space, SpecOp, BLOCK,
+    apply, file_at, init, lends, lookup, open_at, read, replay, tree_of, Link, Space, SpecOp, BLOCK,
 };
 use crate::model::{Error, Ino, Vol};
 #[cfg(verus_keep_ghost)]
@@ -111,6 +111,19 @@ impl Image {
         image
     }
 
+    /// run of data blocks: a Write naming it fails only as the model says
+    pub open spec fn placed(&self, at: Extent) -> bool {
+        at.len > 0 && self.layout().in_data(at.addr as int) && self.layout().in_data(at.addr + at.len - 1)
+    }
+
+    /// run was free in `old`
+    pub open spec fn took(&self, old: &Image, run: Extent) -> bool {
+        forall|a: int|
+            #![trigger self.marked(a)]
+            #![trigger old.marked(a)]
+            run.holds(a) ==> !old.marked(a) && self.marked(a)
+    }
+
     /// taken blocks are marked
     pub fn take(&mut self, want: u64, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (run:
         Option<Extent>)
@@ -122,7 +135,10 @@ impl Image {
             final(self).extends(old(self)),
             final(self).same_vols(old(self)),
             final(self).space(body) == old(self).space(body),
-            run matches Some(run) ==> 0 < run.len <= want * BLOCK && run.len % BLOCK == 0 && run.within(body.len()),
+            run matches Some(run) ==> 0 < run.len <= want * BLOCK && run.len % BLOCK == 0 && run.within(body.len())
+                && final(self).layout().in_data(run.addr as int) && final(self).layout().in_data(
+                run.addr + run.len - 1,
+            ),
             forall|a: int|
                 #![trigger final(self).marked(a)]
                 #![trigger old(self).marked(a)]
@@ -187,6 +203,7 @@ impl Image {
                         Space,
                         Error,
                     >(e)
+                    &&& e is Fs || !old(self).placed(extent(op@))
                 },
             },
     {
@@ -319,6 +336,16 @@ impl Image {
             },
     {
         self.vols.size(vol, ino, Ghost(body))
+    }
+
+    pub fn open(&self, vol: Vol, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (open:
+        Result<(), Error>)
+        requires
+            self.inv(ops, body),
+        ensures
+            open == open_at(self.space(body), vol),
+    {
+        self.vols.open(vol, Ghost(body))
     }
 
     pub fn lends(&self, vol: Vol, ino: Ino, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (yes:

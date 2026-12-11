@@ -543,6 +543,93 @@ fn checkpoint_rebuilds_every_volume() {
     }
 }
 
+/// full device: a write that does not fit and a cut inside a block.
+/// neither may leave a part behind for a retry to build on
+#[test]
+fn a_failed_operation_changes_nothing() {
+    let disk = SimDisk::new(8 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let meta = Meta {
+        mode: 0o100644,
+        rdev: 0,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+        ctime: 0,
+    };
+    let (vol, kept, fill) = (1, 2, 3);
+    let fork = Op::Fork {
+        from: SCRATCH,
+        to: vol,
+    };
+    store.mutate(&fork).unwrap();
+    for (ino, name) in [(kept, "kept"), (fill, "fill")] {
+        let at = Link {
+            dir: ROOT,
+            name: name.as_bytes().to_vec(),
+        };
+        let edit = Edit::Create {
+            at,
+            ino,
+            dir: false,
+            meta,
+        };
+        store.mutate(&Op::Edit { vol, edit }).unwrap();
+    }
+    let bytes: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+    store.pwrite(vol, kept, 0, &bytes, 0, true).unwrap();
+    let chunk = vec![0xaa; 64 << 10];
+    while store.free_blocks() > 3 {
+        let off = store.size(vol, fill).unwrap();
+        let fits = chunk
+            .len()
+            .min((store.free_blocks() - 3) as usize * BLOCK as usize);
+        store
+            .pwrite(vol, fill, off, &chunk[..fits], 0, true)
+            .unwrap();
+    }
+    store.commit().unwrap();
+
+    // three blocks free, five asked: the first three must not stay
+    let before = dump(&store);
+    let off = store.size(vol, fill).unwrap();
+    let refused = store.pwrite(vol, fill, off, &chunk[..5 * BLOCK as usize], 0, true);
+    assert!(matches!(refused, Err(StoreError::NoSpace)));
+    assert_eq!(dump(&store), before);
+    store.checkpoint().unwrap();
+    assert_eq!(
+        store.free_blocks(),
+        3,
+        "blocks staged for the refused write stayed taken"
+    );
+    store
+        .pwrite(vol, fill, off, &chunk[..3 * BLOCK as usize], 0, true)
+        .unwrap();
+    assert_eq!(store.free_blocks(), 0);
+
+    for len in [6000u64, 4097, 100] {
+        store.truncate(vol, kept, len, 0, true).unwrap();
+        store.checkpoint().unwrap();
+        assert_eq!(
+            store.read(vol, kept, 0, usize::MAX).unwrap(),
+            bytes[..len as usize]
+        );
+    }
+    store.truncate(vol, kept, 5000, 0, true).unwrap();
+    store.commit().unwrap();
+    let recovered = Store::recover(disk.crash(&mut Rng(3))).unwrap();
+    let grown = recovered.read(vol, kept, 0, usize::MAX).unwrap();
+    assert_eq!(grown[..100], bytes[..100]);
+    assert!(grown.len() == 5000 && grown[100..].iter().all(|byte| *byte == 0));
+
+    // sealed: refused before any block is taken
+    store.mutate(&Op::Seal { vol }).unwrap();
+    let free = store.free_blocks();
+    let sealed = store.pwrite(vol, kept, 0, &bytes, 0, true);
+    assert!(matches!(sealed, Err(StoreError::Fs(_))));
+    assert_eq!(store.free_blocks(), free);
+}
+
 /// multi-chunk file overwritten, cut, grown across checkpoints
 #[test]
 fn a_checkpoint_restates_a_big_file_by_what_changed() {

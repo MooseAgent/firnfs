@@ -16,9 +16,10 @@ const (
 	ioWrite = 1
 	ioRead  = 2
 
-	forkRequest = (ioRead|ioWrite)<<30 | 16<<16 | 0xfe<<8 | 1
-	sealRequest = ioWrite<<30 | 8<<16 | 0xfe<<8 | 2
-	dropRequest = ioWrite<<30 | 8<<16 | 0xfe<<8 | 3
+	forkRequest  = (ioRead|ioWrite)<<30 | 16<<16 | 0xfe<<8 | 1
+	sealRequest  = ioWrite<<30 | 8<<16 | 0xfe<<8 | 2
+	dropRequest  = ioWrite<<30 | 8<<16 | 0xfe<<8 | 3
+	usageRequest = (ioRead|ioWrite)<<30 | 16<<16 | 0xfe<<8 | 5
 )
 
 // scratch is the volume that is sealed and empty for good.
@@ -66,4 +67,14 @@ func (v volumes) drop(vol uint64) error {
 		return fmt.Errorf("drop volume %d: %w", vol, err)
 	}
 	return nil
+}
+
+// usage is how many files and directories vol made or changed since it
+// was forked, and the bytes it wrote for them.
+func (v volumes) usage(vol uint64) (nodes, bytes uint64, err error) {
+	arg := [2]uint64{vol}
+	if err := v.send(usageRequest, &arg); err != nil {
+		return 0, 0, fmt.Errorf("usage of volume %d: %w", vol, err)
+	}
+	return arg[0], arg[1], nil
 }

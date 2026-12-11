@@ -17,7 +17,6 @@ import (
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/core/snapshots/storage"
-	"github.com/containerd/continuity/fs"
 	"github.com/containerd/log"
 	"golang.org/x/sys/unix"
 )
@@ -76,28 +75,15 @@ func (o *snapshotter) Update(ctx context.Context, info snapshots.Info, fieldpath
 	return info, err
 }
 
-// measure is what the snapshot holds beyond what its ancestors did when
-// they were committed. Call inside a transaction.
-func (o *snapshotter) measure(ctx context.Context, id string, parent string) (snapshots.Usage, error) {
+// measure is what the snapshot holds beyond what it was prepared from.
+// The filesystem knows, so nothing is walked.
+func (o *snapshotter) measure(id string) (snapshots.Usage, error) {
 	vol, err := volume(id)
 	if err != nil {
 		return snapshots.Usage{}, err
 	}
-	all, err := fs.DiskUsage(ctx, o.vols.path(vol))
-	if err != nil {
-		return snapshots.Usage{}, err
-	}
-	own := snapshots.Usage(all)
-	for parent != "" {
-		_, info, usage, err := storage.GetInfo(ctx, parent)
-		if err != nil {
-			return snapshots.Usage{}, err
-		}
-		own.Size = max(own.Size-usage.Size, 0)
-		own.Inodes = max(own.Inodes-usage.Inodes, 0)
-		parent = info.Parent
-	}
-	return own, nil
+	nodes, bytes, err := o.vols.usage(vol)
+	return snapshots.Usage{Inodes: int64(nodes), Size: int64(bytes)}, err
 }
 
 func (o *snapshotter) Usage(ctx context.Context, key string) (usage snapshots.Usage, err error) {
@@ -108,7 +94,7 @@ func (o *snapshotter) Usage(ctx context.Context, key string) (usage snapshots.Us
 		}
 		usage = stored
 		if info.Kind == snapshots.KindActive {
-			usage, err = o.measure(ctx, id, info.Parent)
+			usage, err = o.measure(id)
 		}
 		return err
 	})
@@ -192,11 +178,11 @@ func (o *snapshotter) mounts(s storage.Snapshot) ([]mount.Mount, error) {
 
 func (o *snapshotter) Commit(ctx context.Context, name, key string, opts ...snapshots.Opt) error {
 	return o.ms.WithTransaction(ctx, true, func(ctx context.Context) error {
-		id, info, _, err := storage.GetInfo(ctx, key)
+		id, _, _, err := storage.GetInfo(ctx, key)
 		if err != nil {
 			return err
 		}
-		usage, err := o.measure(ctx, id, info.Parent)
+		usage, err := o.measure(id)
 		if err != nil {
 			return err
 		}

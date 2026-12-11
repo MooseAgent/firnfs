@@ -22,21 +22,22 @@ func firnfs() string {
 	return "firnfs"
 }
 
-// mounted makes a filesystem of a size under root, mounts it with the
-// options in FIRNFS_MOUNT_OPTIONS, and returns where and how to unmount.
-func mounted(root, size string) (string, func() error, error) {
+// mounted makes a filesystem under root with mkfs's arguments after the
+// image, mounts it with the options in FIRNFS_MOUNT_OPTIONS, and returns
+// where, the server and how to unmount.
+func mounted(root string, mkfs ...string) (string, *os.Process, func() error, error) {
 	image, mountpoint := filepath.Join(root, "image"), filepath.Join(root, "volumes")
 	if err := os.MkdirAll(mountpoint, 0755); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
-	if out, err := exec.Command(firnfs(), "mkfs", image, size, "--sparse").CombinedOutput(); err != nil {
-		return "", nil, &exec.Error{Name: string(out), Err: err}
+	if out, err := exec.Command(firnfs(), append([]string{"mkfs", image}, mkfs...)...).CombinedOutput(); err != nil {
+		return "", nil, nil, &exec.Error{Name: string(out), Err: err}
 	}
 	options := strings.Fields(os.Getenv("FIRNFS_MOUNT_OPTIONS"))
 	server := exec.Command(firnfs(), append([]string{"mount", image, mountpoint}, options...)...)
 	server.Stderr = os.Stderr
 	if err := server.Start(); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	unmount := func() error {
 		err := exec.Command("fusermount3", "-u", mountpoint).Run()
@@ -45,17 +46,17 @@ func mounted(root, size string) (string, func() error, error) {
 	}
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		if _, err := os.Stat(filepath.Join(mountpoint, "0")); err == nil {
-			return mountpoint, unmount, nil
+			return mountpoint, server.Process, unmount, nil
 		}
 		if time.Now().After(deadline) {
 			unmount()
-			return "", nil, os.ErrDeadlineExceeded
+			return "", nil, nil, os.ErrDeadlineExceeded
 		}
 	}
 }
 
 func fresh(ctx context.Context, root string) (snapshots.Snapshotter, func() error, error) {
-	mountpoint, unmount, err := mounted(root, "256M")
+	mountpoint, _, unmount, err := mounted(root, "256M", "--sparse")
 	if err != nil {
 		return nil, nil, err
 	}

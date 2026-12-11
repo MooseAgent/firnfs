@@ -31,9 +31,12 @@ For containers, in the order the [measurements](performance.md#containers) sugge
 
 1. The kernel's writeback cache as the default. It removes the two requests that follow every write and batches small writes, and it is the largest single gain measured. First the link count that reads wrong under it has to be found, and the set-id rules checked against a kernel that holds writes back.
 2. A commit in one device write, item 3 below. It is most of what an `fsync` costs the server.
-3. Fewer requests for directories: listings by position in the directory instead of by a handle, so that `opendir` and `releasedir` need no answer, and entries returned with their attributes on a first listing.
+3. Fewer requests for directories. Listings now resume by position and keep nothing per open directory. Still to do: entries returned with their attributes on a first listing, and no `opendir` at all, which needs a way to tell the kernel that the list of volumes changed.
 4. `copy_file_range` as shared blocks, so a copy inside a volume costs what a fork does.
 5. Opens that need no answer under page sharing. Today each one is a round trip so that a first write can be turned back by name.
+
+6. One copy per read. The device read fills a buffer that is then copied into the reply.
+7. A node map as deep as its largest inode needs. It is eleven levels for every inode today.
 
 In the store, each following from [the hardware assumed](design.md#hardware-assumed):
 

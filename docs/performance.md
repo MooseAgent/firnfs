@@ -13,6 +13,8 @@ Without FUSE (`cargo run --release --example bench -- <scratch image path>`), ov
 | Write 4 KiB into each, one commit | 190,000 to 318,000 files/s |
 | Unlink and reap 50,000, one commit | 0.51 to 1.26 M files/s |
 | One small operation, then commit | 13,200 to 17,900 commits/s |
+| Read 256 MiB back, 1 MiB or 4 KiB at a time | 3.9 to 4.8 GiB/s |
+| Read a 256 MiB hole | 48 to 50 GiB/s |
 | Checkpoint 50,000 files | 0.09 to 0.13 s |
 | Recover them | 0.04 to 0.06 s |
 
@@ -112,7 +114,7 @@ The test also records which requests each row sent (`firnfs stats`), and that is
 - A database commit is a write and an `fsync`, and after a write the kernel asks for the file's size again and then for its capability attribute. One run sent 85,000 requests for 30,000 transactions. PostgreSQL lets one backend flush at a time, so nothing is gained by serving `fsync` from more threads: 8 reader threads on `/dev/fuse` changed nothing here. An `fsync` takes the server about 100 microseconds, which is what two device writes cost at the 39 microseconds measured below.
 - With `--writeback-cache` over io_uring the same run did 5,240 write transactions and 50,000 read transactions per second, loaded in 2.6 s and unpacked `postgres:17` in 3.7 s: the kernel then keeps size and times and asks for neither. That option fails two of the mount tests today, see [limits.md](limits.md), so it is not the default.
 - With page sharing every open and close is a round trip, and so is every `ioctl` on a file, which Python sends for files it opens. A cached Python start sends 160 opens, 160 closes and 120 ioctls.
-- A cached directory listing still costs an `opendir` and a `releasedir`.
+- A cached directory listing still costs an `opendir` and a `releasedir`. They no longer copy the listing: see [Directories](design.md#directories).
 
 ## Against overlayfs
 

@@ -121,6 +121,22 @@ This costs one test of the mode on a marked write, and no extra requests. What i
 
 A setgid directory passes its group to what is created in it, and the bit to directories created in it.
 
+## Directories
+
+A directory has to answer three things: a lookup by name, a listing that can stop and resume at a 64-bit offset while the directory changes, and both at a cost a hostile tenant cannot raise for everyone else. The last matters here more than on a kernel filesystem, because one server and one lock serve every container.
+
+The table is a map from the hash of a name to the few names with that hash, kept in hash order (`tree/names.rs`). A lookup hashes and searches one small bucket. A listing walks the map in order, and the offset it hands the kernel is the hash it stopped after, so a name that stays in the directory is listed once however much is added or removed around it. Nothing is kept per open directory: opening a directory of 50,000 names took 13.8 ms when each open copied the listing, and takes 57 microseconds now. ext4 lists its indexed directories in hash order and uses the hash as the offset for the same reason, and ZFS does the same with part of the hash and a number that tells colliding names apart.
+
+The hash is SipHash under a key drawn when the server starts. With a fixed public hash such as the FNV-1a used before, names that collide can be made in bulk, which is an inference from how such hashes are built and was not tried here; a container could then fill one bucket and make every lookup in that directory a scan, with the lock held. ext4 seeds its directory hash per filesystem and ZFS salts each directory for this reason. The key is not stored: the table is rebuilt from the log at each mount, so the order of a listing differs from mount to mount.
+
+Two alternatives were weighed. A map ordered by name has no collisions to defend, and it has no 64-bit position that survives a change, so listings would need a copy per open directory or a second index by insertion number, as btrfs keeps. The standard library's hash map has no order to resume in. Both would also need an assumption about byte strings that the verifier's library does not prove, where the present table needs only that the hash is a function.
+
+Names with the same hash share an offset and go to the kernel in one reply. If a program's buffer ends between two of them the second is skipped. For that two names in one directory must share 63 bits of a keyed hash, which for a million names happens in about one directory in twenty million.
+
+## Reading
+
+A read asks the device once for each run of blocks that follow one another on it, and fills a hole with zeros in one step. Writes place a run of blocks at a time, so a file written in order reads in few requests. Measured on a cached image file this did not change the rate for stored data, 2.9 to 5.4 GiB/s before and 3.9 to 4.8 after, which is within the noise: the copies dominate there. It raised reading a hole from 1.3 to about 50 GiB/s. A read still copies twice, once from the device and once into the reply.
+
 ## Hardware assumed
 
 Three kinds of device, by what a durable write costs. The figures are from published measurements and vendor data, not ours, except the last row.

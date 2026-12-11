@@ -55,6 +55,8 @@ What firnfs does differently from other Linux filesystems, and what it cannot do
 - `fallocate` moves the end of a file and sets nothing aside: a later write into the range can still find the device full. Punching holes and zeroing ranges are refused with `EOPNOTSUPP`. On a set-uid or set-gid file it is refused like an unprivileged write, whoever asks, because the request does not say who does.
 - `--writeback-cache` fails two of the mount tests: one compares times at a finer grain than the kernel keeps them at when it owns them, and in the other a file's link count reads 0 where it is 1. The cause of the second is not known yet. CI does not run the tests with this option.
 
+- A listing is in hash order under a key drawn at mount, so its order changes from mount to mount. Two names in one directory with the same hash are listed in one reply, and a program whose buffer ends between them misses the second. See [Directories](design.md#directories).
+
 ## Containers
 
 - Containers have run as root on containerd with runc: see [usage.md](usage.md#containerd) for what the test covers. Rootless containers and user namespaces have not been tried, and the server does not ask the kernel for id-mapped mounts. Docker and Kubernetes have not been tried.

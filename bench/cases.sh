@@ -143,6 +143,10 @@ echo
 echo "| Work | ext4 (s) | firnfs (s) | Ratio | Requests | Requests/s |"
 echo "| --- | --- | --- | --- | --- | --- |"
 row "Clone a repository" clone
+# git rereads a file as new as its index. let that pass
+sleep 1.1
+quiet status "$ref"
+quiet status "$mnt/1"
 remount
 row "\`git status\`, after remount" status
 row "\`git status\`, again" status

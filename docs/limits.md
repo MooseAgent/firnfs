@@ -11,7 +11,7 @@ What firnfs does differently from other Linux filesystems, and what it cannot do
 
 ## Differences from POSIX
 
-- With page sharing on, a descriptor opened before a file's first change in its fork keeps reading the file the fork inherited, and a change through a read-only descriptor to such a file fails with `ESTALE`. See [Sharing between forks](design.md#sharing-between-forks). `--unshared` has neither.
+- With page sharing on, a descriptor opened before a file's first change in its fork keeps reading the file the fork inherited, a change through a read-only descriptor to such a file fails with `ESTALE`, and a first change made from outside a mount namespace takes off a mount that namespace has on the file. See [Sharing between forks](design.md#sharing-between-forks). `--unshared` has none of these.
 - Inode numbers are per volume. Two volumes show the same number for a file one was forked with, on one device number. Tools that walk several volumes at once and match files by device and inode will take a file and its fork's changed copy for one file.
 - A write or truncation of a set-uid or set-gid file by a caller without `CAP_FSETID` fails with `ETXTBSY`. Linux would clear the bits and go on. See [Set-id files](design.md#set-id-files).
 - A file created with set-id bits in its mode starts without them. Set them with `chmod` once the content is written.
@@ -54,7 +54,10 @@ What firnfs does differently from other Linux filesystems, and what it cannot do
 
 ## Containers
 
-- Running a container on the snapshotter has not been tested. Image unpack and containerd's snapshotter test suite have.
+- Containers have run as root on containerd with runc: see [usage.md](usage.md#containerd) for what the test covers. Rootless containers and user namespaces have not been tried, and the server does not ask the kernel for id-mapped mounts. Docker and Kubernetes have not been tried.
+- With page sharing on, `systemd-tmpfiles` fails on `z` and `Z` lines for files that came with the image, with "Stale file handle". systemd boots and reports `running`. An image whose services depend on those lines needs `--unshared`.
+- With page sharing on, writing to a file in a container's volume from the host takes off a mount the container has on that file. We have not seen containerd or runc do this to a running container.
+- containerd removes a snapshot in the background, so a removed container's volume is dropped a moment after the removal returns.
 - There is no accounting of what a volume holds alone. The snapshotter measures usage by walking the tree.
 - A snapshot's name and its volume are recorded in two places, containerd's database and the filesystem. A crash between the two can leave a volume no snapshot names. It is dropped when its number comes round again.
 

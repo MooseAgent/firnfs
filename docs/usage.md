@@ -54,10 +54,28 @@ firnfs-snapshotter -mount /mnt/firn -root /var/lib/firnfs-snapshotter -address /
   type = "snapshot"
   address = "/run/firnfs-snapshotter.sock"
 
-ctr run --snapshotter firnfs docker.io/library/alpine:latest demo sh
+# Without this a pull does not unpack into a snapshotter that is a plugin.
+[plugins."io.containerd.transfer.v1.local"]
+  [[plugins."io.containerd.transfer.v1.local".unpack_config]]
+    platform = "linux/amd64"
+    snapshotter = "firnfs"
+
+ctr images pull --snapshotter firnfs docker.io/library/alpine:latest
+ctr run --rm -t --snapshotter firnfs docker.io/library/alpine:latest demo sh
 ```
 
-Prepare is a fork, Commit is a seal, Remove is a drop, and a snapshot reaches the runtime as a bind mount of its volume's directory. A container's root is then one filesystem with nothing stacked on it, and every container is served from one mount. containerd's snapshotter suite passes. Here containerd 2.4.2 imported and unpacked an Alpine image through it and the result matched a plain extraction. Running a container on it has not been tried here.
+Prepare is a fork, Commit is a seal, Remove is a drop, and a snapshot reaches the runtime as a bind mount of its volume's directory. A container's root is then one filesystem with nothing stacked on it, and every container is served from one mount. containerd's snapshotter suite passes.
+
+`snapshotter/containers_test.go` runs containers this way, with containerd 2.4.2 and runc: ordinary file work in Alpine, a set-uid program, several containers of one image, a bind mount over a file in the root, and systemd booted as PID 1 until it reports `running`. CI runs it with sharing on and with `--unshared`. To run it yourself, as root with containerd and runc installed:
+
+```
+cargo build -p firnfs
+cd snapshotter
+go test -tags containers -c -o containers.test .
+sudo env FIRNFS=$PWD/../target/debug/firnfs ./containers.test -test.run Containers -test.v
+```
+
+Set `FIRNFS_MOUNT_OPTIONS=--unshared` to run it without page sharing. See [limits.md](limits.md#containers) for what does not work yet.
 
 ## Mount options
 

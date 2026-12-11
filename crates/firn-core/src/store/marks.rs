@@ -1,5 +1,3 @@
-//! Which data blocks are taken.
-
 use super::layout::Layout;
 use crate::disk::Extent;
 use crate::model::BLOCK;
@@ -7,7 +5,6 @@ use vstd::prelude::*;
 
 verus! {
 
-/// How many of `bits` are unset.
 spec fn unset(bits: Seq<bool>) -> nat
     decreases bits.len(),
 {
@@ -30,7 +27,6 @@ proof fn unset_of_none_set(bits: Seq<bool>)
     }
 }
 
-/// Setting an unset bit leaves one fewer.
 proof fn unset_after_set(bits: Seq<bool>, at: int)
     requires
         0 <= at < bits.len(),
@@ -48,14 +44,13 @@ proof fn unset_after_set(bits: Seq<bool>, at: int)
     }
 }
 
-/// Which data blocks may hold live bytes. A marked block is never handed
-/// out; marks are only dropped by building a fresh set at a checkpoint.
+/// marked: may hold live bytes, never handed out.
+/// only a checkpoint's fresh set drops marks
 pub struct Marks {
     bits: Vec<bool>,
-    /// How many blocks are unmarked.
     free: u64,
     layout: Layout,
-    /// Where the next search starts.
+    /// next search starts here
     cursor: usize,
 }
 
@@ -71,7 +66,6 @@ impl Marks {
         &&& self.cursor <= self.bits@.len()
     }
 
-    /// Byte address `a` is in a marked block.
     pub closed spec fn marked(&self, a: int) -> bool {
         self.layout.in_data(a) && self.bits@[(a - self.layout.data_at) / BLOCK as int]
     }
@@ -109,8 +103,7 @@ impl Marks {
         Marks { bits, free: layout.blocks, layout, cursor: 0 }
     }
 
-    /// Marks every block `at` touches. Refuses an extent outside the data
-    /// region.
+    /// false: extent outside data region
     pub fn mark(&mut self, at: Extent) -> (ok: bool)
         requires
             old(self).inv(),
@@ -157,7 +150,6 @@ impl Marks {
         true
     }
 
-    /// First unmarked block in `[from, to)`.
     fn search(&self, from: usize, to: usize) -> (found: Option<usize>)
         requires
             from <= to <= self.bits@.len(),
@@ -178,7 +170,6 @@ impl Marks {
         None
     }
 
-    /// Takes a run of up to `want` unmarked blocks and marks it.
     pub fn take(&mut self, want: u64) -> (run: Option<Extent>)
         requires
             old(self).inv(),
@@ -240,7 +231,6 @@ impl Marks {
         Some(run)
     }
 
-    /// Number of unmarked blocks.
     pub fn free(&self) -> u64 {
         self.free
     }

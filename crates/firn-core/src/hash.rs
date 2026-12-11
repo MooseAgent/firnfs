@@ -1,8 +1,5 @@
-//! BLAKE3, and the one thing assumed of it: no two inputs share a digest.
-//!
-//! Trusted: the implementation is the `blake3` crate, and the assumption
-//! is `no_collision`. Crash safety rests on both. A torn write is rejected
-//! at recovery because what it left does not hash to what was recorded.
+//! BLAKE3. trusted: the crate, and `no_collision`.
+//! crash safety rests on both
 
 use crate::wire::{get_u64, put_u64};
 #[cfg(verus_keep_ghost)]
@@ -11,7 +8,7 @@ use vstd::prelude::*;
 
 verus! {
 
-/// 256 bits, as four words in the order they are stored.
+/// four words, stored order
 #[derive(Clone, Copy, Debug)]
 pub struct Digest {
     pub a: u64,
@@ -54,7 +51,7 @@ pub proof fn dec_digest_inverts_enc(d: Digest)
     assert(b.subrange(24, 32) =~= le64(d.d));
 }
 
-/// `b` ends with the digest of what comes before it.
+/// ends with digest of the rest
 pub open spec fn sealed(b: Seq<u8>) -> bool {
     let body = b.len() - DIGEST_LEN;
     body >= 0 && dec_digest(b.subrange(body, b.len() as int)) == blake3(b.subrange(0, body))
@@ -79,8 +76,7 @@ impl Digest {
         assert(out@ =~= old(out)@ + enc_digest(*self));
     }
 
-    /// Reads at `base + i`, specified relative to the suffix starting at
-    /// `base`.
+    /// spec relative to suffix at `base`
     pub fn get(buf: &[u8], base: usize, i: usize) -> (d: Digest)
         requires
             base + i + DIGEST_LEN <= buf.len(),
@@ -102,14 +98,13 @@ impl Digest {
     }
 }
 
-/// A digest in the making. It can be read at any point and fed further.
+/// readable mid-stream
 #[verifier::external_body]
 pub struct Hasher {
     inner: ::blake3::Hasher,
 }
 
 impl Hasher {
-    /// Everything fed so far.
     pub uninterp spec fn fed(&self) -> Seq<u8>;
 
     #[verifier::external_body]

@@ -1,5 +1,3 @@
-//! Where a file's blocks are, in chunks that copies share.
-
 use super::arc::{edit, shared};
 use crate::disk::Extent;
 use std::sync::Arc;
@@ -7,11 +5,10 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Extents in one chunk: 2 MiB of file.
+/// 2 MiB of file
 pub const CHUNK: usize = 512;
 
-/// A file's block map: a vector in chunks behind shared pointers, so a
-/// copy shares every chunk and a change copies one.
+/// chunks behind Arc: copy shares, change copies one
 pub struct Blocks {
     chunks: Vec<Arc<Vec<Extent>>>,
     len: usize,
@@ -26,7 +23,7 @@ spec fn at(chunks: Seq<Arc<Vec<Extent>>>, k: int) -> Extent {
     }
 }
 
-/// Block `i` of a map, or a hole past its end.
+/// hole past end
 pub open spec fn stored(blocks: Seq<Extent>, i: int) -> Extent {
     if i < blocks.len() {
         blocks[i]
@@ -48,7 +45,7 @@ impl View for Blocks {
 }
 
 impl Blocks {
-    /// Every chunk is full but the last, which holds the rest.
+    /// all chunks full but the last
     pub closed spec fn inv(&self) -> bool {
         &&& self.chunks@.len() * CHUNK >= self.len
         &&& self.len > (self.chunks@.len() - 1) * CHUNK
@@ -138,9 +135,7 @@ impl Blocks {
         }
     }
 
-    /// Whether the two map every block alike: the same stored length, and
-    /// where that is not zero the same address. A block past the end counts
-    /// as a hole. Never a false positive. Chunks the two share are not read.
+    /// shared chunks not read
     pub fn same(&self, other: &Blocks) -> (eq: bool)
         ensures
             eq ==> forall|i: int| 0 <= i ==> alike(#[trigger] stored(self@, i), stored(other@, i)),
@@ -182,8 +177,7 @@ impl Blocks {
         true
     }
 
-    /// Whether chunk `c` is whole in both and is one allocation. Then the
-    /// two agree on every block of it.
+    /// chunk whole in both, one allocation
     pub fn shares(&self, other: &Blocks, c: usize) -> (yes: bool)
         ensures
             yes ==> (c + 1) * CHUNK <= self@.len() && (c + 1) * CHUNK <= other@.len() && forall|i: int|
@@ -202,7 +196,7 @@ impl Blocks {
         yes
     }
 
-    /// Block `k`, or a hole past the end.
+    /// hole past end
     pub fn stored(&self, k: usize) -> (block: Extent)
         ensures
             block == stored(self@, k as int),
@@ -214,7 +208,6 @@ impl Blocks {
         }
     }
 
-    /// Keeps the first `len` blocks.
     pub fn truncate(&mut self, len: usize)
         requires
             old(self).inv(),
@@ -249,15 +242,12 @@ impl Blocks {
 
 } // verus!
 impl Blocks {
-    /// The blocks from number `first` on.
     pub fn from(&self, first: usize) -> impl Iterator<Item = &Extent> {
         let chunks = self.chunks.get(first / CHUNK..).unwrap_or_default();
         (chunks.iter().flat_map(|chunk| chunk.iter())).skip(first % CHUNK)
     }
 
-    /// The blocks that are not what `old` has at their number, with their
-    /// numbers, rising. A block past the end counts as a hole. Chunks the
-    /// two share are passed over unread.
+    /// shared chunks skipped. past end counts as hole
     pub fn changed<'a>(&'a self, old: &'a Blocks) -> impl Iterator<Item = (usize, Extent)> + 'a {
         const HOLE: Extent = Extent { addr: 0, len: 0 };
         let chunk = |blocks: &'a Blocks, c: usize| blocks.chunks.get(c);

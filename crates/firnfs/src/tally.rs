@@ -1,7 +1,5 @@
-//! Requests served, by opcode: how many, and the time their handlers took.
-//! `firnfs stats` prints it. The time leaves out what the kernel and the
-//! transport spend on a request, so a kind that is cheap here and frequent
-//! still costs its round trips.
+//! per-opcode count and handler time.
+//! excludes kernel and transport time
 
 use firn_fuse::abi::opcode_name;
 use std::array;
@@ -9,11 +7,10 @@ use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Opcodes counted apart. Anything above shares the last slot.
+/// higher opcodes share last slot
 pub const OPCODES: usize = 64;
 
-/// A count and nanoseconds for each opcode, as the control request
-/// carries them.
+/// count, nanoseconds
 pub type Counts = [[u64; 2]; OPCODES];
 
 pub struct Tally([[AtomicU64; 2]; OPCODES]);
@@ -38,7 +35,7 @@ impl Tally {
     }
 }
 
-/// One line for each kind of request that was seen, longest total first.
+/// longest total first
 pub fn table(counts: &Counts) -> String {
     let mut seen: Vec<(usize, [u64; 2])> = (counts.iter().copied().enumerate())
         .filter(|(_, [count, _])| *count > 0)

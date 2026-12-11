@@ -1,5 +1,4 @@
-//! The edits: every way one tree changes, and what each does or why it
-//! fails.
+//! every way a tree changes
 
 #[cfg(verus_keep_ghost)]
 use super::privilege::*;
@@ -20,23 +19,21 @@ pub enum Error {
     ReadOnly,
     Busy,
     NoXattr,
-    /// The file lends an identity the caller may not keep.
+    /// set-id file, plain caller
     Privileged,
 }
 
-/// A change to one tree. `N` is how names are held and `D` how written data is: bytes in the
-/// model, a device extent once stored.
+/// N: names. D: data, bytes in model, extent once stored
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Edit<N, D> {
     Create { at: Link<N>, ino: Ino, dir: bool, meta: Meta },
     Unlink { at: Link<N>, time: u64 },
     Rename { from: Link<N>, to: Link<N>, time: u64 },
-    /// Gives the file `ino` one more name.
     Link { ino: Ino, at: Link<N>, time: u64 },
     Write { ino: Ino, off: u64, data: D, time: u64 },
     Truncate { ino: Ino, len: u64, time: u64 },
     SetMeta { ino: Ino, meta: Meta },
-    /// Sets the extended attribute `name` of `ino`, or removes it.
+    /// value None removes
     SetXattr { ino: Ino, name: N, value: Option<N>, time: u64 },
     Reap { ino: Ino },
 }
@@ -57,8 +54,7 @@ pub open spec fn dir_at(t: Tree, d: Ino) -> Result<(), Error> {
     }
 }
 
-/// A directory that may take new entries: the root, or one that still has a
-/// name.
+/// root, or dir still named
 pub open spec fn linked_dir_at(t: Tree, d: Ino) -> Result<(), Error> {
     match dir_at(t, d) {
         Err(e) => Err(e),
@@ -80,11 +76,7 @@ pub open spec fn file_at(t: Tree, i: Ino) -> Result<(), Error> {
     }
 }
 
-/// A change to `[off, off + len)` of a file of `size` bytes replaces whole
-/// blocks: it starts on a block boundary and ends on one or at or past the
-/// end of the file. So no stored block is ever partly overwritten, and the
-/// tree never needs old data to apply a change. Callers align by reading
-/// the edges first.
+/// whole blocks only: tree never needs old data
 pub open spec fn block_aligned(size: nat, off: nat, len: nat) -> bool {
     off % BLOCK as nat == 0 && ((off + len) % BLOCK as nat == 0 || off + len >= size)
 }
@@ -111,12 +103,10 @@ pub open spec fn spliced(data: Seq<u8>, off: nat, src: Seq<u8>) -> Seq<u8> {
     resized(data, off) + src + tail
 }
 
-/// The node as a change at `time` leaves it. Its content is as it was.
 pub open spec fn changed(n: Node, time: u64, by: Vol) -> Node {
     Node { meta: Meta { ctime: time, ..n.meta }, owner: by, ..n }
 }
 
-/// The node as a change to its content at `time` leaves it.
 pub open spec fn modified(n: Node, time: u64, by: Vol) -> Node {
     Node { meta: Meta { mtime: time, ctime: time, ..n.meta }, owner: by, ..n }
 }
@@ -169,8 +159,7 @@ pub open spec fn create(t: Tree, by: Vol, at: Entry, ino: Ino, dir: bool, meta: 
     }
 }
 
-/// Removes the name only. A node left with no name stays as an orphan
-/// until `reap`, so open handles keep working.
+/// orphan stays till reap: open handles work
 pub open spec fn unlink(t: Tree, by: Vol, at: Entry, time: u64) -> Result<Tree, Error> {
     if let Err(e) = dir_at(t, at.dir) {
         Err(e)
@@ -188,21 +177,17 @@ pub open spec fn unlink(t: Tree, by: Vol, at: Entry, time: u64) -> Result<Tree, 
     }
 }
 
-/// Whether `ino` is `top` or lies below it, climbing at most `fuel` links.
 pub open spec fn under(t: Tree, top: Ino, ino: Ino, fuel: nat) -> bool
     decreases fuel,
 {
     ino == top || (fuel > 0 && parent(t, ino) is Some && under(t, top, parent(t, ino).unwrap(), (fuel - 1) as nat))
 }
 
-/// Whether `ino` is `top` or lies anywhere below it.
 pub open spec fn descends(t: Tree, top: Ino, ino: Ino) -> bool {
     exists|fuel: nat| under(t, top, ino, fuel)
 }
 
-/// A directory cannot move into itself or anything below it. A file may
-/// replace a file and a directory an empty directory; the replaced node
-/// loses that name. Two names of one file are left as they are.
+/// no dir into own subtree. two names of one file: no-op
 pub open spec fn rename(t: Tree, by: Vol, from: Entry, to: Entry, time: u64) -> Result<Tree, Error> {
     if !valid_name(to.name) {
         Err(Error::Invalid)
@@ -241,8 +226,7 @@ pub open spec fn rename(t: Tree, by: Vol, from: Entry, to: Entry, time: u64) -> 
     }
 }
 
-/// One more name for a file that has one. A directory keeps to one name,
-/// and an orphan stays one.
+/// files only. orphan stays orphan
 pub open spec fn link(t: Tree, by: Vol, ino: Ino, at: Entry, time: u64) -> Result<Tree, Error> {
     if !valid_name(at.name) {
         Err(Error::Invalid)
@@ -331,8 +315,7 @@ pub open spec fn reap(t: Tree, ino: Ino) -> Result<Tree, Error> {
     }
 }
 
-/// What `e` does to a tree, made by volume `by`. Every node it touches
-/// becomes `by`'s.
+/// touched nodes become `by`'s
 pub open spec fn edit(t: Tree, by: Vol, e: SpecEdit) -> Result<Tree, Error> {
     match e {
         Edit::Create { at, ino, dir, meta } => create(t, by, at, ino, dir, meta),

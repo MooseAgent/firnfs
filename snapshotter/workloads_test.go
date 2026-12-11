@@ -1,10 +1,8 @@
 //go:build containers
 
-// What containers cost on firnfs, beside overlayfs under the same
-// containerd on the same disk. Prints a table and checks only that the
-// work gets done: the numbers are for reading, not for passing.
-//
-//	go test -tags containers -run Workloads .
+// container workloads on firnfs beside overlayfs, same containerd and disk.
+// prints a table. checks the work, not the numbers.
+// go test -tags containers -run Workloads .
 package main
 
 import (
@@ -22,7 +20,7 @@ import (
 	containerd "github.com/containerd/containerd/v2/client"
 )
 
-// table is what each workload measured on each snapshotter.
+// workload by snapshotter
 type table struct {
 	rows  []string
 	cells map[string]map[string]string
@@ -62,8 +60,7 @@ func timed(work func()) time.Duration {
 	return time.Since(start)
 }
 
-// millis runs a script that prints how long its work took, measured
-// inside the container so that starting the script is not counted.
+// timed inside the container: script start not counted
 func millis(b *box, uid uint32, work string) time.Duration {
 	b.t.Helper()
 	out := b.must(uid, "s=$(date +%s%N)\n"+work+"\necho $(( ($(date +%s%N) - s) / 1000000 ))")
@@ -75,22 +72,21 @@ func millis(b *box, uid uint32, work string) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
-// cpu is the processor time the firnfs server has used.
+// server's processor time
 func (h *host) cpu(t *testing.T) time.Duration {
 	t.Helper()
 	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", h.server.Pid))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Fields 14 and 15, counted after the command's closing bracket.
+	// fields 14, 15, counted after the command's `)`
 	fields := strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+1:]))
 	user, _ := strconv.Atoi(fields[11])
 	system, _ := strconv.Atoi(fields[12])
 	return time.Duration(user+system) * time.Second / 100
 }
 
-// served is how many requests of each kind the firnfs server has
-// answered, and the milliseconds it spent in them.
+// per request kind: count, server milliseconds
 type served map[string][2]float64
 
 func (h *host) served(t *testing.T) served {
@@ -110,7 +106,7 @@ func (h *host) served(t *testing.T) served {
 	return kinds
 }
 
-// since lists the requests answered after `before`, most frequent first.
+// most frequent first
 func (now served) since(before served) string {
 	var names []string
 	for name, kind := range now {
@@ -131,7 +127,6 @@ func (now served) since(before served) string {
 
 const imports = `python3 -c "import asyncio, decimal, email, http.server, json, sqlite3, ssl"`
 
-// tps is the rate pgbench reports.
 func tps(t *testing.T, out string) string {
 	t.Helper()
 	for _, line := range strings.Split(out, "\n") {
@@ -144,9 +139,7 @@ func tps(t *testing.T, out string) string {
 }
 
 func TestWorkloads(t *testing.T) {
-	// Every block of the image is written once before the mount, as on a
-	// disk in use: on a sparse file each first write to a block would
-	// cost what the file system underneath charges to place it.
+	// non-sparse: host fs charges for first write per block
 	h := newHost(t, "8G")
 	interpreter, database := h.fetch(t, python), h.fetch(t, postgres)
 	var results table
@@ -195,7 +188,6 @@ func TestWorkloads(t *testing.T) {
 			put("Read every file under `/usr`", seconds(millis(b, 0, "find /usr -xdev -type f -exec cat {} + > /dev/null")))
 			put("`rm -rf` the copy", seconds(millis(b, 0, "rm -rf /copy; sync")))
 
-			// Four containers at once, each starting Python ten times.
 			const crowd = 4
 			var boxes []*box
 			for i := range crowd {
@@ -210,11 +202,10 @@ func TestWorkloads(t *testing.T) {
 			})
 			put("Python start in four containers at once, each", fmt.Sprintf("%d ms", took.Milliseconds()/10))
 
-			// A database with its data in the container's root.
+			// data in the container's root
 			const user = 999
 			db := h.startOn(t, on{sn, database, ""}, sn+"-postgres", idle)
-			// The runtime mounts a tmpfs on /run, over the socket directory
-			// the image has there.
+			// runtime's tmpfs on /run hides the image's socket dir
 			serve := func(b *box) time.Duration {
 				b.must(0, "mkdir -p /run/postgresql; chown postgres:postgres /run/postgresql")
 				return millis(b, user, "pg_ctl -D /pgdata -l /pgdata/log -w start > /dev/null || { cat /pgdata/log; exit 1; }")
@@ -228,8 +219,7 @@ func TestWorkloads(t *testing.T) {
 			put("`pgbench -S -c 4 -T 5` (read transactions)", tps(t, db.must(user, "pgbench -S -c 4 -j 2 -T 5 bench 2> /dev/null")))
 			db.must(user, "pg_ctl -D /pgdata -m fast -w stop > /dev/null")
 
-			// The loaded database as an image layer, and containers that
-			// each start from it.
+			// loaded database as a layer, containers on it
 			db.stop()
 			golden := sn + "-golden"
 			put("Commit the loaded database as a layer", seconds(timed(func() {
@@ -253,7 +243,7 @@ func TestWorkloads(t *testing.T) {
 	if !h.shared {
 		sharing = "`--unshared`"
 	}
-	// The server takes io_uring whenever the kernel offers it.
+	// server takes io_uring whenever offered
 	transport := "`/dev/fuse`"
 	if offered, _ := os.ReadFile("/sys/module/fuse/parameters/enable_uring"); strings.HasPrefix(string(offered), "Y") {
 		transport = "io_uring"

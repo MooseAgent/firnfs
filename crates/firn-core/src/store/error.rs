@@ -1,5 +1,3 @@
-//! Why the store refuses.
-
 use crate::model::Error;
 use vstd::prelude::*;
 
@@ -11,12 +9,11 @@ pub enum StoreError {
     NoSpace,
     Io,
     Corrupt,
-    /// The device is not the size the filesystem was made for.
+    /// device size differs from mkfs
     Resized,
-    /// The filesystem uses a format feature this code does not know.
+    /// unknown format feature
     Unsupported,
-    /// The checkpoint planner produced a history that does not rebuild the
-    /// volumes. Nothing was changed.
+    /// planner's history did not rebuild the volumes. nothing changed
     BadPlan,
 }
 

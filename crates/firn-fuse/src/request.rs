@@ -1,13 +1,10 @@
-//! Requests decoded from their wire form, and the buffer a reply is
-//! written into.
-
 use crate::abi::*;
 use std::mem::size_of;
 
-/// A positive `errno` value.
+/// positive
 pub type Errno = i32;
 
-/// What the kernel asks for. Names arrive without their terminating NUL.
+/// names arrive without NUL
 pub enum Op<'a> {
     Lookup {
         name: &'a [u8],
@@ -44,8 +41,7 @@ pub enum Op<'a> {
         name: &'a [u8],
         newname: &'a [u8],
     },
-    /// One more name, under the directory the request is for, for the
-    /// node `target`.
+    /// new name is under the request's directory
     Link {
         target: u64,
         name: &'a [u8],
@@ -63,8 +59,7 @@ pub enum Op<'a> {
         name: &'a [u8],
         value: &'a [u8],
     },
-    /// `size` zero asks how long the answer is. Anything else asks for it
-    /// and is the room it has.
+    /// size 0: asks the length
     Getxattr {
         size: u32,
         name: &'a [u8],
@@ -81,8 +76,7 @@ pub enum Op<'a> {
     Readdir(ReadIn),
     Releasedir(ReleaseIn),
     Fsyncdir,
-    /// A restricted ioctl: `data` is what the caller passed in, and the
-    /// reply may carry up to `out_size` bytes back.
+    /// restricted ioctl. reply carries up to `out_size`
     Ioctl {
         cmd: u32,
         out_size: u32,
@@ -92,7 +86,7 @@ pub enum Op<'a> {
         args: CreateIn,
         name: &'a [u8],
     },
-    /// Needs no reply: an interrupt, or an opcode this crate does not know.
+    /// interrupt or unknown opcode
     Other,
 }
 
@@ -103,19 +97,16 @@ impl Op<'_> {
 }
 
 pub(crate) fn read<T: Pod>(bytes: &[u8]) -> Option<T> {
-    // SAFETY: the length is checked, `T: Pod` accepts any bit pattern, and
-    // the read does not need alignment.
+    // SAFETY: length checked, any bits valid, unaligned read
     (bytes.len() >= size_of::<T>()).then(|| unsafe { bytes.as_ptr().cast::<T>().read_unaligned() })
 }
 
-/// The bytes before the first NUL, and what follows it.
 fn name(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let end = bytes.iter().position(|byte| *byte == 0)?;
     Some((&bytes[..end], &bytes[end + 1..]))
 }
 
-/// Size of the fixed structure that follows the header for `opcode`. The
-/// io_uring transport delivers that structure apart from the rest.
+/// io_uring delivers this part apart from the rest
 pub fn fixed_len(opcode: u32) -> usize {
     match opcode {
         FORGET => size_of::<ForgetIn>(),
@@ -138,7 +129,7 @@ pub fn fixed_len(opcode: u32) -> usize {
     }
 }
 
-/// `None` when the request is shorter than its opcode requires.
+/// None: shorter than opcode requires
 pub fn decode<'a>(opcode: u32, fixed: &[u8], rest: &'a [u8]) -> Option<Op<'a>> {
     Some(match opcode {
         LOOKUP => Op::Lookup {
@@ -252,7 +243,6 @@ pub fn forgets(items: &[u8]) -> impl Iterator<Item = ForgetOne> + '_ {
     items.chunks_exact(size_of::<ForgetOne>()).filter_map(read)
 }
 
-/// Where a handler writes the body of its reply.
 pub struct Out<'a> {
     buf: &'a mut [u8],
     len: usize,
@@ -278,14 +268,13 @@ impl<'a> Out<'a> {
     }
 
     pub fn put<T: Pod>(&mut self, value: &T) -> Result<(), Errno> {
-        // SAFETY: `T: Pod` has no padding, so all of it is initialized bytes.
+        // SAFETY: `Pod` has no padding
         self.bytes(unsafe {
             std::slice::from_raw_parts((value as *const T).cast(), size_of::<T>())
         })
     }
 
-    /// Adds a directory entry unless that would pass `limit` bytes of
-    /// reply. `off` is the offset a later `Readdir` resumes after it with.
+    /// false: would pass `limit`. `off`: where a later readdir resumes
     pub fn dirent(&mut self, limit: usize, ino: u64, off: u64, kind: u32, name: &[u8]) -> bool {
         let padded = (size_of::<Dirent>() + name.len()).next_multiple_of(8);
         if self.len + padded > limit.min(self.buf.len()) {

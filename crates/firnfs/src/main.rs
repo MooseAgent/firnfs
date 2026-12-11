@@ -1,5 +1,3 @@
-//! The `firnfs` command.
-
 mod attr;
 mod control;
 mod engine;
@@ -62,10 +60,10 @@ tuning, by what the device costs:
                     128K); raise it where a flush is slow, 0 where a
                     flush is free";
 
-/// The kernel checks permissions, so the server never has to.
+/// kernel checks permissions
 const MOUNT_OPTIONS: &str = "fsname=firnfs,subtype=firnfs,default_permissions";
 
-/// The volume `mkfs` makes.
+/// made by `mkfs`
 const FIRST: Vol = 1;
 
 type Failure = Box<dyn std::error::Error>;
@@ -138,7 +136,7 @@ fn stats(mountpoint: &Path) -> Result<(), Failure> {
 fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
     let disk = FileDisk::create(image, parse_size(size)?, sparse)?;
     let mut store = Store::format(disk).map_err(|e| format!("format: {e:?}"))?;
-    // The root starts owned by uid 0. Hand it to whoever made the image.
+    // root to whoever made the image
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let meta = Meta {
         mode: libc::S_IFDIR | 0o755,
@@ -185,10 +183,8 @@ fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failur
     }
     let engine = Engine::open(FileDisk::open(image)?, durability, shared, tuning)
         .map_err(|e| format!("recover: {e:?}"))?;
-    // Root may serve other users and let files be devices or setuid,
-    // which a container's root filesystem needs. `fusermount3` grants
-    // neither to anyone else.
-    // SAFETY: cannot fail.
+    // root mount: other users, devices, setuid, for container roots.
+    // SAFETY: cannot fail
     let privileged = unsafe { libc::geteuid() } == 0;
     let rights = if privileged {
         ",allow_other,suid,dev"

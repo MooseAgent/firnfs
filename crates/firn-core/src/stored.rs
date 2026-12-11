@@ -1,5 +1,4 @@
-//! Operations as the device and the tree hold them: written data is an
-//! extent of the device, not bytes.
+//! ops with data as device extent, not bytes
 
 use crate::disk::Extent;
 use crate::model::{Edit, Op};
@@ -56,7 +55,7 @@ impl View for StoredOp {
     }
 }
 
-/// The extent an edit's data sits in, empty for all but `Write`.
+/// empty unless Write
 pub open spec fn edit_extent(e: SpecStoredEdit) -> Extent {
     match e {
         Edit::Write { data, .. } => data,
@@ -71,7 +70,6 @@ pub open spec fn extent(op: SpecStoredOp) -> Extent {
     }
 }
 
-/// The model edit a stored one stands for, given the device body.
 pub open spec fn resolve_edit(e: SpecStoredEdit, body: Seq<u8>) -> SpecEdit {
     match e {
         Edit::Create { at, ino, dir, meta } => Edit::Create { at, ino, dir, meta },
@@ -99,7 +97,6 @@ pub open spec fn resolve_all(ops: Seq<SpecStoredOp>, body: Seq<u8>) -> Seq<SpecO
     Seq::new(ops.len(), |i: int| resolve(ops[i], body))
 }
 
-/// Every byte the edit's data occupies is at an allowed address.
 pub open spec fn edit_covered(e: SpecStoredEdit, allowed: spec_fn(int) -> bool) -> bool {
     forall|i: int| edit_extent(e).addr <= i < edit_extent(e).addr + edit_extent(e).len ==> #[trigger] allowed(i)
 }

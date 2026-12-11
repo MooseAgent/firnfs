@@ -1,4 +1,4 @@
-//! Integers as little-endian bytes.
+//! little-endian
 
 use vstd::bytes::*;
 use vstd::prelude::*;
@@ -21,7 +21,7 @@ pub proof fn le_inverts()
     lemma_auto_spec_u64_to_from_le_bytes();
 }
 
-/// Two 32-bit values in one 64-bit word, `lo` in the low half.
+/// `lo` in low half
 pub open spec fn pair(lo: u32, hi: u32) -> u64 {
     lo as u64 | (hi as u64) << 32
 }
@@ -76,7 +76,7 @@ pub fn put_u64(out: &mut Vec<u8>, x: u64)
     assert(out@ =~= old(out)@ + le64(x));
 }
 
-/// Reads at `base + i`, specified relative to the suffix starting at `base`.
+/// spec relative to suffix at `base`
 pub fn get_u64(buf: &[u8], base: usize, i: usize) -> (x: u64)
     requires
         base + i + 8 <= buf.len(),

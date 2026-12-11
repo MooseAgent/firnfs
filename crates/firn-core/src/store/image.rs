@@ -1,5 +1,3 @@
-//! The volumes and the blocks they use.
-
 use super::error::StoreError;
 use super::layout::Layout;
 use super::marks::Marks;
@@ -19,8 +17,7 @@ use vstd::prelude::*;
 
 verus! {
 
-/// The volumes together with the marks that cover every block their
-/// history refers to.
+/// volumes, and marks over every block their history names
 pub struct Image {
     vols: Volumes,
     marks: Marks,
@@ -39,7 +36,6 @@ impl Image {
         self.marks.marked(a)
     }
 
-    /// `marked`, as a predicate value.
     pub closed spec fn allowed(&self) -> spec_fn(int) -> bool {
         self.marks.allowed()
     }
@@ -49,8 +45,7 @@ impl Image {
         &&& forall|a: int| old.marked(a) ==> #[trigger] self.marked(a)
     }
 
-    /// The image is the replay of `ops` on a device holding `body`, and
-    /// every byte `ops` and the volumes refer to is marked.
+    /// replay of `ops`. every referenced byte marked
     pub closed spec fn inv(&self, ops: Seq<SpecStoredOp>, body: Seq<u8>) -> bool {
         &&& self.marks.inv()
         &&& self.marks.layout().data_at + self.marks.layout().blocks * BLOCK <= body.len() <= u64::MAX
@@ -84,8 +79,6 @@ impl Image {
         }
     }
 
-    /// Nothing about the image changes when the device changes only at
-    /// unmarked addresses.
     pub proof fn ignores_unmarked(&self, ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
         requires
             self.inv(ops, a),
@@ -118,8 +111,7 @@ impl Image {
         image
     }
 
-    /// Takes a run of up to `want` free blocks. They become marked, so no
-    /// later request gets them.
+    /// taken blocks are marked
     pub fn take(&mut self, want: u64, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (run:
         Option<Extent>)
         requires
@@ -177,7 +169,6 @@ impl Image {
         }
     }
 
-    /// Applies `op` and marks the blocks it refers to.
     pub fn absorb(&mut self, op: &StoredOp, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (done:
         Result<(), StoreError>)
         requires
@@ -281,7 +272,6 @@ impl Image {
         self.vols.lookup(vol, dir, name, Ghost(body))
     }
 
-    /// Whether two images hold the same volumes. Never a false positive.
     pub fn same_space(
         &self,
         other: &Image,
@@ -298,8 +288,7 @@ impl Image {
         self.vols.equals(&other.vols, Ghost(body))
     }
 
-    /// The image as it stands after the device changed only where `old`,
-    /// an earlier state with the same volumes, had no marks.
+    /// `old`: earlier state, same volumes
     pub proof fn ignores_fresh(&self, old: &Image, ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
         requires
             old.inv(ops, a),
@@ -355,7 +344,6 @@ impl Image {
     }
 }
 
-/// The extent an operation's data sits in.
 fn data_of(op: &StoredOp) -> (at: Extent)
     ensures
         at == extent(op@),

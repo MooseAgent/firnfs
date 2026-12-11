@@ -1,4 +1,4 @@
-//! One tree in memory. Each edit is proved to do what the model says.
+//! one tree. each edit proved against model
 
 use super::file::File;
 use super::names::Names;
@@ -28,8 +28,7 @@ use vstd::slice::slice_to_vec;
 
 verus! {
 
-/// `got` and `post` are what the model prescribes: the new state on
-/// success, the same error and an unchanged state on failure.
+/// Ok: post is model's. Err: same error, state unchanged
 pub open spec fn refines<S>(pre: S, post: S, got: Result<(), Error>, want: Result<S, Error>) -> bool {
     match want {
         Ok(state) => got is Ok && post == state,
@@ -55,7 +54,6 @@ fn valid_name(name: &Vec<u8>) -> (valid: bool)
 }
 
 impl Fs {
-    /// The model tree this stands for, given the device body.
     pub closed spec fn tree(&self, body: Seq<u8>) -> Tree {
         self.nodes@.map_values(|n: Node| n.model(body))
     }
@@ -64,12 +62,10 @@ impl Fs {
         self.sound() && wf(self.tree(body)) && acyclic(self.tree(body))
     }
 
-    /// Every stored byte of every file lies at an address `allowed` accepts.
     pub closed spec fn confined(&self, allowed: spec_fn(int) -> bool) -> bool {
         forall|ino: Ino| #[trigger] self.nodes@.contains_key(ino) ==> self.nodes@[ino].confined(allowed)
     }
 
-    /// The tree depends only on the device bytes its files are confined to.
     pub proof fn tree_depends_on_confined(&self, allowed: spec_fn(int) -> bool, a: Seq<u8>, b: Seq<u8>)
         requires
             self.confined(allowed),
@@ -238,7 +234,6 @@ impl Fs {
         self.size_of(ino, Ghost(body))
     }
 
-    /// Whether `ino` is a file that lends an identity.
     pub fn set_id(&self, ino: Ino, Ghost(body): Ghost<Seq<u8>>) -> (yes: bool)
         requires
             self.inv(body),
@@ -755,7 +750,7 @@ impl Fs {
         }
     }
 
-    /// A copy that shares its nodes with `self` until either changes.
+    /// shares nodes until either changes
     pub fn fork(&self) -> (fs: Fs)
         ensures
             fs == *self,
@@ -763,8 +758,7 @@ impl Fs {
         Fs { nodes: self.nodes.fork() }
     }
 
-    /// Whether two trees are equal. Never a false positive. Parts the two
-    /// share are not walked.
+    /// shared parts not walked
     pub fn equals(&self, other: &Fs, Ghost(body): Ghost<Seq<u8>>) -> (eq: bool)
         requires
             self.inv(body),
@@ -786,9 +780,7 @@ impl Fs {
         eq
     }
 
-    /// `equals`, for two trees that each came from another by a few
-    /// changes, when those two others are equal. Takes time in what
-    /// changed.
+    /// since-fork compare: time in what changed
     pub fn equals_since(&self, was: &Fs, other: &Fs, other_was: &Fs, Ghost(body): Ghost<Seq<u8>>) -> (eq: bool)
         requires
             self.inv(body),
@@ -824,7 +816,6 @@ impl Fs {
         eq
     }
 
-    /// Applies `e` as volume `by`.
     pub fn apply(&mut self, e: &StoredEdit, by: Vol, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),

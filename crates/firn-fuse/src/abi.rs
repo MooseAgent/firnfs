@@ -1,12 +1,9 @@
-//! Kernel structures, copied from `include/uapi/linux/fuse.h` (protocol
-//! 7.45) and `include/uapi/linux/io_uring.h`. Only what firnfs uses.
+//! from uapi fuse.h (7.45) and io_uring.h. only what firnfs uses
 
 use std::mem::size_of;
 
-/// Plain bytes: any bit pattern is a value, and there is no padding.
-///
 /// # Safety
-/// The type is `repr(C)`, holds only integers, and its fields fill it.
+/// `repr(C)`, integers only, no padding
 pub unsafe trait Pod: Copy {}
 
 macro_rules! pod {
@@ -22,7 +19,7 @@ macro_rules! pod {
 
 pub const KERNEL_VERSION: u32 = 7;
 pub const KERNEL_MINOR_VERSION: u32 = 45;
-/// Oldest protocol whose structures match the ones below.
+/// oldest protocol with these layouts
 pub const MIN_MINOR_VERSION: u32 = 36;
 pub const ROOT_ID: u64 = 1;
 pub const MIN_READ_BUFFER: usize = 8192;
@@ -61,8 +58,7 @@ pub const BATCH_FORGET: u32 = 42;
 pub const FALLOCATE: u32 = 43;
 pub const RENAME2: u32 = 45;
 
-/// What the kernel calls `opcode`, for the ones a filesystem on a disk
-/// may be sent. Those without a constant above are answered `ENOSYS`.
+/// no constant above: answered ENOSYS
 pub fn opcode_name(opcode: u32) -> Option<&'static str> {
     Some(match opcode {
         LOOKUP => "lookup",
@@ -250,8 +246,7 @@ pod!(NotifyInvalEntryOut (16) {
 });
 
 pod!(
-    /// Also the layout of `fuse_getxattr_out`, and of `fuse_setxattr_in`
-    /// with `padding` as its flags.
+    /// also `fuse_getxattr_out`, and `fuse_setxattr_in` with `padding` as flags
     GetxattrIn (8) {
     size: u32,
     padding: u32,
@@ -304,8 +299,7 @@ pod!(ReleaseIn (24) {
 });
 
 pod!(
-    /// Also the layout of `fuse_write_in`, with `io_flags` as its
-    /// `write_flags`.
+    /// also `fuse_write_in`, `io_flags` as `write_flags`
     ReadIn (40) {
     fh: u64,
     offset: u64,
@@ -392,13 +386,11 @@ pod!(UringEntInOut (32) {
     reserved: u64,
 });
 
-/// What one ring entry carries besides its payload buffer.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct UringReqHeader {
-    /// `InHeader` on the way in, `OutHeader` on the way out.
+    /// `InHeader` in, `OutHeader` out
     pub in_out: [u8; 128],
-    /// The opcode's own input structure.
     pub op_in: [u8; 128],
     pub ent: UringEntInOut,
 }
@@ -456,7 +448,7 @@ pod!(UringParams (120) {
 });
 
 pod!(
-    /// A 128-byte submission entry, laid out for `IORING_OP_URING_CMD`.
+    /// for `IORING_OP_URING_CMD`
     Sqe (128) {
     opcode: u8,
     flags: u8,

@@ -1,5 +1,4 @@
-//! Every edit keeps a tree well-formed and leaves its mark on what it
-//! touches.
+//! edits keep wf, stamp owner
 
 #[cfg(verus_keep_ghost)]
 use super::{edit::*, state::*};
@@ -13,7 +12,6 @@ pub proof fn bare_wf()
 {
 }
 
-/// A directory's parent is the directory its one link lies in.
 pub proof fn parent_is_link(t: Tree, i: Ino, e: Entry)
     requires
         wf(t),
@@ -29,7 +27,6 @@ pub proof fn parent_is_link(t: Tree, i: Ino, e: Entry)
     assert(t[i].links.contains(found));
 }
 
-/// Nodes with the same links and of the same kind have the same parent.
 pub proof fn parent_follows_links(t: Tree, u: Tree, i: Ino)
     requires
         t.contains_key(i) == u.contains_key(i),
@@ -266,7 +263,7 @@ pub proof fn edit_preserves_wf(t: Tree, by: Vol, e: SpecEdit)
     }
 }
 
-/// An edit leaves a node as it was or makes it the editing volume's.
+/// node unchanged, or now `by`'s
 pub proof fn edit_stamps(t: Tree, by: Vol, e: SpecEdit)
     ensures
         edit(t, by, e) matches Ok(u) ==> forall|i: Ino|
@@ -278,8 +275,7 @@ pub open spec fn same_but_names(a: Node, b: Node) -> bool {
     a.meta == b.meta && a.links == b.links && a.xattrs == b.xattrs && a.owner == b.owner && a.body is Dir == b.body is Dir && a.data() == b.data()
 }
 
-/// Entries and links are inverse, so two well-formed trees that agree on
-/// everything but directory contents agree on those too.
+/// wf trees agreeing on links agree on names
 pub proof fn links_determine_names(a: Tree, b: Tree)
     requires
         wf(a),

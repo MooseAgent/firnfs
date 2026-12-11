@@ -1,8 +1,6 @@
-//! Drives a real mount and a plain directory with the same random
-//! operations and compares the two trees, across a clean remount and a
-//! `kill -9`. This is the test for the unverified shell.
-//!
-//! Skipped where FUSE is unavailable.
+//! real mount against a plain directory, same random ops,
+//! across remount and `kill -9`. tests the unverified shell.
+//! skipped without `/dev/fuse`
 
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -30,15 +28,13 @@ impl Rng {
     }
 }
 
-/// Extra `firnfs mount` options, so CI can run the suite once per transport.
+/// compile-time: CI runs once per transport
 const MOUNT_OPTIONS: Option<&str> = option_env!("FIRNFS_MOUNT_OPTIONS");
 
-/// A scratch directory holding the image, the mountpoint and the reference
-/// tree. Unmounts and removes everything on drop.
+/// image, mountpoint, reference tree. cleaned on drop
 struct Bench {
     root: PathBuf,
     server: Option<Child>,
-    /// Further `firnfs mount` options.
     options: &'static [&'static str],
 }
 
@@ -64,12 +60,12 @@ impl Bench {
         })
     }
 
-    /// Where the filesystem is mounted: the directory of its volumes.
+    /// directory of volumes
     fn top(&self) -> PathBuf {
         self.root.join("mnt")
     }
 
-    /// The volume `mkfs` made.
+    /// volume `mkfs` made
     fn mnt(&self) -> PathBuf {
         self.vol(1)
     }
@@ -121,9 +117,7 @@ impl Bench {
         }
     }
 
-    /// A refused unmount is tried again. Tests run side by side, and a
-    /// child one of them has forked holds a copy of every open descriptor
-    /// until it execs, which can keep a mount busy for a moment.
+    /// retried: a sibling test's forked child may hold fds briefly
     fn unmount(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(10);
         let unmount = || {
@@ -160,8 +154,7 @@ impl Drop for Bench {
     }
 }
 
-/// One random operation, applied identically under `root`. Returns the
-/// outcome in a form two filesystems should agree on.
+/// outcome in a form both filesystems agree on
 fn step(rng: &mut Rng, root: &Path) -> String {
     let mut path = || {
         let depth = 1 + rng.below(3);
@@ -173,8 +166,7 @@ fn step(rng: &mut Rng, root: &Path) -> String {
     let bytes: Vec<u8> = (0..rng.below(5000)).map(|_| rng.next() as u8).collect();
     let offset = rng.below(8000);
     let key = format!("user.k{}", rng.below(2));
-    // A mode keeps its owner's bits: the run must still read every node
-    // when it is not root.
+    // owner bits kept: non-root run must still read all
     let outcome = match rng.below(13) {
         12 => remove_xattr(&a, &key),
         11 => set_xattr(&a, &key, &bytes[..bytes.len().min(40)], 0),
@@ -211,7 +203,7 @@ fn snapshot(root: &Path) -> Vec<(PathBuf, String)> {
             let content = if meta.is_symlink() {
                 format!("-> {:?}", fs::read_link(&path).unwrap())
             } else if meta.is_dir() {
-                // Link counts of directories are not compared.
+                // dir link counts not compared
                 out.push((
                     path.strip_prefix(root).unwrap().to_path_buf(),
                     format!("{:o} dir {:?}", meta.mode(), xattr_names(&path)),
@@ -243,7 +235,6 @@ fn snapshot(root: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
-/// A copy of the tree at `from`, modes and links kept, at `to`.
 fn copy(from: &Path, to: &Path) {
     let done = Command::new("cp").arg("-a").arg(from).arg(to).status();
     assert!(done.unwrap().success());
@@ -287,23 +278,19 @@ fn space_comes_back_after_overwrites() {
     };
     bench.mount();
     let block = vec![7u8; 4 << 20];
-    // 64 MiB image, 32 MiB usable: forty rewrites only fit if old data is
-    // reclaimed.
+    // 32 MiB usable: forty rewrites need reclaim
     for _ in 0..40 {
         fs::write(bench.mnt().join("big"), &block).unwrap();
     }
     assert_eq!(fs::read(bench.mnt().join("big")).unwrap(), block);
 }
 
-/// Forks start as their parent and then go their own way, each matching a
-/// plain copy that got the same operations. The sealed parent stays as it
-/// was through all of it.
+/// forks match plain copies. sealed parent unchanged
 #[test]
 fn forks_agree_with_plain_copies() {
     forks_agree("forks", &[]);
 }
 
-/// The same with every volume's files its own to the kernel.
 #[test]
 fn unshared_forks_agree_with_plain_copies() {
     forks_agree("unshared", &["--unshared"]);
@@ -357,9 +344,9 @@ fn forks_agree(name: &str, options: &'static [&'static str]) {
     check(&bench, "after kill");
 }
 
-/// Whether the first page of `file` is in the kernel's page cache.
+/// first page in page cache
 fn cached(file: &File) -> bool {
-    // SAFETY: maps one page read-only, asks about it, and unmaps it.
+    // SAFETY: maps one page read-only, unmaps it
     unsafe {
         let page = libc::mmap(
             std::ptr::null_mut(),
@@ -377,9 +364,8 @@ fn cached(file: &File) -> bool {
     }
 }
 
-/// A file no fork has changed is one inode to the kernel, so reading it
-/// in one volume fills the cache for all. The first change through a fork
-/// gives that fork its own file and leaves the others alone.
+/// unchanged file: one inode, cache filled once for all forks.
+/// first change: fork gets its own, others untouched
 #[test]
 fn forks_share_cached_pages_until_one_writes() {
     let Some(mut bench) = Bench::new("share") else {
@@ -390,7 +376,7 @@ fn forks_share_cached_pages_until_one_writes() {
     fs::write(bench.mnt().join("lib"), &text).unwrap();
     bench.seal(1);
     let (a, b) = (bench.fork(1), bench.fork(1));
-    // A fresh mount, so nothing is cached yet.
+    // fresh mount: nothing cached
     bench.unmount();
     bench.mount();
     let (in_a, in_b) = (bench.vol(a).join("lib"), bench.vol(b).join("lib"));
@@ -404,7 +390,7 @@ fn forks_share_cached_pages_until_one_writes() {
     assert_eq!(fs::read(&in_a).unwrap().len(), text.len() + 4);
     assert_eq!(fs::read(&in_b).unwrap(), text);
     assert_eq!(fs::read(bench.mnt().join("lib")).unwrap(), text);
-    // The inode number stays: it is the file's place in its volume.
+    // inode number stays
     let ino = |path: &Path| fs::metadata(path).unwrap().ino();
     assert_eq!(ino(&in_a), ino(&in_b));
 
@@ -450,9 +436,7 @@ fn a_sealed_volume_refuses_every_change() {
     );
 }
 
-/// Two names of one file stay one file in a fork: a write through either
-/// shows through the other, though the kernel first knew both as the
-/// parent's shared inode.
+/// two names stay one file after first write in fork
 #[test]
 fn hard_links_in_a_fork_stay_one_file() {
     let Some(mut bench) = Bench::new("links") else {
@@ -490,10 +474,7 @@ fn hard_links_in_a_fork_stay_one_file() {
     );
 }
 
-/// Many threads make their first change to the same inherited files at
-/// once, some in a fork of their own and some sharing one. Each fork must
-/// end with exactly what was written through it, and the parent with what
-/// it was sealed with.
+/// concurrent first changes: each fork gets only its own writes
 #[test]
 fn concurrent_first_writes_stay_in_their_forks() {
     let Some(mut bench) = Bench::new("race") else {
@@ -506,7 +487,7 @@ fn concurrent_first_writes_stay_in_their_forks() {
     }
     bench.seal(1);
     let forks: Vec<u64> = (0..4).map(|_| bench.fork(1)).collect();
-    // Two writers per fork, each taking every other file.
+    // two writers per fork, alternate files
     std::thread::scope(|scope| {
         for (at, fork) in forks.iter().enumerate() {
             for half in 0..2 {
@@ -562,7 +543,7 @@ fn c_str(bytes: &[u8]) -> CString {
 
 fn set_xattr(path: &Path, name: &str, value: &[u8], flags: i32) -> io::Result<()> {
     let (path, name) = (c_str(path.as_os_str().as_bytes()), c_str(name.as_bytes()));
-    // SAFETY: both strings end in a zero byte and `value` is as long as stated.
+    // SAFETY: NUL-terminated, `value` length as stated
     let done = unsafe {
         libc::setxattr(
             path.as_ptr(),
@@ -579,7 +560,7 @@ fn set_xattr(path: &Path, name: &str, value: &[u8], flags: i32) -> io::Result<()
 
 fn remove_xattr(path: &Path, name: &str) -> io::Result<()> {
     let (path, name) = (c_str(path.as_os_str().as_bytes()), c_str(name.as_bytes()));
-    // SAFETY: both strings end in a zero byte.
+    // SAFETY: NUL-terminated
     let done = unsafe { libc::removexattr(path.as_ptr(), name.as_ptr()) };
     (done == 0)
         .then_some(())
@@ -589,7 +570,7 @@ fn remove_xattr(path: &Path, name: &str) -> io::Result<()> {
 fn xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
     let (path, name) = (c_str(path.as_os_str().as_bytes()), c_str(name.as_bytes()));
     let mut value = vec![0u8; 1 << 16];
-    // SAFETY: both strings end in a zero byte and `value` is as long as stated.
+    // SAFETY: NUL-terminated, `value` length as stated
     let len = unsafe {
         libc::getxattr(
             path.as_ptr(),
@@ -605,7 +586,7 @@ fn xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
 fn xattr_names(path: &Path) -> Vec<String> {
     let path = c_str(path.as_os_str().as_bytes());
     let mut list = vec![0u8; 1 << 16];
-    // SAFETY: the string ends in a zero byte and `list` is as long as stated.
+    // SAFETY: NUL-terminated, `list` length as stated
     let len = unsafe { libc::listxattr(path.as_ptr(), list.as_mut_ptr().cast(), list.len()) };
     list.truncate(usize::try_from(len).unwrap());
     let mut names: Vec<String> = list
@@ -694,23 +675,19 @@ fn extended_attributes(name: &str, options: &'static [&'static str]) {
     check(&bench);
 }
 
-/// A set-id file lends its owner's identity to whoever runs it, so its
-/// bytes and its bits have to change together or not at all. A caller
-/// the kernel does not trust to keep the bits cannot change the bytes;
-/// a new owner takes the bits; a new file starts without them.
+/// set-id bytes and bits change together or not at all
 #[test]
 fn a_set_id_file_keeps_its_bytes_from_plain_callers() {
     let Some(mut bench) = Bench::new("setid") else {
         return;
     };
     bench.mount();
-    // SAFETY: no arguments, cannot fail.
+    // SAFETY: cannot fail
     let root = unsafe { libc::geteuid() } == 0;
     let mode = |file: &Path| fs::metadata(file).unwrap().mode() & 0o7777;
     let chmod =
         |file: &Path, mode| fs::set_permissions(file, Permissions::from_mode(mode)).unwrap();
-    // Runs a shell line on `file` as a caller with no privilege, which is
-    // this process unless it is root.
+    // as an unprivileged caller
     let plainly = |line: &str, file: &Path| {
         let mut shell = Command::new("sh");
         shell.args(["-c", line, "sh"]).arg(file);
@@ -756,8 +733,7 @@ fn a_set_id_file_keeps_its_bytes_from_plain_callers() {
     assert_eq!(fs::read(&file).unwrap(), b"vouchedx");
 
     if root {
-        // The whole point: what runs with the lent identity is what the
-        // owner left there.
+        // what runs as the owner is what the owner left
         let tool = bench.mnt().join("id");
         fs::copy("/usr/bin/id", &tool).unwrap();
         chmod(&tool, 0o4777);
@@ -767,7 +743,7 @@ fn a_set_id_file_keeps_its_bytes_from_plain_callers() {
         let ran = plainly(r#""$1" -u"#, &tool);
         assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "0");
 
-        // A caller the kernel trusts changes the bytes and keeps the bits.
+        // trusted caller: bytes change, bits stay
         chmod(&file, 0o6755);
         File::options()
             .append(true)
@@ -777,7 +753,7 @@ fn a_set_id_file_keeps_its_bytes_from_plain_callers() {
             .unwrap();
         assert_eq!(mode(&file), 0o6755);
 
-        // The kernel takes capabilities away itself before any change.
+        // kernel removes capabilities itself
         let caps = [0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let grant = |file: &Path| set_xattr(file, "security.capability", &caps, 0).unwrap();
         let granted = |file: &Path| xattr(file, "security.capability").is_some();
@@ -802,7 +778,7 @@ fn a_set_id_file_keeps_its_bytes_from_plain_callers() {
         assert!(!granted(&file), "a new owner keeps capabilities");
         assert_eq!(mode(&file), 0o755, "a new owner keeps set-id bits");
 
-        // A set-group-ID directory hands its group down.
+        // setgid dir hands group down
         let dir = bench.mnt().join("shared");
         fs::create_dir(&dir).unwrap();
         chown(&dir, None, Some(7)).unwrap();
@@ -819,11 +795,10 @@ fn a_set_id_file_keeps_its_bytes_from_plain_callers() {
     assert_eq!(mode(&file), kept);
 }
 
-/// A device node keeps its number, in a fork and across a remount, and
-/// opens the device. Only root may make one.
+/// root only
 #[test]
 fn a_device_node_keeps_its_number() {
-    // SAFETY: no arguments, cannot fail.
+    // SAFETY: cannot fail
     if unsafe { libc::geteuid() } != 0 {
         eprintln!("skipped: not root");
         return;
@@ -835,7 +810,7 @@ fn a_device_node_keeps_its_number() {
     let null = bench.mnt().join("null");
     let number = libc::makedev(1, 3);
     let path = c_str(null.as_os_str().as_bytes());
-    // SAFETY: the path ends in a zero byte.
+    // SAFETY: NUL-terminated
     assert_eq!(
         unsafe { libc::mknod(path.as_ptr(), libc::S_IFCHR | 0o666, number) },
         0
@@ -856,8 +831,6 @@ fn a_device_node_keeps_its_number() {
     check(&bench);
 }
 
-/// A directory's mtime moves when a name in it comes or goes, and a
-/// node's ctime when anything about it changes.
 #[test]
 fn times_follow_changes() {
     let Some(mut bench) = Bench::new("times") else {
@@ -874,7 +847,7 @@ fn times_follow_changes() {
             nanos(meta.ctime(), meta.ctime_nsec()),
         )
     };
-    // Runs `change`, then says which of mtime and ctime moved on `path`.
+    // which of (mtime, ctime) moved
     let moved = |path: &Path, change: &dyn Fn()| {
         let before = times(path);
         std::thread::sleep(Duration::from_millis(2));
@@ -950,7 +923,6 @@ fn times_follow_changes() {
     assert_eq!((times(&forked_dir), times(&forked)), now);
 }
 
-/// What `firnfs stats` counts for one kind of request.
 fn served(bench: &Bench, kind: &str) -> u64 {
     let stats = Command::new(env!("CARGO_BIN_EXE_firnfs"))
         .arg("stats")
@@ -975,7 +947,7 @@ fn fallocate_moves_the_end_of_a_file() {
     fs::write(&path, "abc").unwrap();
     let file = OpenOptions::new().write(true).open(&path).unwrap();
     let fallocate = |mode, offset, len| {
-        // SAFETY: the descriptor is open.
+        // SAFETY: open descriptor
         match unsafe { libc::fallocate(file.as_raw_fd(), mode, offset, len) } {
             0 => Ok(()),
             _ => Err(io::Error::last_os_error().raw_os_error().unwrap()),
@@ -983,13 +955,11 @@ fn fallocate_moves_the_end_of_a_file() {
     };
     let len = || fs::metadata(&path).unwrap().len();
 
-    // Room past the end that keeps the size changes nothing to see.
     assert_eq!(fallocate(libc::FALLOC_FL_KEEP_SIZE, 0, 1 << 20), Ok(()));
     assert_eq!(len(), 3);
-    // The C library asks this way before a program fills a file. Refused,
-    // it would write a byte into every block instead.
+    // libc's way. refused, it writes a byte per block
     let writes = served(&bench, "write");
-    // SAFETY: the descriptor is open.
+    // SAFETY: open descriptor
     assert_eq!(
         unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, 1 << 20) },
         0
@@ -999,7 +969,6 @@ fn fallocate_moves_the_end_of_a_file() {
     let mut expected = vec![0u8; 1 << 20];
     expected[..3].copy_from_slice(b"abc");
     assert_eq!(fs::read(&path).unwrap(), expected);
-    // A range inside the file is there already.
     assert_eq!(fallocate(0, 4096, 4096), Ok(()));
     assert_eq!(len(), 1 << 20);
     let punch = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
@@ -1007,8 +976,7 @@ fn fallocate_moves_the_end_of_a_file() {
     assert_eq!(fs::read(&path).unwrap(), expected);
 }
 
-/// The kernel keeps a directory's listing. Every change to the directory
-/// has to show in the next one.
+/// kernel caches listings: every change must show
 #[test]
 fn a_listing_follows_its_directory() {
     let Some(mut bench) = Bench::new("listing") else {
@@ -1049,8 +1017,6 @@ fn a_listing_follows_its_directory() {
     assert_eq!(names(&dir), ["c", "sub"]);
     assert_eq!(names(&dir.join("sub")), ["z"]);
 
-    // A fork lists what it was forked with and then only its own changes,
-    // and the volumes listed beside it come and go.
     bench.seal(1);
     let (one, two) = (bench.fork(1), bench.fork(1));
     let in_fork = |vol: u64| bench.vol(vol).join("d");
@@ -1076,13 +1042,12 @@ fn usage_is_what_a_volume_changed() {
     fs::create_dir(bench.mnt().join("d")).unwrap();
     fs::write(bench.mnt().join("d/big"), vec![1u8; 1 << 20]).unwrap();
     fs::write(bench.mnt().join("small"), "x").unwrap();
-    // The root, a directory and two files, in 256 blocks and one.
+    // root, dir, two files: 256 blocks and one
     assert_eq!(usage(1), format!("4 {}", 257 * 4096));
     bench.seal(1);
     let fork = bench.fork(1);
     assert_eq!(usage(fork), "0 0");
 
-    // Three blocks of a file that came with the fork.
     let big = OpenOptions::new()
         .write(true)
         .open(bench.vol(fork).join("d/big"))
@@ -1091,10 +1056,10 @@ fn usage_is_what_a_volume_changed() {
         big.write_all_at(&[2u8; 4096], block * 4096).unwrap();
     }
     assert_eq!(usage(fork), format!("1 {}", 3 * 4096));
-    // A new file, and the directory that now names it.
+    // new file, and its directory
     fs::write(bench.vol(fork).join("d/new"), vec![3u8; 5000]).unwrap();
     assert_eq!(usage(fork), format!("3 {}", 5 * 4096));
-    // A removed file takes nothing, and its directory has changed.
+    // removed file: no bytes, directory changed
     fs::remove_file(bench.vol(fork).join("small")).unwrap();
     assert_eq!(usage(fork), format!("4 {}", 5 * 4096));
     assert_eq!(usage(1), format!("4 {}", 257 * 4096));

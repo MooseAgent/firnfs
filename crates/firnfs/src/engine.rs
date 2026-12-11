@@ -1,6 +1,5 @@
-//! One lock around the store, shared by requests that only read, plus
-//! what FUSE needs and the model does not have: names for new inodes and
-//! volumes, and what the kernel still refers to.
+//! store behind one lock, plus what FUSE needs:
+//! inode and volume numbers, kernel references
 
 use crate::handles::{Handles, Key};
 use firn_core::disk::FileDisk;
@@ -12,27 +11,23 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use std::thread;
 use std::time::Duration;
 
-/// When `fsync` returns.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Durability {
-    /// After everything before the call is on the device.
+    /// fsync waits for the device
     Strict,
-    /// At once. A crash may lose up to one commit interval of acknowledged
-    /// work; ordering still holds.
+    /// fsync returns at once. crash loses up to one commit interval
     Relaxed,
 }
 
 pub struct Engine {
     state: RwLock<State>,
-    /// Taken only while `state` is held, so the kernel cannot gain a
-    /// reference between an unlink and the reap that follows it.
+    /// taken under `state`: no new kernel reference between unlink and reap
     handles: Mutex<Handles>,
-    /// Held for a whole commit, so that one batch is in flight at a time.
-    /// `state` is taken only for the short steps between flushes.
+    /// whole commit: one batch in flight.
+    /// `state` only for short steps between flushes
     committing: Mutex<()>,
     durability: Durability,
-    /// Whether a file no fork has changed is one inode to the kernel in
-    /// all of them. See `Engine::key`.
+    /// see `Engine::key`
     shared: bool,
 }
 
@@ -40,18 +35,15 @@ pub struct State {
     store: Store<FileDisk>,
     next_ino: Ino,
     next_vol: Vol,
-    /// Log size right after the last checkpoint.
+    /// log size after last checkpoint
     compact: u64,
 }
 
-/// What the best value of depends on the device. `firnfs probe` measures
-/// it. Add a field only for a cost that differs between devices by more
-/// than the code can find out or absorb.
+/// device-dependent. `firnfs probe` measures.
+/// add a field only if code cannot find out or absorb it
 #[derive(Clone, Copy)]
 pub struct Tuning {
-    /// Time between timed commits.
     pub commit_every: Duration,
-    /// Data a commit hashes to save a second flush.
     pub hash_budget: u64,
 }
 
@@ -64,7 +56,7 @@ impl Default for Tuning {
     }
 }
 
-/// A log below this size is not worth compacting.
+/// not worth compacting below this
 const SMALL_LOG: u64 = 1 << 20;
 
 impl Engine {
@@ -113,14 +105,13 @@ impl Engine {
         Ok(engine)
     }
 
-    /// For requests that change something.
     pub fn lock(&self) -> RwLockWriteGuard<'_, State> {
         self.state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// For requests that only read. They run in parallel.
+    /// shared: readers run in parallel
     pub fn view(&self) -> RwLockReadGuard<'_, State> {
         self.state
             .read()
@@ -131,9 +122,8 @@ impl Engine {
         self.shared
     }
 
-    /// What the kernel is to call node `ino` of `vol`: for a file, its
-    /// owner and inode, so that forks share what none of them changed.
-    /// Without sharing, and for a directory, the volume and inode.
+    /// file: (owner, ino), so forks share unchanged files.
+    /// dir, or unshared: (vol, ino)
     pub fn key(&self, state: &State, vol: Vol, ino: Ino) -> Option<Key> {
         let node = state.node(vol, ino)?;
         let vol = match node.body {
@@ -143,7 +133,7 @@ impl Engine {
         Some(Key::Node { vol, ino })
     }
 
-    /// The caller holds `state`, either way.
+    /// caller holds `state`
     pub fn handles(&self) -> MutexGuard<'_, Handles> {
         self.handles
             .lock()
@@ -157,8 +147,7 @@ impl Engine {
         }
     }
 
-    /// Call after an edit that may have orphaned `ino` of `vol`. An
-    /// orphan is its volume's own, so that is its key.
+    /// orphan is its volume's own: that is its key
     pub fn reap_if_unreferenced(&self, state: &mut State, vol: Vol, ino: Ino) {
         if !self.handles().holds(Key::Node { vol, ino }) {
             state.reap_if_orphan(vol, ino);
@@ -172,22 +161,14 @@ impl Engine {
         }
     }
 
-    /// Makes everything applied before the call durable. The flush runs
-    /// without `state`, so other requests go on meanwhile. A request that
-    /// needs the batch out of the way finishes it itself; the steps here
-    /// then find nothing left to do.
-    ///
-    /// Afterwards compacts the log once it has doubled since the last
-    /// checkpoint. That keeps the log within a constant factor of the tree
-    /// at amortized constant cost per byte logged.
+    /// flush runs without `state`.
+    /// then compacts once log doubled: amortized constant per byte
     pub fn commit(&self) -> Result<(), StoreError> {
         let _turn = self
             .committing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // A batch leaves out data that was not hashed. The flush that
-        // commits the batch makes that data durable, and a second round
-        // then commits it.
+        // unhashed data rides first flush, second round commits it
         for _ in 0..2 {
             let Some(ticket) = self.lock().store.seal()? else {
                 break;
@@ -206,7 +187,6 @@ impl Engine {
         Ok(())
     }
 
-    /// Commits on a timer until the engine is dropped or the store fails.
     fn spawn_committer(self: &Arc<Self>, every: Duration) {
         let engine = Arc::downgrade(self);
         thread::spawn(move || loop {
@@ -234,8 +214,7 @@ impl State {
         self.volume(vol)?.fs.nodes().get(ino)
     }
 
-    /// A full device may be mostly garbage, so checkpoint once before giving
-    /// up: that compacts the log and frees unreferenced blocks.
+    /// full device may be garbage: checkpoint once, retry
     fn retrying<T>(
         &mut self,
         mut attempt: impl FnMut(&mut Self) -> Result<T, StoreError>,
@@ -261,8 +240,7 @@ impl State {
         self.store.read(vol, ino, off, len)
     }
 
-    /// Writes `data` at `off`. A retry after a checkpoint made room repeats
-    /// the part already applied, which changes nothing.
+    /// retry repeats the applied part: harmless
     pub fn write(
         &mut self,
         vol: Vol,
@@ -289,8 +267,6 @@ impl State {
         self.retrying(|state| state.store.ptruncate(vol, ino, len, time, fsetid))
     }
 
-    /// A new volume that starts as a copy of `from`, which must be sealed.
-    /// It is named `wanted`, or by the next free number if that is none.
     pub fn fork(&mut self, from: Vol, wanted: Option<Vol>) -> Result<Vol, StoreError> {
         let to = wanted.unwrap_or(self.next_vol);
         self.mutate(Op::Fork { from, to })?;
@@ -298,8 +274,7 @@ impl State {
         Ok(to)
     }
 
-    /// Nothing changes `vol` from here on. Files that were unlinked while
-    /// open go first: a sealed volume could never let go of them.
+    /// orphans go first: sealed volume could never drop them
     pub fn seal(&mut self, vol: Vol) -> Result<(), StoreError> {
         self.reap_orphans(vol)?;
         self.mutate(Op::Seal { vol })
@@ -309,9 +284,7 @@ impl State {
         self.mutate(Op::Drop { vol })
     }
 
-    /// What `vol` holds that the volume it was forked from does not: how
-    /// many nodes it made or changed, and how many blocks of theirs it
-    /// wrote. Takes time in what the two differ by.
+    /// changed since fork: nodes, blocks. time in the difference
     pub fn usage(&self, vol: Vol) -> Option<(u64, u64)> {
         let volume = self.volume(vol)?;
         let parent = self.volume(volume.parent)?;
@@ -329,8 +302,7 @@ impl State {
         Some((nodes, blocks))
     }
 
-    /// A checkpoint that finds no room changes nothing and is not an error:
-    /// the log stays as it is.
+    /// no room: not an error, log stays
     fn checkpoint(&mut self) -> Result<(), StoreError> {
         match self.store.checkpoint() {
             Ok(()) | Err(StoreError::NoSpace) => {}
@@ -353,14 +325,12 @@ impl State {
                 .node(vol, ino)
                 .is_some_and(|node| node.links.is_empty())
         {
-            // Failure leaves the orphan for the next mount to reap. In a
-            // sealed volume there is none to reap: `seal` saw to that.
+            // failure: next mount reaps
             let _ = self.edit(vol, Edit::Reap { ino });
         }
     }
 
-    /// Reaps what `vol` unlinked and never let go of. A sealed parent has
-    /// no orphans, so they are all among the nodes `vol` changed.
+    /// sealed parent has no orphans: all are among changed nodes
     fn reap_orphans(&mut self, vol: Vol) -> Result<(), StoreError> {
         let Some(volume) = self.volume(vol) else {
             return Ok(());
@@ -378,10 +348,9 @@ impl State {
     }
 }
 
-/// Hands freed memory back to the system. Recovery and a checkpoint build
-/// the whole log in memory and drop it, and the allocator would keep it.
+/// recovery and checkpoint drop a whole log: give memory back
 fn release_freed() {
-    // SAFETY: only releases pages the allocator holds free.
+    // SAFETY: releases only free pages
     #[cfg(target_env = "gnu")]
     unsafe {
         libc::malloc_trim(0);

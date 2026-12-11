@@ -1,5 +1,4 @@
-//! FUSE over io_uring: one queue per CPU, each served by a thread pinned
-//! to that CPU.
+//! one queue per CPU, one pinned thread each
 
 use crate::abi::*;
 use crate::request::{fixed_len, read};
@@ -12,12 +11,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-/// Requests one queue can hold at once.
+/// requests per queue
 const DEPTH: usize = 4;
 
-/// A request tail up to this size is copied aside so that the reply may
-/// use the whole payload buffer. A longer tail is write data, whose reply
-/// is a few bytes.
+/// short tail copied aside: reply gets whole payload buffer.
+/// longer tail is write data, reply is small
 const ASIDE: usize = MIN_READ_BUFFER;
 
 struct Ring {
@@ -30,14 +28,13 @@ struct Ring {
     cq_tail: NonNull<AtomicU32>,
     cq_mask: u32,
     cqes: NonNull<Cqe>,
-    /// Entries pushed since the last `enter`.
+    /// since last `enter`
     queued: u32,
 }
 
 fn map(fd: RawFd, len: usize, offset: i64) -> io::Result<NonNull<u8>> {
     let prot = libc::PROT_READ | libc::PROT_WRITE;
-    // SAFETY: a fresh shared mapping of the ring descriptor; the kernel
-    // validates `len` and `offset`.
+    // SAFETY: fresh shared mapping. kernel validates len and offset
     let at = unsafe {
         libc::mmap(
             ptr::null_mut(),
@@ -60,7 +57,7 @@ impl Ring {
             flags: IORING_SETUP_SQE128,
             ..Default::default()
         };
-        // SAFETY: `params` is the structure the call expects.
+        // SAFETY: `params` is what the call expects
         let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, entries, &mut params) } as RawFd;
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -81,8 +78,7 @@ impl Ring {
             params.sq_entries as usize * size_of::<Sqe>(),
             IORING_OFF_SQES,
         )?;
-        // SAFETY: the offsets come from the kernel and lie inside the
-        // mappings made above, which live as long as the process.
+        // SAFETY: kernel's offsets, inside mappings that live forever
         unsafe {
             Ok(Ring {
                 fd,
@@ -99,8 +95,7 @@ impl Ring {
         }
     }
 
-    /// Queues a command on the FUSE connection `dev`. The caller never
-    /// queues more than the ring holds between two `enter` calls.
+    /// caller never queues more than the ring holds
     fn push(
         &mut self,
         dev: RawFd,
@@ -118,15 +113,14 @@ impl Ring {
             user_data,
             ..Default::default()
         };
-        // SAFETY: both are plain bytes and the command area is the larger.
+        // SAFETY: plain bytes, command area is larger
         unsafe {
             sqe.cmd
                 .as_mut_ptr()
                 .cast::<UringCmdReq>()
                 .write_unaligned(req)
         };
-        // SAFETY: `slot` is masked into the ring. This thread is the only
-        // writer, and the kernel reads the entry after the tail moves.
+        // SAFETY: slot masked. sole writer. kernel reads after tail moves
         unsafe {
             let tail = self.sq_tail.as_ref().load(Ordering::Relaxed);
             let slot = tail & self.sq_mask;
@@ -139,10 +133,9 @@ impl Ring {
         self.queued += 1;
     }
 
-    /// Submits what was pushed and waits for a completion.
     fn enter(&mut self) -> io::Result<()> {
         loop {
-            // SAFETY: plain syscall on our ring.
+            // SAFETY: plain syscall on own ring
             let done = unsafe {
                 libc::syscall(
                     libc::SYS_io_uring_enter,
@@ -166,8 +159,7 @@ impl Ring {
     }
 
     fn pop(&mut self) -> Option<Cqe> {
-        // SAFETY: `head` is masked into the ring; the kernel published
-        // every entry below `tail`.
+        // SAFETY: head masked. kernel published all below tail
         unsafe {
             let head = self.cq_head.as_ref().load(Ordering::Relaxed);
             if head == self.cq_tail.as_ref().load(Ordering::Acquire) {
@@ -182,8 +174,7 @@ impl Ring {
     }
 }
 
-/// One slot of a queue: the buffers the kernel fills with a request and
-/// reads the reply from. They must not move while registered.
+/// buffers must not move while registered
 struct Entry {
     header: Box<UringReqHeader>,
     payload: Box<[u8]>,
@@ -192,7 +183,7 @@ struct Entry {
 
 impl Entry {
     fn new() -> Entry {
-        // SAFETY: the header is plain bytes; zero is a value.
+        // SAFETY: plain bytes, zero is valid
         let mut header: Box<UringReqHeader> = Box::new(unsafe { std::mem::zeroed() });
         let mut payload = vec![0u8; MAX_IO].into_boxed_slice();
         let iov = Box::new([
@@ -212,7 +203,6 @@ impl Entry {
         }
     }
 
-    /// Replaces the request in this entry with its reply.
     fn answer<S: Serve>(&mut self, server: &S, aside: &mut [u8; ASIDE]) {
         let header: InHeader = read(&self.header.in_out).expect("header fits");
         let fixed_len = fixed_len(header.opcode);
@@ -240,7 +230,7 @@ impl Entry {
             error,
             unique: header.unique,
         };
-        // SAFETY: `OutHeader` is plain bytes and shorter than `in_out`.
+        // SAFETY: plain bytes, shorter than `in_out`
         unsafe {
             self.header
                 .in_out
@@ -253,18 +243,17 @@ impl Entry {
 }
 
 fn pin(cpu: usize) {
-    // SAFETY: `set` is a plain bit set, initialized by CPU_ZERO.
+    // SAFETY: plain bit set, CPU_ZERO first
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut set);
         libc::CPU_SET(cpu, &mut set);
-        // A CPU that cannot be pinned to still gets its queue served.
+        // unpinnable CPU still gets its queue served
         libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set);
     }
 }
 
-/// Serves queue `qid`. Returns once the connection is gone, with how many
-/// requests it answered and the error that ended it, if any.
+/// returns when connection is gone: count, and error if any
 fn work<S: Serve>(dev: RawFd, qid: u16, server: &S) -> (u64, io::Result<()>) {
     let mut served = 0;
     let mut run = || -> io::Result<()> {
@@ -313,8 +302,7 @@ fn work<S: Serve>(dev: RawFd, qid: u16, server: &S) -> (u64, io::Result<()>) {
 }
 
 fn possible_cpus() -> usize {
-    // The kernel wants one queue per possible CPU, which can be more than
-    // are online. The file holds ranges like "0-7" or "0-3,8-11".
+    // one queue per possible CPU, not online. ranges like "0-3,8-11"
     let listed = std::fs::read_to_string("/sys/devices/system/cpu/possible").unwrap_or_default();
     let last = listed
         .trim()
@@ -327,9 +315,8 @@ fn possible_cpus() -> usize {
     )
 }
 
-/// Starts one worker per queue. Until every queue has registered, and for
-/// good if one cannot, the kernel keeps using `/dev/fuse`. With `required`,
-/// a queue that cannot register ends the process instead.
+/// kernel stays on `/dev/fuse` until all queues register.
+/// `required`: a failed queue ends the process
 pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) {
     for qid in 0..possible_cpus() as u16 {
         let server = Arc::clone(server);
@@ -337,7 +324,7 @@ pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) {
             (_, Ok(())) => {}
             (0, Err(e)) if !required => eprintln!("firnfs: io_uring queue {qid} not used: {e}"),
             (_, Err(e)) => {
-                // The kernel has no other path to this queue's requests.
+                // kernel has no other path to this queue
                 eprintln!("firnfs: io_uring queue {qid} failed: {e}");
                 std::process::abort();
             }

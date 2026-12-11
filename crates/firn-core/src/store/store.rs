@@ -1,5 +1,4 @@
-//! The store: its state, its invariant, and the operations that change the
-//! volumes without committing.
+//! state, invariant, uncommitted changes
 
 #[cfg(verus_keep_ghost)]
 use super::crash::*;
@@ -31,22 +30,19 @@ use vstd::slice::slice_subrange;
 
 verus! {
 
-/// Whether `op` carries file data. Such an operation goes through
-/// `write_run`, which puts the data on the device first.
+/// writes go through `write_run`: data on device first
 pub open spec fn writes(op: SpecStoredOp) -> bool {
     op matches Op::Edit { edit, .. } && edit is Write
 }
 
-/// A flush the store has begun. Wait for it without holding the store.
+/// wait without holding the store
 pub struct Ticket {
     pub serial: u64,
     pub pending: Pending,
-    /// Operations pending when the ticket was made were left out of its
-    /// batch. The next seal after this one is settled takes them.
+    /// pending ops left out. next seal takes them
     pub partial: bool,
 }
 
-/// What `Ticket::wait` returns, to hand back to the store.
 pub struct Flushed {
     pub serial: u64,
     pub done: Result<Done, IoError>,
@@ -62,48 +58,42 @@ pub struct Store<D: Disk> {
     pub(super) disk: D,
     pub(super) image: Image,
     pub(super) layout: Layout,
-    /// The newest durable head, and the slot it is in.
+    /// newest durable head, and its slot
     pub(super) head: Head,
     pub(super) slot: u64,
-    /// Has been fed the committed log.
+    /// fed the committed log
     pub(super) log: Hasher,
-    /// Whether a batch is in flight. If so, `next` is its head, written to
-    /// the other slot, and `next_log` has been fed the log with the batch.
+    /// batch in flight. `next`: its head, in other slot
     pub(super) flying: bool,
     pub(super) next: Head,
     pub(super) next_log: Hasher,
-    /// Whether a ticket is out, and its serial. A ticket with another
-    /// serial is stale: the store finished that flush some other way.
+    /// ticket out, and its serial. other serial: stale
     pub(super) waiting: bool,
     pub(super) serial: u64,
-    /// Encoded pending operations, in three runs. `held`: those whose
-    /// data is on stable storage. `wait`: those whose data the flush in
-    /// progress covers. `pend`: the rest.
+    /// encoded pending ops. `held`: data stable.
+    /// `wait`: data covered by flush in progress. `pend`: rest
     pub(super) held: Vec<u8>,
     pub(super) wait: Vec<u8>,
     pub(super) pend: Vec<u8>,
-    /// While `hashing`, `data` has been fed the data the operations in
-    /// `pend` wrote, and may be fed `spare` bytes more. A head can commit
-    /// those with a digest. Without it they wait for a flush.
+    /// `data` fed what `pend` wrote. `spare`: bytes it may still take.
+    /// digest lets a head commit them without a flush
     pub(super) hashing: bool,
     pub(super) spare: u64,
     pub(super) budget: u64,
     pub(super) data: Hasher,
-    /// Set by the first I/O error. Nothing touches the device afterwards.
+    /// first I/O error. device untouched after
     pub(super) failed: bool,
-    /// The durable history is `base`, then `last`, the batch `head`
-    /// committed.
+    /// durable history: `base`, then `last`, batch `head` committed
     #[allow(dead_code)]
     pub(super) base: Ghost<Seq<SpecStoredOp>>,
     #[allow(dead_code)]
     pub(super) last: Ghost<Seq<SpecStoredOp>>,
-    /// The batch in flight: `mid`, whose data was on stable storage before
-    /// its head was written, then `tip`, whose data the head vouches for.
+    /// batch in flight: `mid`, data stable before head. `tip`, data vouched by digest
     #[allow(dead_code)]
     pub(super) mid: Ghost<Seq<SpecStoredOp>>,
     #[allow(dead_code)]
     pub(super) tip: Ghost<Seq<SpecStoredOp>>,
-    /// What `held`, `wait` and `pend` encode.
+    /// what `held`, `wait`, `pend` encode
     #[allow(dead_code)]
     pub(super) held_ops: Ghost<Seq<SpecStoredOp>>,
     #[allow(dead_code)]
@@ -112,9 +102,8 @@ pub struct Store<D: Disk> {
     pub(super) pend_ops: Ghost<Seq<SpecStoredOp>>,
 }
 
-/// Data a commit will hash to avoid a second flush, per batch. Hashing
-/// costs time per byte and a flush costs time per commit. This is about
-/// what one core hashes in the time of a device round trip.
+/// hash this much per batch to skip a second flush.
+/// about what one core hashes per device round trip
 pub const HASH_BUDGET: u64 = 128 * 1024;
 
 impl<D: Disk> View for Store<D> {
@@ -126,18 +115,17 @@ impl<D: Disk> View for Store<D> {
 }
 
 impl<D: Disk> Store<D> {
-    /// Operations a crash cannot lose.
+    /// crash cannot lose
     pub open(super) spec fn durable(&self) -> Seq<SpecOp> {
         resolve_all(self.base@ + self.last@, self.disk.model().body)
     }
 
-    /// Operations on their way to the device. A crash keeps all of them or
-    /// none.
+    /// crash keeps all or none
     pub open(super) spec fn flushing(&self) -> Seq<SpecOp> {
         resolve_all(self.batch(), self.disk.model().body)
     }
 
-    /// Operations applied in memory and not yet on their way.
+    /// applied, not yet on the way
     pub open(super) spec fn pending(&self) -> Seq<SpecOp> {
         resolve_all(self.queue(), self.disk.model().body)
     }
@@ -146,18 +134,16 @@ impl<D: Disk> Store<D> {
         self.failed
     }
 
-    /// Pending operations whose data is already on stable storage, so a
-    /// commit can take them without a digest.
+    /// pending with data already stable: no digest needed
     pub open(super) spec fn carried(&self) -> Seq<SpecOp> {
         resolve_all(self.held_ops@, self.disk.model().body)
     }
 
-    /// Nothing is in flight and no flush is in progress.
     pub open(super) spec fn idle(&self) -> bool {
         !self.flying && !self.waiting
     }
 
-    /// The next seal takes every pending operation.
+    /// next seal takes all pending
     pub open(super) spec fn ripe(&self) -> bool {
         self.hashing
     }
@@ -170,12 +156,10 @@ impl<D: Disk> Store<D> {
         self.base@ + self.last@
     }
 
-    /// The batch in flight.
     pub(super) open spec fn batch(&self) -> Seq<SpecStoredOp> {
         self.mid@ + self.tip@
     }
 
-    /// The pending operations.
     pub(super) open spec fn queue(&self) -> Seq<SpecStoredOp> {
         self.held_ops@ + self.wait_ops@ + self.pend_ops@
     }
@@ -184,7 +168,7 @@ impl<D: Disk> Store<D> {
         self.kept() + self.batch() + self.queue()
     }
 
-    /// End of the log once the batch in flight is counted.
+    /// log end counting the batch in flight
     pub(super) open spec fn reach(&self) -> u64 {
         if self.flying {
             self.next.len
@@ -193,8 +177,7 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// Nothing written since the flush began touches the log or the data
-    /// of the batch in flight, so the flush covers both.
+    /// writes since flush began miss log and batch data
     pub(super) open spec fn clear(late: Set<int>, layout: Layout, flushing: Seq<SpecStoredOp>) -> bool {
         &&& forall|a: int| #[trigger] late.contains(a) ==> a >= layout.data_at
         &&& forall|i: int|
@@ -210,7 +193,7 @@ impl<D: Disk> Store<D> {
         self.failed || self.inv_on(self.disk.model())
     }
 
-    /// The invariant, were the device in state `d`.
+    /// invariant, were device in state `d`
     pub(super) open spec fn inv_on(&self, d: DiskView) -> bool {
         &&& self.layout == Layout::of(d.body.len())
         &&& self.image.layout() == self.layout
@@ -249,7 +232,6 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// What a crash from device state `d` recovers, given `inv_on(d)`.
     pub(super) proof fn crash_on(&self, d: DiskView, c: Crashed)
         requires
             self.inv_on(d),
@@ -269,8 +251,7 @@ impl<D: Disk> Store<D> {
         assert(self.kept() + self.batch() =~= self.kept() + self.mid@ + self.tip@);
     }
 
-    /// Between calls, every crash recovers the durable history, alone or
-    /// with the whole batch in flight.
+    /// between calls: crash recovers durable, alone or with whole batch
     pub proof fn crash_recovers_durable(&self, c: Crashed)
         requires
             self.inv(),
@@ -296,8 +277,7 @@ impl<D: Disk> Store<D> {
         assert(resolve_all(self.all(), body) =~= self.durable() + self.flushing() + self.pending());
     }
 
-    /// Applies `op` in memory and queues it for the next commit. The device
-    /// is not touched. Writes carry data and go through `write_run`.
+    /// memory only. writes go through `write_run`
     pub fn mutate(&mut self, op: &StoredOp) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),
@@ -337,9 +317,7 @@ impl<D: Disk> Store<D> {
         self.record(op, none.as_slice())
     }
 
-    /// Applies `op` in memory and queues it for the next commit. `chunk`
-    /// is the data it refers to, already on the device: empty for all but
-    /// a write.
+    /// `chunk`: op's data, already on device
     pub(super) fn record(&mut self, op: &StoredOp, chunk: &[u8]) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),
@@ -402,11 +380,8 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// Writes the start of `data` at `off` into one run of free blocks and
-    /// queues the operation. Returns how many bytes it took; the caller
-    /// repeats for the rest. Only free blocks are written, so a crash
-    /// recovers the durable history, alone or with the batch in flight,
-    /// whatever happens here.
+    /// one run of free blocks. returns bytes taken, caller repeats.
+    /// only free blocks written: crash-safe at any point
     pub fn write_run_within(
         &mut self,
         vol: Vol,
@@ -453,9 +428,7 @@ impl<D: Disk> Store<D> {
         Ok(n)
     }
 
-    /// Writes the start of `data` into one run of free blocks and returns
-    /// where it went. No operation refers to the run yet, so the volumes and
-    /// every history read as before.
+    /// no op names the run yet: histories read as before
     pub(super) fn place(&mut self, data: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (run: Result<
         Extent,
         StoreError,
@@ -562,7 +535,6 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// Whether a file lends an identity to whoever runs it.
     pub fn lends(&self, vol: Vol, ino: Ino) -> (yes: Result<bool, StoreError>)
         requires
             self.inv(),
@@ -575,7 +547,6 @@ impl<D: Disk> Store<D> {
         Ok(self.image.lends(vol, ino, Ghost(self.all()), Ghost(self.disk.model().body)))
     }
 
-    /// The size of a file.
     pub fn size(&self, vol: Vol, ino: Ino) -> (size: Result<u64, StoreError>)
         requires
             self.inv(),
@@ -599,13 +570,12 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// Bytes of log on the device.
+    /// log bytes on device
     pub fn committed(&self) -> u64 {
         self.head.len
     }
 
-    /// Sets how much data a batch hashes before its writes wait for a
-    /// flush. See `HASH_BUDGET`.
+    /// see `HASH_BUDGET`
     pub fn set_hash_budget(&mut self, bytes: u64)
         requires
             old(self).inv(),
@@ -660,7 +630,7 @@ impl<D: Disk> Store<D> {
         Self::format_within(disk, Ghost(|c: Crashed| true))
     }
 
-    /// `recover_within` under the tightest contract.
+    /// tightest contract
     pub fn recover(disk: D) -> (store: Result<Store<D>, StoreError>)
         ensures
             store matches Ok(store) ==> {
@@ -676,7 +646,7 @@ impl<D: Disk> Store<D> {
         Self::recover_within(disk, Ghost(|c: Crashed| recovered(c) == found))
     }
 
-    /// `write_run_within` under the tightest contract.
+    /// tightest contract
     pub fn write_run(&mut self, vol: Vol, ino: Ino, off: u64, data: &[u8], time: u64) -> (done: Result<usize, StoreError>)
         requires
             old(self).inv(),
@@ -695,7 +665,7 @@ impl<D: Disk> Store<D> {
         )
     }
 
-    /// `seal_within` under the tightest contract.
+    /// tightest contract
     pub fn seal(&mut self) -> (ticket: Result<Option<Ticket>, StoreError>)
         requires
             old(self).inv(),
@@ -713,7 +683,7 @@ impl<D: Disk> Store<D> {
         )
     }
 
-    /// `commit_within` under the tightest contract.
+    /// tightest contract
     pub fn commit(&mut self) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),
@@ -736,7 +706,7 @@ impl<D: Disk> Store<D> {
         )
     }
 
-    /// `checkpoint_within` under the tightest contract.
+    /// tightest contract
     pub fn checkpoint(&mut self) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),

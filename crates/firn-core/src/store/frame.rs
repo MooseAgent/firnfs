@@ -1,5 +1,4 @@
-//! What device writes leave as it was: the invariant holds across any
-//! write that misses what it reads.
+//! invariant survives writes that miss what it reads
 
 #[cfg(verus_keep_ghost)]
 use super::crash::*;
@@ -30,8 +29,6 @@ use vstd::set_lib::{range_set_properties, set_int_range};
 verus! {
 
 impl<D: Disk> Store<D> {
-    /// The invariant moves from device state `d` to `w` when everything it
-    /// reads off the device is the same in both.
     pub(super) proof fn same_bytes_keep(&self, d: DiskView, w: DiskView)
         requires
             self.inv_on(d),
@@ -78,8 +75,6 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// The durable head stays settled from device state `d` to `w` when
-    /// its log and the data of its history are the same in both.
     pub(super) proof fn head_keeps(&self, d: DiskView, w: DiskView)
         requires
             self.inv_on(d),
@@ -113,8 +108,6 @@ impl<D: Disk> Store<D> {
         assert(tail_in(d.body, half, safe, len) =~= was.subrange(safe as int, len as int));
     }
 
-    /// The head in flight stays proposed from device state `d` to `w` when
-    /// its log and the data of its batch are the same in both.
     pub(super) proof fn flight_keeps(&self, d: DiskView, w: DiskView)
         requires
             self.flying,
@@ -147,7 +140,6 @@ impl<D: Disk> Store<D> {
         held_append(w, kept, mid);
     }
 
-    /// An encodable run with no bytes has no operations.
     pub(super) proof fn no_bytes_no_ops(ops: Seq<SpecStoredOp>)
         requires
             all_encodable(ops),
@@ -159,10 +151,6 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// A write that misses every byte `image` has marked leaves on stable
-    /// storage the data that was there: of the durable history, of the
-    /// batch in flight where its head does not vouch for it, and of the
-    /// pending operations a commit may take as they are.
     pub(super) proof fn held_parts_survive(&self, image: Image, at: int, data: Seq<u8>)
         requires
             self.inv_on(self.disk.model()),
@@ -194,8 +182,6 @@ impl<D: Disk> Store<D> {
         held_survives(d, image, all, sure, at, data);
     }
 
-    /// Every extent of `ops` reads the same after a write that misses the
-    /// marked bytes.
     pub(super) proof fn write_misses(d: DiskView, image: Image, ops: Seq<SpecStoredOp>, at: int, data: Seq<u8>)
         requires
             image.inv(ops, d.body),
@@ -221,8 +207,6 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// A write below the data region that misses the committed log leaves
-    /// the invariant standing and every history reading as before.
     pub(super) proof fn log_write_keeps_inv(&self, at: int, data: Seq<u8>)
         requires
             !self.failed,
@@ -271,9 +255,7 @@ impl<D: Disk> Store<D> {
         self.same_bytes_keep(d, w);
     }
 
-    /// A data write to blocks that were free leaves the invariant standing
-    /// and every history reading as before. `before` is the image before
-    /// the blocks were taken.
+    /// `before`: image before the blocks were taken
     pub(super) proof fn data_write_keeps_inv(&self, before: Image, at: int, data: Seq<u8>)
         requires
             !self.failed,
@@ -321,9 +303,6 @@ impl<D: Disk> Store<D> {
         self.same_bytes_keep(d, w);
     }
 
-    /// A caller that allows a crash to recover the durable history, alone
-    /// or with the batch in flight, allows every crash from device state
-    /// `w`, if the invariant holds there and the histories read the same.
     pub(super) proof fn crash_allowed(&self, w: DiskView, allowed: spec_fn(Crashed) -> bool)
         requires
             self.inv_on(w),
@@ -341,7 +320,6 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// Every run of operations the store keeps is part of `all`.
     pub(super) proof fn within_all(&self)
         ensures
             forall|i: int| 0 <= i < self.kept().len() ==> self.all().contains(#[trigger] self.kept()[i]),
@@ -383,8 +361,6 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// A flush that covers the data of `part` still does after a write to
-    /// data blocks `image` has not marked.
     pub(super) proof fn clear_survives(
         image: Image,
         all: Seq<SpecStoredOp>,
@@ -421,7 +397,6 @@ impl<D: Disk> Store<D> {
     }
 
 
-    /// After a sync, every extent the image's history refers to is held.
     pub(super) proof fn sync_holds_all(d: DiskView, image: Image, ops: Seq<SpecStoredOp>)
         requires
             image.inv(ops, d.body),

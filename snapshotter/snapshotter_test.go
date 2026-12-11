@@ -14,7 +14,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/testutil"
 )
 
-// firnfs is the binary under test: FIRNFS, or the one on PATH.
+// FIRNFS, or from PATH
 func firnfs() string {
 	if path := os.Getenv("FIRNFS"); path != "" {
 		return path
@@ -22,9 +22,7 @@ func firnfs() string {
 	return "firnfs"
 }
 
-// mounted makes a filesystem under root with mkfs's arguments after the
-// image, mounts it with the options in FIRNFS_MOUNT_OPTIONS, and returns
-// where, the server and how to unmount.
+// mount options from FIRNFS_MOUNT_OPTIONS
 func mounted(root string, mkfs ...string) (string, *os.Process, func() error, error) {
 	image, mountpoint := filepath.Join(root, "image"), filepath.Join(root, "volumes")
 	if err := os.MkdirAll(mountpoint, 0755); err != nil {
@@ -71,7 +69,7 @@ func fresh(ctx context.Context, root string) (snapshots.Snapshotter, func() erro
 	}, nil
 }
 
-// TestFirnfs runs containerd's own suite for snapshotters.
+// containerd's own snapshotter suite
 func TestFirnfs(t *testing.T) {
 	testutil.RequiresRoot(t)
 	testsuite.SnapshotterSuite(t, "Firnfs", fresh)

@@ -42,9 +42,7 @@ jobs:
           echo Y | sudo tee "$flag"
           FIRNFS_MOUNT_OPTIONS=--io-uring cargo test -p firnfs
 
-  # The snapshotter and real containers on it, once for each way of mounting
-  # and of carrying requests. The tests are in snapshotter/ and run the same
-  # way on any Linux host; this job only installs what they need.
+  # tests live in snapshotter/. job only installs their needs
   snapshotter:
     runs-on: ubuntu-24.04
     strategy:
@@ -68,7 +66,7 @@ jobs:
           go-version-file: snapshotter/go.mod
           cache-dependency-path: snapshotter/go.sum
       - run: cargo build -p firnfs
-      # The server takes io_uring by itself once the kernel offers it.
+      # server takes io_uring by itself when offered
       - name: Offer FUSE over io_uring
         if: matrix.uring
         run: |
@@ -93,8 +91,7 @@ jobs:
           go test -c -o snapshotter.test .
           sudo --preserve-env=FIRNFS_MOUNT_OPTIONS env FIRNFS="$GITHUB_WORKSPACE/target/debug/firnfs" \
             ./snapshotter.test -test.root -test.v
-      # The daemon is the release the snapshotter is built against: go.mod
-      # names the version once, for both.
+      # version from go.mod: same release as the client
       - name: Install containerd
         working-directory: snapshotter
         run: |
@@ -114,9 +111,7 @@ jobs:
           go test -tags containers -c -o containers.test .
           sudo --preserve-env=FIRNFS_MOUNT_OPTIONS env FIRNFS="$GITHUB_WORKSPACE/target/debug/firnfs" \
             ./containers.test -test.run Containers -test.v
-      # Numbers to read, beside overlayfs on the same runner. They land in
-      # the job's summary. A shared runner is noisy: compare runs of one
-      # commit before blaming a change.
+      # table lands in job summary. runner is noisy
       - name: Measure container workloads
         working-directory: snapshotter
         timeout-minutes: 20

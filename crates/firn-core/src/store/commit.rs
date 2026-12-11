@@ -1,4 +1,4 @@
-//! Moving pending work to the device: seal, flush, settle.
+//! seal, flush, settle
 
 #[cfg(verus_keep_ghost)]
 use super::crash::*;
@@ -32,16 +32,10 @@ use vstd::set_lib::{range_set_properties, set_int_range};
 verus! {
 
 impl<D: Disk> Store<D> {
-    /// Hands pending work to the device and starts one flush for it.
-    ///
-    /// Data a batch names must be whole on the device if its head is. For
-    /// data hashed as it was written, the head's digest says so, and the
-    /// batch takes every pending operation. Otherwise the batch takes only
-    /// the operations whose data an earlier flush made durable, and the
-    /// rest ride this flush for the next seal. Hashing costs per byte and
-    /// a flush per commit, so large writes are not hashed.
-    ///
-    /// `None` if a flush is in progress or nothing is pending.
+    /// batch data must be whole if its head is.
+    /// hashed data: digest vouches, batch takes all pending.
+    /// else batch takes only already-durable ops, rest ride this flush.
+    /// None: flush in progress or nothing pending
     pub fn seal_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (ticket: Result<
         Option<Ticket>,
         StoreError,
@@ -117,8 +111,7 @@ impl<D: Disk> Store<D> {
         Ok(Some(ticket))
     }
 
-    /// Starts a flush. Every pending operation rides it: its data will be
-    /// on stable storage when the flush ends.
+    /// pending ops ride: data stable when flush ends
     pub(super) fn ride(&mut self, partial: bool) -> (ticket: Ticket)
         requires
             !old(self).failed,
@@ -161,8 +154,7 @@ impl<D: Disk> Store<D> {
         Ticket { serial: self.serial, pending: flush, partial }
     }
 
-    /// Writes a batch's log and its head. The batch is the operations in
-    /// `held`, and with `whole` those in `pend` too.
+    /// batch: `held`, plus `pend` if `whole`
     pub(super) fn stage(&mut self, whole: bool, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<
         (),
         StoreError,
@@ -261,8 +253,7 @@ impl<D: Disk> Store<D> {
         done
     }
 
-    /// Writes the head for a batch whose log, `tail`, is on the device,
-    /// and takes the batch as in flight.
+    /// `tail`: batch log, already on device
     pub(super) fn propose(&mut self, tail: &[u8], whole: bool, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done:
         Result<(), StoreError>)
         requires
@@ -370,8 +361,6 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// A crash after a batch's head is written recovers the durable
-    /// history, alone or with the batch, and the caller allows both.
     pub(super) proof fn crash_takes(&self, moved: DiskView, next: Head, tip: Seq<SpecStoredOp>, allowed: spec_fn(Crashed) -> bool)
         requires
             !self.flying,
@@ -400,11 +389,6 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// With a batch's log written, in device state `w`, writing `next` to
-    /// the other slot proposes the batch: a crash recovers the durable
-    /// history with or without it. The batch is the operations in `held`,
-    /// whose data is on stable storage, then `tip`, whose data `next`
-    /// vouches for.
     pub(super) proof fn staged(&self, w: DiskView, next: Head, tip: Seq<SpecStoredOp>)
         requires
             !self.flying,
@@ -449,7 +433,6 @@ impl<D: Disk> Store<D> {
         held_append(moved, kept, mid);
     }
 
-    /// The data of pending operations lies within the device.
     pub(super) proof fn tip_fits(&self, tip: Seq<SpecStoredOp>, body: Seq<u8>)
         requires
             self.image.inv(self.all(), body),
@@ -465,8 +448,7 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// Takes the batch in flight as durable. The device was in state
-    /// `before` until a flush finished that covered the batch.
+    /// device was `before` until the covering flush finished
     pub(super) fn land(&mut self, Ghost(before): Ghost<DiskView>)
         requires
             !old(self).failed,
@@ -536,11 +518,7 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// Takes a finished flush into account: the batch in flight, if any,
-    /// is durable, and so is the data of the operations that rode along.
-    /// With `all`, the data of every pending operation is.
-    ///
-    /// The device was in state `before` until the flush finished.
+    /// `all`: every pending op's data is stable too
     pub(super) fn finish(&mut self, all: bool, Ghost(before): Ghost<DiskView>)
         requires
             !old(self).failed,
@@ -622,8 +600,7 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// Makes the batch in flight durable, given that its flush is done.
-    /// A stale ticket's result is ignored.
+    /// stale ticket ignored
     pub fn settle(&mut self, flushed: Flushed) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),
@@ -664,8 +641,7 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// Finishes whatever is in flight here and now, with a flush of its
-    /// own. A ticket still out becomes stale.
+    /// own flush. ticket still out goes stale
     pub fn drain(&mut self) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),
@@ -713,10 +689,6 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// Makes every operation applied so far durable before it returns.
-    /// `allowed` is the caller's crash contract: recovery must see the
-    /// durable history, alone or with the batch in flight, and after that
-    /// with the carried or with all the pending operations.
     pub fn commit_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<
         (),
         StoreError,
@@ -747,7 +719,7 @@ impl<D: Disk> Store<D> {
         let ghost (durable, pending) = (self.durable() + self.flushing(), self.pending());
         self.drain()?;
         assert(self.durable() + self.flushing() =~= durable);
-        // The tickets are dropped: the drains below do the flushing.
+        // tickets dropped: drains below flush
         let Some(_) = self.seal_within(Ghost(allowed))? else {
             assert(durable + none =~= durable);
             return Ok(());
@@ -762,7 +734,6 @@ impl<D: Disk> Store<D> {
         self.drain()
     }
 
-    /// With no write since a flush began, the flush covers everything.
     pub(super) proof fn nothing_late_is_clear(layout: Layout, ops: Seq<SpecStoredOp>)
         ensures
             Self::clear(Set::<int>::empty(), layout, ops),
@@ -773,8 +744,6 @@ impl<D: Disk> Store<D> {
         ) by {}
     }
 
-    /// What `finish` needs of the device once the flush in progress in
-    /// state `d` has ended.
     pub(super) proof fn flush_holds(&self, d: DiskView)
         requires
             self.inv_on(d),
@@ -823,7 +792,6 @@ impl<D: Disk> Store<D> {
         held_append(e, self.held_ops@, self.wait_ops@);
     }
 
-    /// Data a flush covered is on stable storage when the flush ends.
     pub(super) proof fn flushed_is_held(
         d: DiskView,
         image: Image,
@@ -849,7 +817,6 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// What `finish` needs of the device after a sync from state `d`.
     pub(super) proof fn sync_holds(&self, d: DiskView)
         requires
             self.inv_on(d),

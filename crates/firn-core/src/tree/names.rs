@@ -1,5 +1,3 @@
-//! A directory's names.
-
 #[cfg(verus_keep_ghost)]
 use crate::digest::digest;
 use crate::digest::{mix_more, START};
@@ -46,8 +44,7 @@ fn find(bucket: &Vec<Entry>, name: &[u8]) -> (at: Option<usize>)
     None
 }
 
-/// A bucket agrees with the map: it is not empty, every entry hashes here
-/// and is in the map with this inode, and no name repeats.
+/// non-empty, all hash here, in map, no repeats
 spec fn agrees(map: Map<Seq<u8>, Ino>, h: u64, bucket: Seq<Entry>) -> bool {
     &&& bucket.len() > 0
     &&& forall|i: int|
@@ -63,8 +60,7 @@ spec fn has(bucket: Seq<Entry>, name: Seq<u8>) -> bool {
     exists|i: int| 0 <= i < bucket.len() && (#[trigger] bucket[i]).name@ == name
 }
 
-/// Directory contents: a hash table whose buckets hang off an ordered map.
-/// The ghost map is the view; the invariant ties the buckets to it.
+/// hash buckets in an ordered map. ghost map is the view
 pub struct Names {
     buckets: BTreeMap<u64, Vec<Entry>>,
     #[allow(dead_code)]

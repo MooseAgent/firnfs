@@ -1,5 +1,3 @@
-//! One node as memory holds it, and the changes edits make to it.
-
 use super::file::File;
 use super::names::Names;
 use super::xattrs::Xattrs;
@@ -65,7 +63,6 @@ fn holds(links: &Vec<Link<Vec<u8>>>, at: &Link<Vec<u8>>) -> (yes: bool)
     false
 }
 
-/// Whether every link of `a` is one of `b`.
 fn all_held(a: &Vec<Link<Vec<u8>>>, b: &Vec<Link<Vec<u8>>>) -> (yes: bool)
     ensures
         yes ==> forall|e: Entry| entries(a@).contains(e) ==> entries(b@).contains(e),
@@ -87,7 +84,6 @@ fn all_held(a: &Vec<Link<Vec<u8>>>, b: &Vec<Link<Vec<u8>>>) -> (yes: bool)
 }
 
 impl Node {
-    /// The model node this stands for, given the device body.
     pub open spec fn model(&self, body: Seq<u8>) -> model::Node {
         model::Node {
             owner: self.owner,
@@ -125,8 +121,7 @@ impl Node {
         }
     }
 
-    /// The two stand for model nodes that differ at most in directory
-    /// contents, whatever the device holds.
+    /// differ at most in dir contents, on any device
     pub open spec fn alike(&self, other: &Node) -> bool {
         forall|body: Seq<u8>| model::same_but_names(#[trigger] self.model(body), other.model(body))
     }
@@ -137,7 +132,6 @@ impl Node {
     {
     }
 
-    /// Whether the two agree on everything but their bodies.
     fn same_outside(&self, other: &Node) -> (eq: bool)
         ensures
             eq ==> self.meta == other.meta && entries(self.links@).to_set() == entries(other.links@).to_set()
@@ -157,8 +151,7 @@ impl Node {
         meta && link && self.xattrs.same(&other.xattrs) && self.owner == other.owner
     }
 
-    /// Directory contents are not compared: in a well-formed tree the
-    /// links determine them.
+    /// dir contents skipped: links determine them in wf trees
     pub fn same_but_names(&self, other: &Node) -> (eq: bool)
         ensures
             eq ==> self.alike(other),
@@ -171,9 +164,7 @@ impl Node {
         body && self.same_outside(other)
     }
 
-    /// As `same_but_names`, for two nodes that each began as a copy of
-    /// another, and for one device: `was` and `their_was` are alike there.
-    /// What a file still shares with what it began as is not read.
+    /// since-fork compare, one device. shared file parts not read
     pub fn same_but_names_since(&self, was: &Node, other: &Node, their_was: &Node, Ghost(body): Ghost<Seq<u8>>) -> (eq:
         bool)
         requires
@@ -192,7 +183,6 @@ impl Node {
         content && self.same_outside(other)
     }
 
-    /// Whether some entry names the node.
     pub fn linked(&self, Ghost(body): Ghost<Seq<u8>>) -> (yes: bool)
         ensures
             yes == !self.model(body).orphan(),
@@ -211,7 +201,7 @@ impl Node {
         self.links.len() > 0
     }
 
-    /// One of the entries that name the node. A directory has no other.
+    /// a dir has no other
     pub fn up(&self, Ghost(body): Ghost<Seq<u8>>) -> (link: Option<&Link<Vec<u8>>>)
         ensures
             match link {

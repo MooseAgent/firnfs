@@ -1,5 +1,3 @@
-//! What can be asked of a tree without changing it.
-
 #[cfg(verus_keep_ghost)]
 use super::{edit::*, state::*};
 use vstd::prelude::*;
@@ -16,7 +14,7 @@ pub open spec fn lookup(t: Tree, at: Entry) -> Result<Ino, Error> {
     }
 }
 
-/// Up to `len` bytes at `off`, fewer at the end of the file.
+/// short at end of file
 pub open spec fn read(t: Tree, ino: Ino, off: nat, len: nat) -> Result<Seq<u8>, Error> {
     if let Err(e) = file_at(t, ino) {
         Err(e)

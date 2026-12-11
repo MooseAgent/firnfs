@@ -1,9 +1,7 @@
 //go:build containers
 
-// Containers run on firnfs, through containerd and runc as a host would
-// run them. Needs root, the network, and containerd and runc on PATH:
-//
-//	go test -tags containers -run Containers .
+// real containers via containerd and runc. needs root and network.
+// go test -tags containers -run Containers .
 package main
 
 import (
@@ -46,16 +44,14 @@ func TestContainers(t *testing.T) {
 	})
 
 	t.Run("a set-id file keeps its bytes from a plain caller", func(t *testing.T) {
-		// busybox gives up the owner's identity by itself. coreutils, run
-		// under the name id, reports what the kernel gave it, which is
-		// nothing unless the container may gain privileges.
+		// busybox drops set-id itself: coreutils as `id`.
+		// container must be allowed new privileges
 		b := h.start(t, "setid", full, idle, oci.WithNewPrivileges)
 		b.must(0, "cp /usr/bin/coreutils /id; chmod 4777 /id")
 		if out, code := b.sh(1000, "echo x >> /id"); code == 0 {
 			t.Fatalf("a user wrote to a set-id file: %s", out)
 		}
 		b.must(0, `test "$(sha256sum < /id)" = "$(sha256sum < /usr/bin/coreutils)"; test -u /id`)
-		// What runs with the owner's identity is what the owner left.
 		if got := b.must(1000, "/id -u"); got != "0" {
 			t.Fatalf("set-id file ran as %s", got)
 		}
@@ -77,9 +73,8 @@ func TestContainers(t *testing.T) {
 		bind := specs.Mount{Destination: "/etc/hosts", Type: "bind", Source: hosts, Options: []string{"rbind", "ro"}}
 		b := h.start(t, "bound", image, idle, oci.WithMounts([]specs.Mount{bind}))
 		b.must(0, "grep -q bound /etc/hosts; echo x >> /etc/passwd; echo y > /etc/new; grep -q bound /etc/hosts")
-		// A write from outside to the file under the mount. With sharing
-		// on the fork gets a file of its own under a new kernel inode,
-		// and the kernel drops what was mounted on the old one.
+		// host write under the mount. shared: fork gets new kernel inode,
+		// kernel drops what was mounted on the old one
 		if err := os.WriteFile(filepath.Join(h.root(t, "bound"), "etc/hosts"), []byte("from outside\n"), 0644); err != nil {
 			t.Fatal(err)
 		}
@@ -101,7 +96,7 @@ func TestContainers(t *testing.T) {
 				t.Fatalf("volume %s is not in %v", volume, h.volumes(t))
 			}
 		})
-		// containerd removes snapshots in the background.
+		// containerd removes snapshots in background
 		for deadline := time.Now().Add(30 * time.Second); slices.Contains(h.volumes(t), volume); time.Sleep(100 * time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Fatalf("volume %s is still in %v", volume, h.volumes(t))
@@ -116,8 +111,7 @@ func TestContainers(t *testing.T) {
 		b := h.start(t, "init", full, []string{"/sbin/init"},
 			oci.WithPrivileged, oci.WithAllDevicesAllowed, oci.WithEnv([]string{"container=oci"}),
 			oci.WithMounts([]specs.Mount{tmpfs("/run"), tmpfs("/tmp")}))
-		// The image refreshes its package lists on a timer. That needs a
-		// network, which the container has not, and is not counted.
+		// image's dnf timer needs network: not counted
 		const settle = "systemctl stop dnf-makecache.timer; systemctl reset-failed dnf-makecache.service 2> /dev/null; systemctl is-system-running"
 		var state string
 		for deadline := time.Now().Add(time.Minute); state != "running" && time.Now().Before(deadline); time.Sleep(time.Second) {
@@ -128,9 +122,7 @@ func TestContainers(t *testing.T) {
 			failed, _ := b.sh(0, "systemctl --failed --no-pager; journalctl -b --no-pager | tail -40")
 			t.Fatalf("systemd is %s:\n%s", state, failed)
 		}
-		// systemd changes modes through descriptors opened with O_PATH.
-		// On a file the fork shares with its image that cannot be told
-		// from a change in any other fork, and is refused.
+		// tmpfiles chmods via O_PATH fd: refused on shared inherited files
 		b.must(0, "echo 'z /etc/services 0640 root root' > /etc/tmpfiles.d/test.conf")
 		out, code := b.sh(0, "systemd-tmpfiles --create /etc/tmpfiles.d/test.conf; stat -c %a /etc/services")
 		switch want := !h.shared; {

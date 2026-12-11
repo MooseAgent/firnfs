@@ -1,5 +1,3 @@
-//! A log: operations one after another.
-
 #[cfg(verus_keep_ghost)]
 use super::{frame::dec_ignores_rest, op::*};
 #[cfg(verus_keep_ghost)]
@@ -18,7 +16,7 @@ pub open spec fn enc_log(ops: Seq<SpecStoredOp>) -> Seq<u8>
     }
 }
 
-/// `None` unless `b` is exactly a sequence of operations.
+/// None unless exactly a sequence of ops
 pub open spec fn dec_log(b: Seq<u8>) -> Option<Seq<SpecStoredOp>>
     decreases b.len(),
 {

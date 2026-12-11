@@ -1,5 +1,3 @@
-//! Operations as frames, and back.
-
 use super::frame::*;
 use super::int::*;
 use crate::disk::Extent;
@@ -122,8 +120,7 @@ pub open spec fn edit_frame(vol: Vol, e: SpecStoredEdit) -> SpecFrame {
     }
 }
 
-/// `vol` is the volume a record acts on: the one edited, sealed or
-/// dropped, or the one a fork makes.
+/// vol: volume acted on, or made by fork
 pub open spec fn to_frame(op: SpecStoredOp) -> SpecFrame {
     let none = Seq::<u8>::empty();
     match op {
@@ -183,7 +180,6 @@ pub open spec fn enc_op(op: SpecStoredOp) -> Seq<u8> {
     enc_frame(to_frame(op))
 }
 
-/// The operation at the front of `b` and its encoded length.
 pub open spec fn dec_op(b: Seq<u8>) -> Option<(SpecStoredOp, int)> {
     match dec_frame(b) {
         Some((f, len)) => match of_frame(f) {
@@ -212,7 +208,7 @@ pub proof fn dec_inverts_enc_op(op: SpecStoredOp, rest: Seq<u8>)
     assert(of_frame(to_frame(op)) == Some(op));
 }
 
-/// Encoded size of any `Write`.
+/// every Write encodes to this
 pub const WRITE_LEN: usize = 89;
 
 pub proof fn write_has_fixed_len(op: SpecStoredOp)
@@ -339,7 +335,7 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
     put_frame(out, &f)
 }
 
-/// Encoded size, or `None` if it does not fit in `usize`.
+/// None on usize overflow
 pub fn op_len(op: &StoredOp) -> (len: Option<usize>)
     ensures
         len matches Some(len) ==> len == enc_op(op@).len(),

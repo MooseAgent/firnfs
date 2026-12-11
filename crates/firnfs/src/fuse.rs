@@ -1,5 +1,3 @@
-//! FUSE requests in, core operations out.
-
 use crate::attr::{attr, errno, file_type, nanos, now, top_attr, PERM_MASK, SPECIAL, TOP_INO};
 use crate::control;
 use crate::engine::{link, Engine, State};
@@ -22,8 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-/// Seconds the kernel may cache an entry or its attributes. Inside a
-/// volume this process is the only writer, so any length is safe.
+/// sole writer inside a volume: any TTL is safe
 const TTL: u64 = 3600;
 
 struct Listed {
@@ -34,23 +31,19 @@ struct Listed {
 
 pub struct Mount {
     engine: Arc<Engine>,
-    /// Directory listings, snapshotted at `opendir` so paging through one is
-    /// stable under concurrent changes.
+    /// snapshot per handle: stable paging under changes
     listings: Mutex<HashMap<u64, Arc<[Listed]>>>,
     next_handle: AtomicU64,
-    /// Names the kernel is to forget, as directory id and name. Sent
-    /// from a thread of its own: the kernel may make the sender wait for
-    /// the very request that found the name stale.
+    /// sent from own thread: kernel may block sender on
+    /// the request that found the name stale
     stale: OnceLock<Mutex<Sender<(u64, Vec<u8>)>>>,
     tally: Tally,
 }
 
-/// The longest list of attribute names the kernel takes.
+/// kernel's limit
 const XATTR_LIST_MAX: usize = 1 << 16;
 
-/// Answers a request for an attribute or for the list of names: with
-/// `size` zero by how long the answer is, otherwise by the answer, if
-/// `size` has room for it.
+/// size 0: answer the length
 fn sized(out: &mut Out, size: u32, answer: &[u8]) -> Result<(), Errno> {
     let len = answer.len() as u32;
     match size {
@@ -70,14 +63,12 @@ fn checked(name: &[u8]) -> Result<&[u8], Errno> {
     Ok(name)
 }
 
-/// A volume's name as the top directory lists it.
 fn vol_named(name: &[u8]) -> Option<Vol> {
     let text = std::str::from_utf8(name).ok()?;
     let vol: Vol = text.parse().ok()?;
     (vol.to_string() == text).then_some(vol)
 }
 
-/// Word `at` of an ioctl's argument.
 fn word(data: &[u8], at: usize) -> Result<u64, Errno> {
     let bytes = data.get(8 * at..8 * at + 8).ok_or(libc::EINVAL)?;
     Ok(u64::from_ne_bytes(
@@ -85,8 +76,6 @@ fn word(data: &[u8], at: usize) -> Result<u64, Errno> {
     ))
 }
 
-/// The volume and inode a request for anything but the top directory is
-/// about.
 fn within(key: Key) -> Result<(Vol, Ino), Errno> {
     match key {
         Key::Top => Err(libc::EPERM),
@@ -130,8 +119,7 @@ impl Mount {
         self.engine.handles().key(id).ok_or(libc::ESTALE)
     }
 
-    /// The reply that names `key`, with one more lookup held on it, good
-    /// for `ttl` seconds.
+    /// holds one more lookup on `key`
     fn entry(&self, state: &State, key: Key, ttl: u64) -> Result<EntryOut, Errno> {
         let attr = attr_of(state, key)?;
         Ok(EntryOut {
@@ -149,9 +137,8 @@ impl Mount {
                 let state = self.engine.view();
                 let vol = vol_named(name).ok_or(libc::ENOENT)?;
                 let key = self.engine.key(&state, vol, ROOT).ok_or(libc::ENOENT)?;
-                // Volumes come and go without the kernel knowing, so it
-                // asks each time it walks through one's name. A container
-                // starts its walks below that name and does not pay.
+                // volumes change behind the kernel: no entry TTL.
+                // container walks start below, do not pay
                 return self.entry(&state, key, 0);
             }
             Key::Node { vol, ino } => (vol, ino),
@@ -160,7 +147,7 @@ impl Mount {
         let state = self.engine.view();
         let found = match state.store().lookup(vol, dir, name) {
             Ok(found) => found,
-            // A miss in a directory that exists. The kernel caches it.
+            // kernel caches the miss
             Err(StoreError::Fs(Error::NotFound)) if state.node(vol, dir).is_some() => {
                 return Ok(EntryOut {
                     entry_valid: TTL,
@@ -172,9 +159,7 @@ impl Mount {
         let key = self.engine.key(&state, vol, found).ok_or(libc::ENOENT)?;
         let pending = self.engine.handles().breaking(header.pid);
         if pending != Some(key) {
-            // A walk ends at the first thing that is neither a directory
-            // nor a symlink. If that is not the file the caller was
-            // turned away from, that file needs nothing.
+            // walk ended on another file: pending break needs nothing
             let last = (state.node(vol, found)).is_some_and(|node| {
                 file_type(node) != libc::S_IFDIR && file_type(node) != libc::S_IFLNK
             });
@@ -183,10 +168,8 @@ impl Mount {
             }
             return self.entry(&state, key, TTL);
         }
-        // A change to this file was just turned away because another
-        // volume owns it. The caller has come back by name, so the volume
-        // to change is known: make the file this volume's own, which gives
-        // it a key of its own. Its blocks stay shared.
+        // caller came back by name after ESTALE: fork known.
+        // make file the fork's own. blocks stay shared
         drop(state);
         let mut state = self.engine.lock();
         let meta = state.node(vol, found).ok_or(libc::ENOENT)?.meta;
@@ -206,16 +189,13 @@ impl Mount {
             let stale = stale
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Nobody listens once the filesystem is unmounted.
+            // unmounted: nobody listens
             let _ = stale.send((dir, name.to_vec()));
         }
     }
 
-    /// Call after an edit to file `ino` of `vol` that the kernel knew as
-    /// `before`. If the edit made the file the volume's own, the kernel
-    /// still holds the old inode under each of the file's names, and
-    /// would go on reading the shared file through them. Makes it look
-    /// them up again, all but `fresh`, which the caller's reply renews.
+    /// file became fork's own: kernel holds old inode under its names.
+    /// make it look them up again, all but `fresh`
     fn renamed_key(
         &self,
         state: &State,
@@ -241,8 +221,7 @@ impl Mount {
         }
     }
 
-    /// `Ok` if a file named `key` may change. A file a sealed volume owns
-    /// may not: see `Handles::stale`.
+    /// sealed owner: see `Handles::stale`
     fn changeable(&self, state: &State, header: &InHeader, key: Key) -> Result<(), Errno> {
         let (vol, ino) = within(key)?;
         let volume = state.volume(vol).ok_or(libc::ESTALE)?;
@@ -267,8 +246,7 @@ impl Mount {
         let at = link(parent, checked(name)?);
         let mut state = self.engine.lock();
         let (ino, time) = (state.alloc_ino(), now());
-        // A set-group-ID directory gives what is made in it its group, and
-        // a directory made in it the bit.
+        // setgid dir: children get its group, subdirs the bit
         let above = state.node(vol, parent).ok_or(libc::ENOENT)?.meta;
         let (mode, gid) = match (above.mode & libc::S_ISGID != 0, dir) {
             (true, true) => (mode | libc::S_ISGID, above.gid),
@@ -291,7 +269,7 @@ impl Mount {
         };
         state.edit(vol, create).map_err(errno)?;
         if let Err(e) = state.write(vol, ino, 0, content, meta.mtime, true) {
-            // A symlink without its target must not stay behind.
+            // no symlink without target
             let _ = state.edit(vol, Edit::Unlink { at, time });
             self.engine.reap_if_unreferenced(&mut state, vol, ino);
             return Err(errno(e));
@@ -358,9 +336,7 @@ impl Mount {
         Ok(())
     }
 
-    /// One more name for a file. The request names the file by an id
-    /// that may be shared between forks, and the directory says which
-    /// fork is meant.
+    /// target id may be shared by forks: directory names the fork
     fn link(&self, header: &InHeader, target: u64, name: &[u8]) -> Result<EntryOut, Errno> {
         let (vol, parent) = within(self.key(header.nodeid)?)?;
         let name = checked(name)?;
@@ -406,8 +382,7 @@ impl Mount {
                 (true, false) => nanos(set.mtime, set.mtimensec),
                 (false, _) => old.mtime,
             },
-            // The kernel names a time of change only when it keeps the
-            // times itself, under its writeback cache.
+            // kernel sends ctime only under writeback cache
             ctime: match has(FATTR_CTIME) {
                 true => nanos(set.ctime, set.ctimensec),
                 false => time,
@@ -421,10 +396,8 @@ impl Mount {
         attr_out(&state, key)
     }
 
-    /// Makes sure a file reaches to the end of a range. Nothing is set
-    /// aside for it: blocks are found when they are written, as for any
-    /// write. The request does not say whether its caller may keep set-id
-    /// bits, so it is taken for one who may not.
+    /// moves file end, reserves nothing.
+    /// no caller flag on wire: treated as plain caller
     fn fallocate(&self, header: &InHeader, range: &FallocateIn) -> Result<(), Errno> {
         let end = (range.offset.checked_add(range.length)).ok_or(libc::EFBIG)?;
         let key = self.key(header.nodeid)?;
@@ -441,8 +414,7 @@ impl Mount {
         }
     }
 
-    /// The extended attributes of the node `id` names. The directory of
-    /// volumes has none.
+    /// None: top directory
     fn xattrs<'a>(&self, state: &'a State, id: u64) -> Result<Option<&'a Xattrs>, Errno> {
         let Key::Node { vol, ino } = self.key(id)? else {
             return Ok(None);
@@ -451,7 +423,7 @@ impl Mount {
         Ok(Some(&node.xattrs))
     }
 
-    /// Sets an extended attribute, or with no `value` removes it.
+    /// no `value`: remove
     fn setxattr(
         &self,
         header: &InHeader,
@@ -459,7 +431,7 @@ impl Mount {
         name: &[u8],
         value: Option<&[u8]>,
     ) -> Result<(), Errno> {
-        // Access control lists would be stored and not enforced.
+        // ACLs would be stored, not enforced
         if name.starts_with(b"system.posix_acl_") {
             return Err(libc::EOPNOTSUPP);
         }
@@ -480,7 +452,7 @@ impl Mount {
             libc::XATTR_REPLACE if !had => return Err(libc::ENODATA),
             _ => {}
         }
-        // The kernel takes no list of names longer than this.
+        // kernel's list limit
         let listed: usize = xattrs.iter().map(|(name, _)| name.len() + 1).sum();
         if value.is_some() && !had && listed + name.len() + 1 > XATTR_LIST_MAX {
             return Err(libc::ENOSPC);
@@ -538,7 +510,7 @@ impl Mount {
         size: u32,
         out: &mut Out<'_>,
     ) -> Result<(), Errno> {
-        // Offset zero is a rewind, which must see the directory as it is now.
+        // offset 0 is rewind: list afresh
         let listing = if offset == 0 {
             let listing = self.list(key)?;
             self.listings().insert(handle, listing.clone());
@@ -581,9 +553,7 @@ impl Mount {
         }
     }
 
-    /// A request of `control`, asked of the top directory by whoever runs
-    /// the filesystem or by root. A change is durable when it returns, as
-    /// `fsync` is.
+    /// caller: root or server's user. changes durable on return
     fn control(
         &self,
         header: &InHeader,
@@ -594,7 +564,7 @@ impl Mount {
         if self.key(header.nodeid)? != Key::Top {
             return Err(libc::ENOTTY);
         }
-        // SAFETY: cannot fail.
+        // SAFETY: cannot fail
         if header.uid != 0 && header.uid != unsafe { libc::geteuid() } {
             return Err(libc::EPERM);
         }
@@ -625,8 +595,7 @@ impl Mount {
             self.engine.fsync().map_err(errno)?;
         }
         if cmd == control::DROP {
-            // The kernel still has the volume's name and all it looked up
-            // below it. Nothing behind them answers any more.
+            // kernel still holds the name and all below
             self.forget_name(ROOT_ID, vol()?.to_string().as_bytes());
         }
         out.put(&IoctlOut::default())?;
@@ -640,7 +609,7 @@ impl Serve for Mount {
         if self.stale.set(Mutex::new(stale)).is_ok() {
             thread::spawn(move || {
                 for (dir, name) in names {
-                    // A failure leaves the name to go stale by itself.
+                    // failure: name goes stale by itself
                     let _ = kernel.forget_name(dir, &name);
                 }
             });
@@ -697,9 +666,7 @@ impl Serve for Mount {
                 newname,
             } => self.rename(id, name, args.newdir, newname, args.flags),
             Op::Link { target, name } => out.put(&self.link(header, target, name)?),
-            // Without sharing no open needs an answer. The kernel stops
-            // sending open and release once open is refused this way, and
-            // keeps its page cache across opens.
+            // ENOSYS: kernel stops sending open and release
             Op::Open(_) if !self.engine.shared() => Err(libc::ENOSYS),
             Op::Open(args) => {
                 let reads = args.flags as i32 & libc::O_ACCMODE == libc::O_RDONLY;
@@ -750,9 +717,8 @@ impl Serve for Mount {
                 let key = self.key(id)?;
                 let fh = self.next_handle.fetch_add(1, Ordering::Relaxed);
                 self.listings().insert(fh, self.list(key)?);
-                // A directory in a volume changes only through requests
-                // for it, which the kernel knows of, so it may keep the
-                // listing. Volumes come and go without it knowing.
+                // volume dirs change only via kernel: listing cacheable.
+                // top changes behind it
                 let open_flags = match key {
                     Key::Top => 0,
                     Key::Node { .. } => FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE,

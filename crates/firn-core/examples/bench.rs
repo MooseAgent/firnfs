@@ -1,9 +1,5 @@
-//! Times the store on a real file, without FUSE in the way.
-//!
-//!     cargo run --release --example bench -- <scratch image path>
-//!
-//! The image is created and removed. Numbers depend on the device under
-//! the path: commits are two `fdatasync` calls each.
+//! store on a real file, no FUSE.
+//! cargo run --release --example bench -- <scratch image path>
 
 use firn_core::disk::FileDisk;
 use firn_core::model::{Edit, Ino, Link, Meta, Op, Vol, ROOT, SCRATCH};

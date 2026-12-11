@@ -1,5 +1,3 @@
-//! The one record every logged operation is written as.
-
 use super::int::*;
 use crate::model::Meta;
 use vstd::prelude::*;
@@ -7,8 +5,7 @@ use vstd::slice::{slice_subrange, slice_to_vec};
 
 verus! {
 
-/// One log record. Fixed part first, then the two strings, so every field
-/// sits at a known offset.
+/// fixed part first: every field at known offset
 pub struct Frame<B> {
     pub tag: u8,
     pub vol: u64,
@@ -53,7 +50,6 @@ pub open spec fn fits(f: SpecFrame) -> bool {
     f.s.len() <= u64::MAX && f.t.len() <= u64::MAX
 }
 
-/// The frame at the front of `b` and its length.
 pub open spec fn dec_frame(b: Seq<u8>) -> Option<(SpecFrame, int)> {
     if b.len() < FIXED {
         None
@@ -113,7 +109,6 @@ pub proof fn dec_inverts_enc(f: SpecFrame, rest: Seq<u8>)
     assert(b.subrange(FIXED + f.s.len(), FIXED + f.s.len() + f.t.len()) =~= f.t);
 }
 
-/// Decoding reads only the frame's own bytes.
 pub proof fn dec_ignores_rest(b: Seq<u8>, rest: Seq<u8>)
     requires
         dec_frame(b) is Some,

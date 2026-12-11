@@ -1,5 +1,4 @@
-//! FNV-1a over bytes, resumable. It spreads names over buckets and detects
-//! damaged metadata; it is not a defence against an adversary.
+//! FNV-1a, resumable. not adversary-proof
 
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]

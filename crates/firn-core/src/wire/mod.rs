@@ -1,5 +1,4 @@
-//! Byte formats: what goes on the device, and proofs that decoding inverts
-//! encoding.
+//! on-device formats. decode inverts encode
 
 mod frame;
 mod head;

@@ -22,9 +22,7 @@ import (
 	"github.com/opencontainers/runtime-spec/specs-go"
 )
 
-// Images, pinned by digest so a run today and a run next year test the
-// same bytes. Neither registry limits anonymous pulls the way Docker Hub
-// does.
+// pinned by digest. no Docker Hub: anonymous pull limits
 const (
 	alpine   = "mirror.gcr.io/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
 	ubi      = "registry.access.redhat.com/ubi9/ubi-init:9.5@sha256:160795f727e67af20bee57eae01381c1dc55870d4e64fdf3388e4c69e3ff5461"
@@ -32,15 +30,13 @@ const (
 	postgres = "mirror.gcr.io/library/postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9"
 )
 
-// The snapshotters a host has: ours, and the one containerd uses unless
-// told otherwise, to compare against.
+// ours, and containerd's default to compare against
 const (
 	firn    = "firnfs"
 	overlay = "overlayfs"
 )
 
-// host is a firnfs mount with the snapshotter and a containerd of its own,
-// set up the way docs/usage.md says.
+// own mount, snapshotter and containerd, as docs/usage.md
 type host struct {
 	*containerd.Client
 	ctx    context.Context
@@ -112,7 +108,7 @@ state = %q
 			t.Fatal("containerd did not come up")
 		}
 	}
-	// Snapshots the tests make by hand live as long as the host.
+	// hand-made snapshots live as long as the host
 	ctx, release, err := client.WithLease(ctx, leases.WithRandomID())
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +118,7 @@ state = %q
 	return &host{client, ctx, mount, server, shared}
 }
 
-// fetch downloads an image without unpacking it.
+// no unpack
 func (h *host) fetch(t *testing.T, ref string) containerd.Image {
 	t.Helper()
 	image, err := h.Pull(h.ctx, ref, containerd.WithPlatform(""))
@@ -132,7 +128,6 @@ func (h *host) fetch(t *testing.T, ref string) containerd.Image {
 	return image
 }
 
-// image downloads an image and unpacks it into volumes.
 func (h *host) image(t *testing.T, ref string) containerd.Image {
 	t.Helper()
 	image := h.fetch(t, ref)
@@ -142,7 +137,7 @@ func (h *host) image(t *testing.T, ref string) containerd.Image {
 	return image
 }
 
-// root is where the host sees the root of container id.
+// host path of container's root
 func (h *host) root(t *testing.T, id string) string {
 	t.Helper()
 	mounts, err := h.SnapshotService(firn).Mounts(h.ctx, id)
@@ -152,7 +147,6 @@ func (h *host) root(t *testing.T, id string) string {
 	return mounts[0].Source
 }
 
-// volumes are the numbers the mount point lists.
 func (h *host) volumes(t *testing.T) []string {
 	t.Helper()
 	entries, err := os.ReadDir(h.mount)
@@ -166,7 +160,7 @@ func (h *host) volumes(t *testing.T) []string {
 	return names
 }
 
-// box is a running container. What its first process prints is dropped.
+// first process's output is dropped
 type box struct {
 	h    *host
 	t    *testing.T
@@ -174,8 +168,7 @@ type box struct {
 	task containerd.Task
 }
 
-// on says where a container's root comes from: a snapshotter, and an
-// image or a snapshot to start as a copy of.
+// root from an image, or from `snapshot` if set
 type on struct {
 	snapshotter string
 	image       containerd.Image
@@ -184,8 +177,7 @@ type on struct {
 
 var idle = []string{"sleep", "1000000"}
 
-// start runs args in a new container on firnfs, made from image. The
-// container is removed, with its volume, when the test ends.
+// on firnfs. removed with its volume at test end
 func (h *host) start(t *testing.T, id string, image containerd.Image, args []string, opts ...oci.SpecOpts) *box {
 	t.Helper()
 	return h.startOn(t, on{firn, image, ""}, id, args, opts...)
@@ -228,7 +220,7 @@ func (h *host) startOn(t *testing.T, from on, id string, args []string, opts ...
 	return b
 }
 
-// stop ends the container and leaves its root as snapshot id.
+// root stays as snapshot `id`
 func (b *box) stop() {
 	b.t.Helper()
 	if _, err := b.task.Delete(b.h.ctx, containerd.WithProcessKill); err != nil {
@@ -239,8 +231,7 @@ func (b *box) stop() {
 
 var scripts atomic.Uint64
 
-// sh runs a shell script in the container, as uid if it is not zero, and
-// returns what it printed and how it exited.
+// uid 0: root. returns output, exit code
 func (b *box) sh(uid uint32, script string) (string, uint32) {
 	b.t.Helper()
 	h, t := b.h, b.t
@@ -252,8 +243,7 @@ func (b *box) sh(uid uint32, script string) (string, uint32) {
 	process.Args = []string{"sh", "-c", script}
 	process.User = specs.User{UID: uid, GID: uid}
 	process.Terminal = false
-	// The shim writes the output to a file. Read through pipes, what a
-	// short script prints can be lost.
+	// shim logs to a file: pipes lose short scripts' output
 	id := fmt.Sprintf("sh%d", scripts.Add(1))
 	printed := filepath.Join(t.TempDir(), id)
 	run, err := b.task.Exec(h.ctx, id, &process, cio.LogFile(printed))
@@ -273,7 +263,7 @@ func (b *box) sh(uid uint32, script string) (string, uint32) {
 	case <-time.After(10 * time.Minute):
 		t.Fatalf("%s: script did not finish:\n%s", b.id, script)
 	}
-	// The shim has written everything once the process is deleted.
+	// shim has flushed once the process is deleted
 	if _, err := run.Delete(h.ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +274,6 @@ func (b *box) sh(uid uint32, script string) (string, uint32) {
 	return string(out), status.ExitCode()
 }
 
-// must runs a script that has to succeed and returns what it printed.
 func (b *box) must(uid uint32, script string) string {
 	b.t.Helper()
 	out, code := b.sh(uid, "set -e\n"+script)

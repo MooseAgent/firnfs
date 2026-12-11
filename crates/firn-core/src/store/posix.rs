@@ -1,4 +1,4 @@
-//! Writes and truncations at any offset, built on the block-aligned ones.
+//! any-offset write and truncate on aligned ones
 
 use super::error::StoreError;
 #[cfg(verus_keep_ghost)]
@@ -17,8 +17,6 @@ use vstd::slice::slice_subrange;
 
 verus! {
 
-/// `before` once the file `ino` of `vol` has had `part` spliced in at
-/// `start`.
 spec fn spliced_in(before: Space, vol: Vol, ino: Ino, start: nat, part: Seq<u8>, time: u64) -> Space {
     let tree = before[vol].tree;
     with_tree(
@@ -28,7 +26,6 @@ spec fn spliced_in(before: Space, vol: Vol, ino: Ino, start: nat, part: Seq<u8>,
     )
 }
 
-/// Writing the next piece of a run extends what has been spliced in.
 proof fn piece_extends(
     before: Space,
     now: Space,
@@ -63,8 +60,6 @@ proof fn piece_extends(
     assert(after =~= spliced_in(before, vol, ino, start as nat, run.take((done + piece.len()) as int), time));
 }
 
-/// Cutting a file inside a block: the cut at the block's start, then the
-/// write of what the block keeps, is the cut asked for.
 proof fn cut_then_write(start: Space, cut: Space, end: Space, vol: Vol, ino: Ino, len: u64, floor: u64, time: u64)
     requires
         start.contains_key(vol),
@@ -90,11 +85,8 @@ proof fn cut_then_write(start: Space, cut: Space, end: Space, vol: Vol, ino: Ino
 }
 
 impl<D: Disk> Store<D> {
-    /// Writes `data` at `off`. The tree only replaces whole blocks, so a
-    /// write that starts or ends inside one is widened to the block edges
-    /// with the bytes already there.
-    ///
-    /// On an error the write may have been applied in part.
+    /// widened to block edges with bytes already there.
+    /// on error, may be applied in part
     pub fn pwrite_within(
         &mut self,
         vol: Vol,
@@ -174,8 +166,7 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// Writes `whole` at `start`, run by run. The caller has made the
-    /// change block-aligned.
+    /// caller made the change block-aligned
     fn splice_within(
         &mut self,
         vol: Vol,
@@ -254,11 +245,8 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// Sets the size of a file. The tree shrinks a file only to a block
-    /// edge, so a cut inside a block cuts at the block's start and writes
-    /// the kept part of the block back.
-    ///
-    /// On an error the cut may have been applied without the write.
+    /// cut inside block: cut at block start, write kept part back.
+    /// on error, cut may lack the write
     pub fn ptruncate_within(
         &mut self,
         vol: Vol,
@@ -303,7 +291,7 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// `pwrite_within` under the tightest contract.
+    /// tightest contract
     pub fn pwrite(&mut self, vol: Vol, ino: Ino, off: u64, data: &[u8], time: u64, fsetid: bool) -> (done: Result<
         (),
         StoreError,
@@ -329,7 +317,7 @@ impl<D: Disk> Store<D> {
         )
     }
 
-    /// `ptruncate_within` under the tightest contract.
+    /// tightest contract
     pub fn ptruncate(&mut self, vol: Vol, ino: Ino, len: u64, time: u64, fsetid: bool) -> (done: Result<
         (),
         StoreError,

@@ -1,5 +1,4 @@
-//! Fork, seal, drop, a volume's usage and the tally of requests: requests
-//! to a mounted filesystem, sent as ioctls on its top directory.
+//! ioctls on the mount's top directory
 
 use crate::tally::Counts;
 use firn_core::model::Vol;
@@ -16,19 +15,17 @@ const fn request(direction: u32, number: u32, size: u32) -> u32 {
 const WRITE: u32 = 1;
 const READ: u32 = 2;
 
-/// Takes the volume to fork and the name the fork is to have, or zero
-/// for the next free one; gives both names back.
+/// in: volume, wanted name or 0. out: both names
 pub const FORK: u32 = request(READ | WRITE, 1, 16);
 pub const SEAL: u32 = request(WRITE, 2, 8);
 pub const DROP: u32 = request(WRITE, 3, 8);
-/// Takes a volume; gives back how many nodes and how many bytes it holds
-/// that the volume it was forked from does not.
+/// in: volume. out: nodes, bytes changed since fork
 pub const USAGE: u32 = request(READ | WRITE, 5, 16);
 pub const STATS: u32 = request(READ, 4, size_of::<Counts>() as u32);
 
 fn send(mount: &Path, request: u32, arg: &mut [u64]) -> io::Result<()> {
     let top = File::open(mount)?;
-    // SAFETY: `arg` is as long as the request's size field says.
+    // SAFETY: `arg` is as long as the request says
     match unsafe { libc::ioctl(top.as_raw_fd(), request as _, arg.as_mut_ptr()) } {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),

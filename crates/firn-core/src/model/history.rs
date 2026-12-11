@@ -1,13 +1,10 @@
-//! Histories: the volumes a sequence of operations builds from nothing.
-
 #[cfg(verus_keep_ghost)]
 use super::{lineage::*, space::*};
 use vstd::prelude::*;
 
 verus! {
 
-/// The volumes a history of operations builds from an empty device, if
-/// every operation in it succeeds.
+/// None if any op fails
 pub open spec fn replay(ops: Seq<SpecOp>) -> Option<Space>
     decreases ops.len(),
 {

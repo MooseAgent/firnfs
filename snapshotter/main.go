@@ -12,7 +12,6 @@ import (
 	"google.golang.org/grpc"
 )
 
-// service is the snapshotter, listening on a socket.
 type service struct {
 	server      *grpc.Server
 	listener    net.Listener

@@ -1,4 +1,4 @@
-//! Starting a filesystem and reading one back.
+//! mkfs and recovery
 
 #[cfg(verus_keep_ghost)]
 use super::crash::*;
@@ -32,7 +32,6 @@ use vstd::slice::slice_subrange;
 
 verus! {
 
-/// Decodes a whole log.
 pub(super) fn decode(buf: &[u8]) -> (out: Option<(Vec<StoredOp>, Ghost<Seq<SpecStoredOp>>)>)
     ensures
         match out {
@@ -85,8 +84,7 @@ pub(super) fn decode(buf: &[u8]) -> (out: Option<(Vec<StoredOp>, Ghost<Seq<SpecS
 }
 
 impl<D: Disk> Store<D> {
-    /// Starts an empty filesystem. Whatever the device held is given up, so
-    /// the caller must allow every crash state.
+    /// old content given up: caller allows every crash state
     pub fn format_within(mut disk: D, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (store: Result<
         Store<D>,
         StoreError,
@@ -109,8 +107,7 @@ impl<D: Disk> Store<D> {
         let layout = Layout::new(disk.capacity());
         let log = Hasher::new();
         let empty = log.digest();
-        // Both slots name the empty log. The older one is what a torn
-        // first commit falls back to.
+        // both slots name empty log. older: fallback for torn first commit
         let size = disk.capacity();
         let before = Head { seq: 1, half: 0, len: 0, safe: 0, size, flags: 0, log: empty, data: empty };
         let head = Head { seq: 2, ..before };
@@ -171,9 +168,7 @@ impl<D: Disk> Store<D> {
         Ok(store)
     }
 
-    /// Reads a head's history off the device if the device bears the head
-    /// out. `Ok(None)` is a head to pass over: one a crash tore the batch
-    /// of, or one that damage made unreadable.
+    /// Ok(None): head to pass over, torn batch or damage
     pub(super) fn accept(disk: &D, layout: Layout, h: &Head) -> (out: Result<
         Option<(Vec<StoredOp>, Ghost<Seq<SpecStoredOp>>, Ghost<Seq<SpecStoredOp>>, Hasher)>,
         StoreError,
@@ -284,8 +279,7 @@ impl<D: Disk> Store<D> {
         Ok(Some((ops, Ghost(old), Ghost(new), log)))
     }
 
-    /// Picks the newest head the device bears out and reads its history.
-    /// Also says whether the other slot holds a head that is not older.
+    /// also: whether other slot holds a head not older
     pub(super) fn pick(disk: &D, layout: Layout) -> (out: Result<
         (Head, u64, Vec<StoredOp>, Ghost<Seq<SpecStoredOp>>, Ghost<Seq<SpecStoredOp>>, Hasher, bool),
         StoreError,
@@ -351,7 +345,6 @@ impl<D: Disk> Store<D> {
         Ok((second, 1 - slot, ops, old, new, log, true))
     }
 
-    /// Replays a history read off the device into a fresh image.
     pub(super) fn replayed(ops: &Vec<StoredOp>, layout: Layout, Ghost(kept): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (image:
         Result<Image, StoreError>)
         requires
@@ -383,7 +376,6 @@ impl<D: Disk> Store<D> {
         Ok(image)
     }
 
-    /// Replaces the head in the other slot with an older copy of `head`.
     pub(super) fn demote(
         disk: &mut D,
         head: &Head,
@@ -445,10 +437,8 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// Rebuilds the volumes from the newest head the device bears out. If
-    /// the other slot holds a head that is not older, a crash tore that
-    /// head's batch, and the head is replaced so that nothing written
-    /// later can make it pass.
+    /// other head not older: its batch was torn.
+    /// replaced, so later writes cannot make it pass
     pub fn recover_within(mut disk: D, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (store: Result<
         Store<D>,
         StoreError,

@@ -1,5 +1,4 @@
-//! Why a crash recovers a committed history: the facts a head rests on,
-//! and what any crash leaves of them.
+//! why a crash recovers a committed history
 
 #[cfg(verus_keep_ghost)]
 use super::image::Image;
@@ -28,7 +27,7 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Every extent `stored` refers to is on stable storage.
+/// every extent on stable storage
 pub(super) open spec fn held(d: DiskView, stored: Seq<SpecStoredOp>) -> bool {
     forall|i: int|
         0 <= i < stored.len() ==> extent(#[trigger] stored[i]).within(d.body.len()) && (extent(stored[i]).len > 0
@@ -39,8 +38,7 @@ pub(super) open spec fn older(found: Seq<u8>, head: Head) -> bool {
     dec_head(found) matches Some(other) ==> other.seq < head.seq
 }
 
-/// `head` sits intact in `slot`, and all it names is on stable storage:
-/// its log, and the data of `base`, then of `last`, the batch it committed.
+/// head intact in slot. its log and data stable
 pub(super) open spec fn settled(d: DiskView, slot: u64, head: Head, base: Seq<SpecStoredOp>, last: Seq<SpecStoredOp>) -> bool {
     let layout = Layout::of(d.body.len());
     &&& d.wf()
@@ -59,9 +57,7 @@ pub(super) open spec fn settled(d: DiskView, slot: u64, head: Head, base: Seq<Sp
     &&& held(d, base + last)
 }
 
-/// `next` is written to the other slot. If a crash leaves it and the
-/// device bears it out, it stands for `old`, whose data is on stable
-/// storage, then `new`.
+/// `next` in other slot. if it survives and checks out: `old` then `new`
 pub(super) open spec fn proposed(
     d: DiskView,
     slot: u64,
@@ -105,8 +101,6 @@ pub(super) proof fn held_append(d: DiskView, a: Seq<SpecStoredOp>, b: Seq<SpecSt
     }
 }
 
-/// Data on stable storage stays there across a write that misses every
-/// byte `image` has marked, for operations `image` covers.
 pub(super) proof fn held_survives(
     d: DiskView,
     image: Image,
@@ -135,7 +129,7 @@ pub(super) proof fn held_survives(
         let e = extent(part[i]);
         let j = choose|j: int| 0 <= j < all.len() && all[j] == part[i];
         assert(covered(all[j], image.allowed()));
-        // An overlap would be a byte both marked and not.
+        // overlap would be a byte marked and unmarked
         let a = if e.addr > at {
             e.addr as int
         } else {
@@ -149,7 +143,6 @@ pub(super) proof fn held_survives(
     }
 }
 
-/// What is on stable storage before a flush ends is there after it.
 pub(super) proof fn held_through_flush(d: DiskView, part: Seq<SpecStoredOp>)
     requires
         held(d, part),
@@ -165,8 +158,6 @@ pub(super) proof fn held_through_flush(d: DiskView, part: Seq<SpecStoredOp>)
     }
 }
 
-/// A head whose log and data are on stable storage is accepted after any
-/// crash, as the history it stands for.
 pub(super) proof fn held_head_accepted(d: DiskView, c: Crashed, slot: u64, head: Head, base: Seq<SpecStoredOp>, last: Seq<SpecStoredOp>)
     requires
         settled(d, slot, head, base, last),
@@ -201,9 +192,7 @@ pub(super) proof fn held_head_accepted(d: DiskView, c: Crashed, slot: u64, head:
     same_extents_same_batch(ops, c.body, body);
 }
 
-/// If a proposed head is accepted after a crash, it is accepted as the
-/// history it was written for. The digests say the log and the batch's
-/// data are the bytes that were hashed, and nothing else has those digests.
+/// digests match only the bytes that were hashed
 pub(super) proof fn accepted_is_intended(
     d: DiskView,
     c: Crashed,
@@ -246,8 +235,6 @@ pub(super) proof fn accepted_is_intended(
     same_extents_same_batch(ops, c.body, body);
 }
 
-/// Recovery takes the head in `slot` when the other slot holds no head,
-/// an older one, or one the device does not bear out.
 pub(super) proof fn recovered_is(c: Crashed, slot: u64, head: Head, history: Seq<SpecOp>)
     requires
         slot <= 1,
@@ -260,8 +247,6 @@ pub(super) proof fn recovered_is(c: Crashed, slot: u64, head: Head, history: Seq
 {
 }
 
-/// After any crash, recovery returns the settled history, or the proposed
-/// one if a head for it was written.
 pub(super) proof fn crash_keeps_or_takes(
     d: DiskView,
     c: Crashed,

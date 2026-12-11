@@ -1,5 +1,3 @@
-//! The device the server runs on: a file or a block device.
-
 #[cfg(verus_keep_ghost)]
 use super::DiskView;
 use super::{Crashed, Disk, Done, IoError, Pending};
@@ -10,18 +8,14 @@ use std::path::Path;
 use std::sync::Arc;
 use vstd::prelude::*;
 
-/// Each head slot has a block to itself, so writing one cannot tear the
-/// other or the body.
+/// own block per slot: no tearing neighbours
 const SLOT: u64 = 4096;
 
 const BODY_AT: u64 = 2 * SLOT;
 
 verus! {
 
-/// A file or block device as a `Disk`.
-///
-/// Trusted: nothing here is proved. It assumes `sync_data` makes every
-/// earlier write durable.
+/// trusted. assumes sync_data makes earlier writes durable
 #[verifier::external_body]
 pub struct FileDisk {
     file: Arc<File>,
@@ -100,10 +94,7 @@ impl FileDisk {
         })
     }
 
-    /// Creates an image of `size` bytes. Unless `sparse`, every byte is
-    /// written once. A host filesystem is slow the first time a block of a
-    /// file is written, and firnfs never overwrites in place, so on a sparse
-    /// or merely reserved image every write would pay that.
+    /// non-sparse: host fs slow on first write per block
     pub fn create(path: &Path, size: u64, sparse: bool) -> io::Result<FileDisk> {
         let file = OpenOptions::new()
             .read(true)

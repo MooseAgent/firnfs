@@ -1,5 +1,4 @@
-//! Many trees on one device. A volume is a tree; a fork is a new volume
-//! that starts as a copy of a sealed one.
+//! volume: a tree. fork: copy of a sealed volume
 
 use super::edit::Edit;
 #[cfg(verus_keep_ghost)]
@@ -13,10 +12,8 @@ verus! {
 
 pub ghost struct Volume {
     pub tree: Tree,
-    /// A sealed volume never changes again. Only a sealed volume can be
-    /// forked.
+    /// only sealed volumes fork
     pub sealed: bool,
-    /// The volume this one was forked from.
     pub parent: Vol,
 }
 
@@ -36,7 +33,6 @@ pub open spec fn init() -> Space {
     Map::empty().insert(SCRATCH, Volume { tree: bare(), sealed: true, parent: SCRATCH })
 }
 
-/// The tree of a volume that exists.
 pub open spec fn tree_of(s: Space, vol: Vol) -> Result<Tree, Error> {
     if s.contains_key(vol) {
         Ok(s[vol].tree)
@@ -45,12 +41,10 @@ pub open spec fn tree_of(s: Space, vol: Vol) -> Result<Tree, Error> {
     }
 }
 
-/// `s` with the tree of `vol` replaced.
 pub open spec fn with_tree(s: Space, vol: Vol, tree: Tree) -> Space {
     s.insert(vol, Volume { tree, ..s[vol] })
 }
 
-/// A volume that exists and is not sealed, or why it cannot change.
 pub open spec fn open_at(s: Space, vol: Vol) -> Result<(), Error> {
     if !s.contains_key(vol) {
         Err(Error::NotFound)
@@ -76,8 +70,7 @@ pub open spec fn edit_in(s: Space, vol: Vol, e: super::edit::SpecEdit) -> Result
     }
 }
 
-/// A new volume takes a name above its parent's, so every line of
-/// descent runs down to `SCRATCH`.
+/// fork name above parent's: descent ends at SCRATCH
 pub open spec fn fork(s: Space, from: Vol, to: Vol) -> Result<Space, Error> {
     if !s.contains_key(from) {
         Err(Error::NotFound)
@@ -98,8 +91,7 @@ pub open spec fn seal(s: Space, vol: Vol) -> Result<Space, Error> {
     }
 }
 
-/// A volume goes only after its forks, so what a fork inherited always
-/// has its owner to read from.
+/// forks go first: inherited nodes keep an owner
 pub open spec fn drop(s: Space, vol: Vol) -> Result<Space, Error> {
     if !s.contains_key(vol) {
         Err(Error::NotFound)

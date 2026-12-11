@@ -1,26 +1,22 @@
-//! How the device is divided between the logs and data.
-
 use crate::model::BLOCK;
 use vstd::prelude::*;
 
 verus! {
 
-/// How a body is divided: two log halves, then data blocks.
+/// two log halves, then data blocks
 #[derive(Clone, Copy)]
 pub struct Layout {
-    /// Size of each log half.
+    /// per half
     pub room: u64,
     pub data_at: u64,
     pub blocks: u64,
 }
 
-/// A log half below this is too small to be useful, so small bodies give
-/// the logs a larger share.
+/// small bodies give logs a larger share
 pub const MIN_LOG: u64 = 1 << 20;
 
 impl Layout {
-    /// A 64th of the body per log half, at least `MIN_LOG` and at most a
-    /// quarter, rounded down to whole blocks.
+    /// 1/64 of body per half, MIN_LOG to 1/4, whole blocks
     pub open spec fn of(cap: nat) -> Layout {
         let share = cap / 64;
         let share = if share < MIN_LOG {

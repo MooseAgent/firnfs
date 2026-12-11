@@ -9,7 +9,7 @@ use super::layout::Layout;
 use super::recovered::*;
 #[cfg(verus_keep_ghost)]
 use crate::disk::DiskView;
-use crate::disk::{Crashed, Disk, Done, Extent, IoError, Pending};
+use crate::disk::{Crashed, Disk, Extent, IoError, Pending};
 use crate::hash::Hasher;
 #[cfg(verus_keep_ghost)]
 use crate::model::FILE_MAX;
@@ -25,6 +25,7 @@ use crate::tree::{ReadError, Volumes};
 #[cfg(verus_keep_ghost)]
 use crate::wire::{all_encodable, dec_log, enc_log, enc_op};
 use crate::wire::{op_len, put_op, Head, WRITE_LEN};
+use std::sync::atomic::{AtomicU64, Ordering};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::set_lib::set_int_range;
@@ -37,23 +38,38 @@ pub open spec fn writes(op: SpecStoredOp) -> bool {
     op matches Op::Edit { edit, .. } && edit is Write
 }
 
-/// wait without holding the store
+/// wait without holding the store.
+/// names its store and flush: settles no other
 pub struct Ticket {
-    pub serial: u64,
-    pub pending: Pending,
-    /// pending ops left out. next seal takes them
-    pub partial: bool,
+    pub(super) store: u64,
+    pub(super) serial: u64,
+    pub(super) pending: Pending,
+    pub(super) partial: bool,
 }
 
+/// only `Ticket::wait` makes one
 pub struct Flushed {
-    pub serial: u64,
-    pub done: Result<Done, IoError>,
+    pub(super) store: u64,
+    pub(super) serial: u64,
+    pub(super) done: Result<(), IoError>,
 }
 
 impl Ticket {
-    pub fn wait(self) -> Flushed {
-        Flushed { serial: self.serial, done: self.pending.wait() }
+    /// pending ops left out. next seal takes them
+    pub fn partial(&self) -> bool {
+        self.partial
     }
+
+    pub fn wait(self) -> Flushed {
+        Flushed { store: self.store, serial: self.serial, done: self.pending.wait() }
+    }
+}
+
+/// unique in this process
+#[verifier::external_body]
+pub(super) fn fresh_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 pub struct Store<D: Disk> {
@@ -69,9 +85,10 @@ pub struct Store<D: Disk> {
     pub(super) flying: bool,
     pub(super) next: Head,
     pub(super) next_log: Hasher,
-    /// ticket out, and its serial. other serial: stale
+    /// ticket out, and its serial. other serial or store: stale
     pub(super) waiting: bool,
     pub(super) serial: u64,
+    pub(super) id: u64,
     /// encoded pending ops. `held`: data stable.
     /// `wait`: data covered by flush in progress. `pend`: rest
     pub(super) held: Vec<u8>,

@@ -3,7 +3,7 @@
 //! recovery must give a state the run could legally leave
 //! proofs cover this. test covers the erased build
 
-use firn_core::disk::{Crashed, Disk, Done, IoError, Pending};
+use firn_core::disk::{Crashed, Disk, IoError, Pending};
 use firn_core::model::{Edit, Ino, Link, Meta, Op, Vol, BLOCK, ROOT, SCRATCH};
 use firn_core::store::{Store, StoreError};
 use firn_core::tree::Body;
@@ -173,7 +173,7 @@ impl Disk for SimDisk {
     }
 
     #[verifier::external_body]
-    fn flush_end(&mut self, _done: Done) {
+    fn flush_end(&mut self) {
         let sim = &mut *self.0.borrow_mut();
         let late = sim.late.take().expect("a flush was begun");
         for at in (0..late.len()).filter(|at| !late[*at]) {
@@ -382,7 +382,7 @@ fn pipeline(
         let Some(ticket) = store.seal().map_err(io)? else {
             break;
         };
-        let partial = ticket.partial;
+        let partial = ticket.partial();
         (0..rng.below(4))
             .try_for_each(|_| step(rng, store, fresh))
             .map_err(io)?;
@@ -541,6 +541,34 @@ fn checkpoint_rebuilds_every_volume() {
         let recovered = Store::recover(disk.crash(&mut rng)).unwrap();
         assert_eq!(dump(&recovered), before, "seed {seed}");
     }
+}
+
+/// same serial, another store: its flush says nothing about this one's
+#[test]
+fn a_ticket_settles_only_its_own_store() {
+    let mut stores: Vec<Store<SimDisk>> = (0..2)
+        .map(|_| Store::format(SimDisk::new(8 << 20)).unwrap())
+        .collect();
+    let fork = Op::Fork {
+        from: SCRATCH,
+        to: 1,
+    };
+    let mut tickets = Vec::new();
+    for store in &mut stores {
+        store.mutate(&fork).unwrap();
+        tickets.push(store.seal().unwrap().expect("a flush to wait for"));
+    }
+    let (theirs, own) = (tickets.remove(0), tickets.remove(0));
+    let store = &mut stores[1];
+    let before = store.committed();
+    store.settle(theirs.wait()).unwrap();
+    assert_eq!(
+        store.committed(),
+        before,
+        "another store's flush settled this one"
+    );
+    store.settle(own.wait()).unwrap();
+    assert!(store.committed() > before);
 }
 
 /// full device: a write that does not fit and a cut inside a block.

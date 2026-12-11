@@ -1,6 +1,6 @@
 #[cfg(verus_keep_ghost)]
 use super::DiskView;
-use super::{Crashed, Disk, Done, IoError, Pending};
+use super::{Crashed, Disk, IoError, Pending};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -68,7 +68,7 @@ impl Disk for FileDisk {
     }
 
     #[verifier::external_body]
-    fn flush_end(&mut self, _done: Done) {
+    fn flush_end(&mut self) {
     }
 }
 

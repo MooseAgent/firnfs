@@ -177,7 +177,7 @@ impl Engine {
             let Some(ticket) = self.lock().store.seal()? else {
                 break;
             };
-            let partial = ticket.partial;
+            let partial = ticket.partial();
             let flushed = ticket.wait();
             self.lock().store.settle(flushed)?;
             if !partial {

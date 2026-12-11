@@ -151,7 +151,7 @@ impl<D: Disk> Store<D> {
             Self::nothing_late_is_clear(self.layout, self.tip@);
             Self::nothing_late_is_clear(self.layout, rides);
         }
-        Ticket { serial: self.serial, pending: flush, partial }
+        Ticket { store: self.id, serial: self.serial, pending: flush, partial }
     }
 
     /// batch: `held`, plus `pend` if `whole`
@@ -619,20 +619,20 @@ impl<D: Disk> Store<D> {
         if self.failed {
             return Err(StoreError::Io);
         }
-        if !self.waiting || flushed.serial != self.serial {
+        if !self.waiting || flushed.store != self.id || flushed.serial != self.serial {
             return Ok(());
         }
-        let Ok(done) = flushed.done else {
+        if flushed.done.is_err() {
             self.failed = true;
             return Err(StoreError::Io);
-        };
+        }
         let ghost d = self.disk.model();
         let ghost (kept, batch) = (self.kept(), self.batch());
         proof {
             self.flush_holds(d);
             reads_append(kept, batch, d.body);
         }
-        self.disk.flush_end(done);
+        self.disk.flush_end();
         self.finish(false, Ghost(d));
         proof {
             assert(self.flushing() =~= Seq::<SpecOp>::empty());

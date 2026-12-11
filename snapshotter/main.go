@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 
@@ -11,22 +12,39 @@ import (
 	"google.golang.org/grpc"
 )
 
-func serve(address, root, mountpoint string) error {
+// service is the snapshotter, listening on a socket.
+type service struct {
+	server      *grpc.Server
+	listener    net.Listener
+	snapshotter io.Closer
+}
+
+func listen(address, root, mountpoint string) (*service, error) {
 	sn, err := newSnapshotter(root, mountpoint)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer sn.Close()
 	if err := os.RemoveAll(address); err != nil {
-		return err
+		sn.Close()
+		return nil, err
 	}
 	listener, err := net.Listen("unix", address)
 	if err != nil {
-		return err
+		sn.Close()
+		return nil, err
 	}
 	server := grpc.NewServer()
 	snapshotsapi.RegisterSnapshotsServer(server, snapshotservice.FromSnapshotter(sn))
-	return server.Serve(listener)
+	return &service{server, listener, sn}, nil
+}
+
+func (s *service) Serve() error {
+	return s.server.Serve(s.listener)
+}
+
+func (s *service) Close() error {
+	s.server.Stop()
+	return s.snapshotter.Close()
 }
 
 func main() {
@@ -38,7 +56,11 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := serve(*address, *root, *mountpoint); err != nil {
+	service, err := listen(*address, *root, *mountpoint)
+	if err == nil {
+		err = service.Serve()
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

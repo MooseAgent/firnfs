@@ -149,7 +149,10 @@ impl Mount {
                 let state = self.engine.view();
                 let vol = vol_named(name).ok_or(libc::ENOENT)?;
                 let key = self.engine.key(&state, vol, ROOT).ok_or(libc::ENOENT)?;
-                return self.entry(&state, key, TTL);
+                // Volumes come and go without the kernel knowing, so it
+                // asks each time it walks through one's name. A container
+                // starts its walks below that name and does not pay.
+                return self.entry(&state, key, 0);
             }
             Key::Node { vol, ino } => (vol, ino),
         };

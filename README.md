@@ -68,13 +68,20 @@ firnfs-snapshotter -mount /mnt/firn -root /var/lib/firnfs-snapshotter \
 [proxy_plugins.firnfs]
   type = "snapshot"
   address = "/run/firnfs-snapshotter.sock"
+
+# Without this a pull does not unpack into a snapshotter that is a plugin.
+[plugins."io.containerd.transfer.v1.local"]
+  [[plugins."io.containerd.transfer.v1.local".unpack_config]]
+    platform = "linux/amd64"
+    snapshotter = "firnfs"
 ```
 
 ```
-ctr run --snapshotter firnfs docker.io/library/alpine:latest demo sh
+ctr images pull --snapshotter firnfs docker.io/library/alpine:latest
+ctr run --rm -t --snapshotter firnfs docker.io/library/alpine:latest demo sh
 ```
 
-A container's root is one filesystem with nothing stacked on it, and containers from the same image share its cached pages. The snapshotter passes containerd's own snapshotter test suite. An Alpine image unpacked through containerd 2.4.2 matched a plain extraction file for file.
+A container's root is one filesystem with nothing stacked on it, and containers from the same image share its cached pages. The snapshotter passes containerd's own snapshotter test suite. CI runs Alpine containers and boots systemd in a container, on containerd 2.4.2 and runc, with sharing on and off.
 
 ### Workspaces for CI jobs, tests and agents
 
@@ -148,7 +155,7 @@ Reading and writing data is close to ext4. Creating and removing files is severa
 firnfs is young. It passes its tests and the workloads above, and nobody has run it in production. Things to know before you rely on it:
 
 - The on-disk format is at version 7 and will change again. An older image is refused, not converted.
-- Running a container on the snapshotter is untested. Image unpack and the snapshotter test suite are as far as it has been taken.
+- Containers have run only as root. Rootless containers and user namespaces are untested, and so is Docker.
 - Metadata is kept in memory, about 575 bytes per file, and a mount replays a log of it. With the 166,656 entries of `/usr` the server used 335 MiB and a mount took 1.1 s.
 - One lock orders all changes across all volumes, and `fsync` on any file commits everything pending. A busy fork slows the others.
 - There is one copy of the metadata. An unreadable sector in the log can lose every volume.
@@ -159,9 +166,10 @@ Sharing one page cache between forks is something the kernel was not designed fo
 
 - Opening a file costs an extra round trip to the server.
 - A file descriptor opened before its fork first wrote to the file keeps reading the old contents.
-- `fchmod` and similar calls on a read-only descriptor fail with `ESTALE` if the fork has not changed the file yet. systemd changes modes this way. The same calls by path work.
+- `fchmod` and similar calls on a read-only descriptor fail with `ESTALE` if the fork has not changed the file yet. `systemd-tmpfiles` changes modes this way, so its `z` and `Z` lines fail on files that came with the image. systemd itself boots. The same calls by path work.
+- A first write from outside a container to a file that the container has a mount on, such as `/etc/hosts`, takes that mount off.
 
-`firnfs mount --unshared` turns sharing off and removes all three. [docs/design.md](docs/design.md#sharing-between-forks) explains why they happen.
+`firnfs mount --unshared` turns sharing off and removes all four. [docs/design.md](docs/design.md#sharing-between-forks) explains why they happen.
 
 [docs/limits.md](docs/limits.md) has the complete list, and [docs/roadmap.md](docs/roadmap.md) what is planned.
 

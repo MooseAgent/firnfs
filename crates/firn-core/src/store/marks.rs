@@ -5,10 +5,53 @@ use vstd::prelude::*;
 
 verus! {
 
+/// How many of `bits` are unset.
+spec fn unset(bits: Seq<bool>) -> nat
+    decreases bits.len(),
+{
+    if bits.len() == 0 {
+        0
+    } else {
+        unset(bits.drop_last()) + if bits.last() { 0nat } else { 1nat }
+    }
+}
+
+proof fn unset_of_none_set(bits: Seq<bool>)
+    requires
+        forall|i: int| 0 <= i < bits.len() ==> !bits[i],
+    ensures
+        unset(bits) == bits.len(),
+    decreases bits.len(),
+{
+    if bits.len() > 0 {
+        unset_of_none_set(bits.drop_last());
+    }
+}
+
+/// Setting an unset bit leaves one fewer.
+proof fn unset_after_set(bits: Seq<bool>, at: int)
+    requires
+        0 <= at < bits.len(),
+        !bits[at],
+    ensures
+        unset(bits.update(at, true)) + 1 == unset(bits),
+    decreases bits.len(),
+{
+    let set = bits.update(at, true);
+    if at == bits.len() - 1 {
+        assert(set.drop_last() =~= bits.drop_last());
+    } else {
+        unset_after_set(bits.drop_last(), at);
+        assert(set.drop_last() =~= bits.drop_last().update(at, true));
+    }
+}
+
 /// Which data blocks may hold live bytes. A marked block is never handed
 /// out; marks are only dropped by building a fresh set at a checkpoint.
 pub struct Marks {
     bits: Vec<bool>,
+    /// How many blocks are unmarked.
+    free: u64,
     layout: Layout,
     /// Where the next search starts.
     cursor: usize,
@@ -21,6 +64,7 @@ impl Marks {
 
     pub closed spec fn inv(&self) -> bool {
         &&& self.bits@.len() == self.layout.blocks
+        &&& self.free == unset(self.bits@)
         &&& self.layout.data_at + self.layout.blocks * BLOCK <= u64::MAX
         &&& self.cursor <= self.bits@.len()
     }
@@ -57,7 +101,10 @@ impl Marks {
     {
         let mut bits = Vec::new();
         bits.resize(layout.blocks as usize, false);
-        Marks { bits, layout, cursor: 0 }
+        proof {
+            unset_of_none_set(bits@);
+        }
+        Marks { bits, free: layout.blocks, layout, cursor: 0 }
     }
 
     /// Marks every block `at` touches. Refuses an extent outside the data
@@ -83,15 +130,22 @@ impl Marks {
         while k <= last
             invariant
                 first <= k <= last + 1,
-                last < self.bits@.len(),
+                last < self.bits@.len() <= usize::MAX,
                 self.layout == old(self).layout,
                 self.cursor == old(self).cursor,
                 self.bits@.len() == old(self).bits@.len(),
+                self.free == unset(self.bits@),
                 forall|i: int| 0 <= i < self.bits@.len() && old(self).bits@[i] ==> self.bits@[i],
                 forall|i: int| first <= i < k ==> self.bits@[i],
             decreases last + 1 - k,
         {
-            self.bits.set(k, true);
+            if !self.bits[k] {
+                proof {
+                    unset_after_set(self.bits@, k as int);
+                }
+                self.bits.set(k, true);
+                self.free = self.free - 1;
+            }
             k += 1;
         }
         assert forall|a: int| at.addr <= a < at.addr + at.len implies #[trigger] self.marked(a) by {
@@ -158,9 +212,15 @@ impl Marks {
                 forall|i: int| first <= i < k ==> !old(self).bits@[i] && self.bits@[i],
                 forall|i: int| k <= i < n ==> self.bits@[i] == old(self).bits@[i],
                 !old(self).bits@[first as int],
+                self.free == unset(self.bits@),
+                self.cursor == old(self).cursor,
             decreases n - k,
         {
+            proof {
+                unset_after_set(self.bits@, k as int);
+            }
             self.bits.set(k, true);
+            self.free = self.free - 1;
             k += 1;
         }
         self.cursor = k;
@@ -180,20 +240,7 @@ impl Marks {
 
     /// Number of unmarked blocks.
     pub fn free(&self) -> u64 {
-        let mut free: u64 = 0;
-        let mut k = 0;
-        while k < self.bits.len()
-            invariant
-                k <= self.bits@.len(),
-                free <= k,
-            decreases self.bits@.len() - k,
-        {
-            if !self.bits[k] {
-                free += 1;
-            }
-            k += 1;
-        }
-        free
+        self.free
     }
 }
 

@@ -120,3 +120,23 @@ jobs:
           sudo --preserve-env=FIRNFS_MOUNT_OPTIONS,GITHUB_STEP_SUMMARY \
             env FIRNFS="$GITHUB_WORKSPACE/target/release/firnfs" \
             ./containers.test -test.run Workloads
+
+  # table lands in job summary. runner is noisy
+  workloads:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release -p firnfs
+      - name: Install what the workloads run
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ripgrep postgresql
+      - name: Measure everyday work and the cases beside ext4
+        timeout-minutes: 40
+        # bash by name: a failed script fails the pipe
+        shell: bash
+        run: |
+          sudo modprobe fuse
+          flag=/sys/module/fuse/parameters/enable_uring
+          if [ -e "$flag" ]; then echo Y | sudo tee "$flag"; fi
+          sudo env "PATH=$PATH" bench/cases.sh target/release/firnfs | tee -a "$GITHUB_STEP_SUMMARY"

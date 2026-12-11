@@ -10,7 +10,7 @@ use super::node::{copy, same, Body, Node};
 use super::volumes::Volumes;
 use super::xattrs::Xattrs;
 use crate::disk::Extent;
-use crate::model::{Edit, Ino, Link, Meta, Op, BLOCK, ROOT, SCRATCH};
+use crate::model::{born, Edit, Ino, Link, Meta, Op, BLOCK, ROOT, SCRATCH};
 use crate::stored::{StoredEdit, StoredOp};
 use std::collections::{HashMap, HashSet};
 use vstd::prelude::*;
@@ -62,7 +62,7 @@ fn restate(edits: &mut Vec<StoredEdit>, ino: Ino, old: Option<&Xattrs>, new: &Xa
 const RUNS: usize = 4096;
 
 /// one write per stretch of the file. a hole or a short block ends it
-fn writes(ino: Ino, blocks: impl Iterator<Item = (usize, Extent)>) -> Vec<StoredEdit> {
+fn writes(ino: Ino, time: u64, blocks: impl Iterator<Item = (usize, Extent)>) -> Vec<StoredEdit> {
     let mut all: Vec<(u64, Vec<Extent>)> = Vec::new();
     let mut end = None;
     for (k, block) in blocks {
@@ -84,7 +84,7 @@ fn writes(ino: Ino, blocks: impl Iterator<Item = (usize, Extent)>) -> Vec<Stored
         ino,
         off,
         data,
-        time: 0,
+        time,
     };
     all.into_iter().map(write).collect()
 }
@@ -97,13 +97,13 @@ fn end(edits: &[StoredEdit]) -> u64 {
 }
 
 /// blocks before `first` in place
-fn refill(edits: &mut Vec<StoredEdit>, ino: Ino, file: &File, first: usize, size: u64) {
-    let rest = writes(ino, (first..).zip(file.extents(first).copied()));
+fn refill(edits: &mut Vec<StoredEdit>, ino: Ino, file: &File, first: usize, size: u64, time: u64) {
+    let rest = writes(ino, time, (first..).zip(file.extents(first).copied()));
     let size = size.max(end(&rest));
     edits.extend(rest);
     if file.len() != size {
         let len = file.len();
-        edits.push(Edit::Truncate { ino, len, time: 0 });
+        edits.push(Edit::Truncate { ino, len, time });
     }
 }
 
@@ -123,7 +123,7 @@ fn repoint(edits: &mut Vec<StoredEdit>, ino: Ino, old: &File, new: &File) {
             cut = Some(k);
         }
     }
-    edits.extend(writes(ino, over.into_iter()));
+    edits.extend(writes(ino, 0, over.into_iter()));
     let Some(cut) = cut else {
         if new.len() != old.len() {
             let len = new.len();
@@ -135,7 +135,7 @@ fn repoint(edits: &mut Vec<StoredEdit>, ino: Ino, old: &File, new: &File) {
     if len < old.len() {
         edits.push(Edit::Truncate { ino, len, time: 0 });
     }
-    refill(edits, ino, new, cut, len.min(old.len()));
+    refill(edits, ino, new, cut, len.min(old.len()), 0);
 }
 
 fn missing<'a>(a: &'a Node, b: &Node) -> impl Iterator<Item = &'a Link<Vec<u8>>> + use<'a> {
@@ -253,7 +253,7 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
             .extend(missing(old, new).map(|at| unstamped::unlink(copy(at))));
     }
 
-    // edits stamp times. real times go last
+    // edits stamp times. real times go last, where a stamp left a wrong one
     let mut settled: Vec<StoredEdit> = Vec::new();
     let mut leaving: Vec<(usize, Ino, bool)> = Vec::new();
     for &(ino, old, new) in &changes {
@@ -291,6 +291,14 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
     for &(ino, old, new) in &changes {
         let Some(new) = new else { continue };
         let old = old.filter(|old| old.is_dir() == new.is_dir());
+        // new file under one name, mode as Create leaves it: Create sets
+        // its times, data keeps them if one stamp serves both
+        let plain = old.is_none()
+            && new.links.len() == 1
+            && new.xattrs.iter().next().is_none()
+            && born(new.meta, new.is_dir()) == new.meta;
+        let stamp = (plain && new.meta.mtime == new.meta.ctime).then_some(new.meta.mtime);
+        let mut timed = false;
         if let Body::File(file) = &new.body {
             match old {
                 Some(old) => {
@@ -320,10 +328,12 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
                     }
                 }
             }
+            let before = d.edits.len();
             match old.map(|old| &old.body) {
                 Some(Body::File(old)) => repoint(&mut d.edits, ino, old, file),
-                _ => refill(&mut d.edits, ino, file, 0, 0),
+                _ => refill(&mut d.edits, ino, file, 0, 0, stamp.unwrap_or(0)),
             }
+            timed = plain && (stamp.is_some() || d.edits.len() == before);
         } else if let (None, true, Some(home)) = (old, new.links.is_empty(), home) {
             let at = spare_at(home, ino);
             d.edits.push(Edit::Create {
@@ -343,7 +353,7 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
             meta: new.meta,
         };
         settled.extend(handed.then(|| set.clone()));
-        settled.push(set);
+        settled.extend((!timed).then_some(set));
     }
 
     leaving.sort_unstable_by(|a, b| b.cmp(a));

@@ -456,6 +456,15 @@ fn recovery_after_a_crash_at_any_device_call_is_a_committed_tree() {
 
 /// process death keeps unsynced writes: mount reads a head
 /// power loss may still undo, then checkpoints into its half
+/// only the device may fail a checkpoint here
+fn dies(done: Result<(), StoreError>) -> bool {
+    match done {
+        Ok(()) => false,
+        Err(StoreError::Io) => true,
+        Err(e) => panic!("checkpoint: {e:?}"),
+    }
+}
+
 #[test]
 fn a_power_loss_after_a_killed_checkpoint_and_a_remount_is_a_committed_tree() {
     for seed in 1..=20 {
@@ -470,14 +479,14 @@ fn a_power_loss_after_a_killed_checkpoint_and_a_remount_is_a_committed_tree() {
             store.commit().unwrap();
             let tree = dump(&store);
             disk.set_budget(killed);
-            let died = store.checkpoint().is_err();
+            let died = dies(store.checkpoint());
             drop(store);
             disk.set_budget(usize::MAX);
             for crash_at in 0.. {
                 let remounted = SimDisk(Rc::new(RefCell::new(disk.0.borrow().clone())));
                 let mut store = Store::recover(remounted.clone()).expect("remount");
                 remounted.set_budget(crash_at);
-                let failed = store.checkpoint().is_err();
+                let failed = dies(store.checkpoint());
                 drop(store);
                 let recovered = Store::recover(remounted.crash(&mut rng)).unwrap_or_else(|e| {
                     panic!("seed {seed}, killed {killed}, crash {crash_at}: {e:?}")

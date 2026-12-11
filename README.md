@@ -148,6 +148,8 @@ Against ext4 on the same disk, on the same 2-core VM. Runs there vary by up to a
 
 Reading and writing data is close to ext4. Creating and removing files is several times slower, which is the cost of FUSE. Every entry of the `/usr` copy matched the ext4 copy in type, mode, owner, size, mtime, links, extended attributes and content, before and after a remount.
 
+In containers, measured beside overlayfs under the same containerd: starting a container costs the same, the first update to a loaded PostgreSQL database in a new container took 71 to 112 ms against 250 to 800 ms, unpacking an image takes two to three times as long, and `pgbench` on the container's root reaches about 60% of the transaction rate over io_uring.
+
 [docs/performance.md](docs/performance.md) has the method, more workloads, and where the time goes.
 
 ## Status

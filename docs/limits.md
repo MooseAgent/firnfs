@@ -52,13 +52,16 @@ What firnfs does differently from other Linux filesystems, and what it cannot do
 - After the first I/O error the store stops writing to the device, and later mutations in every volume fail with `EIO`. A remount recovers the last commit.
 - If the server process dies, every container on it loses its root until the filesystem is mounted again.
 
+- `fallocate` moves the end of a file and sets nothing aside: a later write into the range can still find the device full. Punching holes and zeroing ranges are refused with `EOPNOTSUPP`. On a set-uid or set-gid file it is refused like an unprivileged write, whoever asks, because the request does not say who does.
+- `--writeback-cache` fails two of the mount tests: one compares times at a finer grain than the kernel keeps them at when it owns them, and in the other a file's link count reads 0 where it is 1. The cause of the second is not known yet. CI does not run the tests with this option.
+
 ## Containers
 
 - Containers have run as root on containerd with runc: see [usage.md](usage.md#containerd) for what the test covers. Rootless containers and user namespaces have not been tried, and the server does not ask the kernel for id-mapped mounts. Docker and Kubernetes have not been tried.
 - With page sharing on, `systemd-tmpfiles` fails on `z` and `Z` lines for files that came with the image, with "Stale file handle". systemd boots and reports `running`. An image whose services depend on those lines needs `--unshared`.
 - With page sharing on, writing to a file in a container's volume from the host takes off a mount the container has on that file. We have not seen containerd or runc do this to a running container.
 - containerd removes a snapshot in the background, so a removed container's volume is dropped a moment after the removal returns.
-- There is no accounting of what a volume holds alone. The snapshotter measures usage by walking the tree.
+- A volume's usage counts what it changed since it was forked: a file counts by the blocks the volume wrote, and a file it only renamed or chmodded counts as a node with no bytes. There are no quotas.
 - A snapshot's name and its volume are recorded in two places, containerd's database and the filesystem. A crash between the two can leave a volume no snapshot names. It is dropped when its number comes round again.
 
 ## Platform

@@ -17,6 +17,8 @@ The binary is `target/release/firnfs`. Running it needs `fusermount3` on `PATH`.
 | `firnfs fork <mountpoint> <volume> [<new>]` | Makes a volume that starts as a copy of a sealed one, and prints its number |
 | `firnfs seal <mountpoint> <volume>` | Makes a volume read-only for good |
 | `firnfs drop <mountpoint> <volume>` | Removes a volume. Its forks have to go first |
+| `firnfs usage <mountpoint> <volume>` | Prints how many files and directories a volume made or changed since it was forked, and the bytes it wrote for them |
+| `firnfs stats <mountpoint>` | Prints how many requests of each kind the mount has served, and the time the server spent in them |
 | `firnfs probe <image>` | Measures the device and prints values for the tuning options |
 
 ## Volumes
@@ -66,6 +68,8 @@ ctr run --rm -t --snapshotter firnfs docker.io/library/alpine:latest demo sh
 
 Prepare is a fork, Commit is a seal, Remove is a drop, and a snapshot reaches the runtime as a bind mount of its volume's directory. A container's root is then one filesystem with nothing stacked on it, and every container is served from one mount. containerd's snapshotter suite passes.
 
+Set `/sys/module/fuse/parameters/enable_uring` to `Y` before mounting where the kernel has it. Image unpack and databases gain the most, see [performance.md](performance.md#containers).
+
 `snapshotter/containers_test.go` runs containers this way, with containerd 2.4.2 and runc: ordinary file work in Alpine, a set-uid program, several containers of one image, a bind mount over a file in the root, and systemd booted as PID 1 until it reports `running`. CI runs it with sharing on and with `--unshared`. To run it yourself, as root with containerd and runc installed:
 
 ```
@@ -75,7 +79,7 @@ go test -tags containers -c -o containers.test .
 sudo env FIRNFS=$PWD/../target/debug/firnfs ./containers.test -test.run Containers -test.v
 ```
 
-Set `FIRNFS_MOUNT_OPTIONS=--unshared` to run it without page sharing. See [limits.md](limits.md#containers) for what does not work yet.
+Set `FIRNFS_MOUNT_OPTIONS=--unshared` to run it without page sharing. `-test.run Workloads` with a release build of `firnfs` runs the measurements in [performance.md](performance.md#containers) and prints the table. See [limits.md](limits.md#containers) for what does not work yet.
 
 ## Mount options
 

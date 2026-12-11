@@ -12,8 +12,8 @@ firnfs should become a filesystem you can put data you care about on, and a good
 
 ## For containers
 
-1. Run real workloads on the snapshotter: image pulls, builds, many replicas of one image. Measure against overlayfs on ext4 and on xfs, memory included.
-2. Per-volume accounting of space and inodes, kept by the core, so usage and quotas do not need a walk.
+1. Wider workloads on the snapshotter: image builds, many replicas of one image with memory measured, Docker and Kubernetes, rootless containers. Unpack, container churn, an interpreter and PostgreSQL run in CI today, see [performance.md](performance.md#containers).
+2. Quotas. A volume's usage is now a comparison with its parent that takes time in what differs; a limit needs it kept as a running count.
 3. Directory tables that share structure the way the node trie and the block maps do, so the first change to a large directory in a fork copies a path, not the table. Block maps as runs, so a file laid out in one piece costs one entry.
 4. Isolation between volumes: a lock per volume, and a commit that one tenant's `fsync` does not make every other tenant pay for.
 5. Passthrough extent maps, once the kernel has them for block devices: reads would bypass the server and forks would share cached pages block by block, with an inode per fork and no retry.
@@ -27,7 +27,15 @@ firnfs should become a filesystem you can put data you care about on, and a good
 
 ## Performance
 
-Each follows from [the hardware assumed](design.md#hardware-assumed).
+For containers, in the order the [measurements](performance.md#containers) suggest:
+
+1. The kernel's writeback cache as the default. It removes the two requests that follow every write and batches small writes, and it is the largest single gain measured. First the link count that reads wrong under it has to be found, and the set-id rules checked against a kernel that holds writes back.
+2. A commit in one device write, item 3 below. It is most of what an `fsync` costs the server.
+3. Fewer requests for directories: listings by position in the directory instead of by a handle, so that `opendir` and `releasedir` need no answer, and entries returned with their attributes on a first listing.
+4. `copy_file_range` as shared blocks, so a copy inside a volume costs what a fork does.
+5. Opens that need no answer under page sharing. Today each one is a round trip so that a first write can be turned back by name.
+
+In the store, each following from [the hardware assumed](design.md#hardware-assumed):
 
 1. Data writes outside the lock. A write leases free blocks under the lock, fills them without it, and records the operation under it.
 2. Direct, asynchronous device I/O on a raw block device: data in chunks of 128 KiB, the log padded to 4 KiB, and a commit submitted as one wave.

@@ -77,6 +77,43 @@ Every entry of the copy matched the ext4 copy in type, mode, owner, size, mtime,
 
 Run by hand here, not in CI, on a volume and then on a fork of it after sealing, with and without sharing: `git` clone, commit, `fsck` and `gc`; `cargo` building and testing a crate with its target directory on the volume; Python importing modules written after their directory was first listed; SQLite in WAL mode with 2,000-row transactions and an integrity check; a shared writable mapping; `flock` and `lockf`; and `tar` of `/usr/share/doc` out and back with every entry compared. All passed, and the sealed volume was unchanged afterwards.
 
+## Containers
+
+`snapshotter/workloads_test.go` runs the same work in containers on firnfs and on overlayfs, under one containerd 2.4.2 with runc on this VM, and CI runs it on every push and puts the table in the job's summary. Each cell is the range over three to five runs, most of them on an 8 or 12 GiB image file with every block written once.
+
+| Workload | firnfs, `/dev/fuse` | firnfs, io_uring | overlayfs on ext4 |
+| --- | --- | --- | --- |
+| Unpack `python:3.13-slim` | 3.1 to 3.7 s | 1.6 to 2.3 s | 0.9 to 1.7 s |
+| Unpack `postgres:17` | 6.0 to 7.4 s | 3.4 to 5.5 s | 2.1 to 3.3 s |
+| Create, start and remove a container | 82 to 111 ms | 93 to 102 ms | 94 to 135 ms |
+| Start Python with seven imports, cached | 89 to 117 ms | 92 to 128 ms | 71 to 111 ms |
+| `cp -a` of Python's standard library, then `sync` | 0.75 to 0.90 s | 0.45 to 0.66 s | 0.06 to 0.59 s |
+| `find / -xdev`, cached | 0.06 s | 0.04 s | 0.01 s |
+| Read every file under `/usr` | 0.46 to 0.52 s | 0.32 to 0.35 s | 0.07 to 0.11 s |
+| `rm -rf` of the copy | 0.11 to 0.13 s | 0.08 to 0.09 s | 0.14 to 0.21 s |
+| `initdb` | 0.86 to 1.07 s | 0.66 to 0.75 s | 0.47 to 0.69 s |
+| `pgbench -i -s 20`, which loads 2 million rows | 4.4 to 5.3 s | 3.5 to 3.8 s | 1.6 to 2.2 s |
+| `pgbench -c 4`, write transactions | 2,400 to 3,000 /s | 3,400 to 4,700 /s | 5,300 to 7,600 /s |
+| `pgbench -S -c 4`, read transactions | 14,600 to 20,900 /s | 29,300 to 33,100 /s | 40,000 to 83,700 /s |
+| Commit the loaded database as a layer | under 10 ms | under 10 ms | under 10 ms |
+| Start PostgreSQL in a container on that layer | 111 to 117 ms | 111 ms | 108 to 110 ms |
+| First update and checkpoint in that container | 71 to 112 ms | 71 to 73 ms | 250 to 800 ms |
+| `pgbench -c 4` in that container | 2,400 to 3,500 /s | 4,100 to 4,800 /s | 5,100 to 7,200 /s |
+
+Without page sharing the cached Python start took 94 to 101 ms on both transports. The other rows were within the noise of the shared ones.
+
+firnfs is ahead where a container first writes to a large file of its image, and level at starting containers. It is behind at everything that is many small requests: unpacking an image takes two to three times as long, and a database on the container's root commits about 60% as many transactions over io_uring and 45% over `/dev/fuse`.
+
+The test also records which requests each row sent (`firnfs stats`), and that is where the next steps come from:
+
+- Three faults showed up in the first run and are fixed. `statfs` counted free blocks by scanning the block bitmap, 7 ms on a 32 GiB image, and runc, containerd and the C library all call it. `fallocate` was refused, so the C library wrote a byte into every block instead, which doubled the writes of the database load. The snapshotter measured a layer by walking its whole tree at every commit. With the three fixed, unpacking `postgres:17` went from 10.1 s to 6.0 s over `/dev/fuse` and the load from 11.5 s to 4.8 s.
+- The transport decides most of the rest. The server spends 5 to 10 microseconds in a typical request and the round trip costs several times that. io_uring roughly halves the metadata-heavy rows, and the kernel offers it only when `/sys/module/fuse/parameters/enable_uring` is set.
+- Unpacking an image sends about 17 requests per file: containerd sets owner, mode and times in separate calls, and the kernel asks for the capability attribute again after each one. Our reading of the kernel is that a reply with attributes makes it forget that the file has none; that was not checked against this kernel's source.
+- A database commit is a write and an `fsync`, and after a write the kernel asks for the file's size again and then for its capability attribute. One run sent 85,000 requests for 30,000 transactions. PostgreSQL lets one backend flush at a time, so nothing is gained by serving `fsync` from more threads: 8 reader threads on `/dev/fuse` changed nothing here. An `fsync` takes the server about 100 microseconds, which is what two device writes cost at the 39 microseconds measured below.
+- With `--writeback-cache` over io_uring the same run did 5,240 write transactions and 50,000 read transactions per second, loaded in 2.6 s and unpacked `postgres:17` in 3.7 s: the kernel then keeps size and times and asks for neither. That option fails two of the mount tests today, see [limits.md](limits.md), so it is not the default.
+- With page sharing every open and close is a round trip, and so is every `ioctl` on a file, which Python sends for files it opens. A cached Python start sends 160 opens, 160 closes and 120 ioctls.
+- A cached directory listing still costs an `opendir` and a `releasedir`.
+
 ## Against overlayfs
 
 overlayfs on ext4 is what containers use today. One run each, on the same VM, firnfs over io_uring. For the layered rows, 20,000 files of 4 KiB sit in the bottom layer, and the caches are dropped first.

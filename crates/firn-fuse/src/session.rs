@@ -14,8 +14,6 @@ pub const MAX_IO: usize = 1 << 20;
 
 #[derive(Clone, Copy, Default)]
 pub struct Options {
-    /// kernel batches writes, owns times, sends them separately
-    pub writeback_cache: bool,
     /// fail if io_uring unavailable
     pub require_io_uring: bool,
 }
@@ -49,7 +47,25 @@ impl Kernel {
             .map_err(io::Error::from_raw_os_error)?;
         body.extend_from_slice(name);
         body.push(0);
-        match send(self.0, 0, NOTIFY_INVAL_ENTRY, &body) {
+        self.notify(NOTIFY_INVAL_ENTRY, &body)
+    }
+
+    /// kernel asks attributes again. pages stay
+    pub fn forget_attr(&self, ino: u64) -> io::Result<()> {
+        let head = NotifyInvalInodeOut {
+            ino,
+            off: -1,
+            len: 0,
+        };
+        let mut body = [0u8; size_of::<NotifyInvalInodeOut>()];
+        Out::new(&mut body)
+            .put(&head)
+            .map_err(io::Error::from_raw_os_error)?;
+        self.notify(NOTIFY_INVAL_INODE, &body)
+    }
+
+    fn notify(&self, code: i32, body: &[u8]) -> io::Result<()> {
+        match send(self.0, 0, code, body) {
             // nothing was cached
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
             done => done,
@@ -120,17 +136,22 @@ fn init(dev: RawFd, header: &InHeader, body: &[u8], options: Options) -> io::Res
         return Err(io::Error::other("kernel FUSE protocol is older than 7.36"));
     };
     let offered = asked.flags as u64 | (asked.flags2 as u64) << 32;
-    let mut wanted = ASYNC_READ
+    // writeback cache: kernel batches writes, owns file size and times.
+    // auto inval: a cached listing is checked against its directory's mtime
+    let wanted = ASYNC_READ
         | BIG_WRITES
+        | AUTO_INVAL_DATA
+        | WRITEBACK_CACHE
         | MAX_PAGES
         | CACHE_SYMLINKS
         | HANDLE_KILLPRIV_V2
         | INIT_EXT
         | OVER_IO_URING;
-    if options.writeback_cache {
-        wanted |= WRITEBACK_CACHE;
-    }
     let flags = offered & wanted;
+    if flags & WRITEBACK_CACHE == 0 || flags & AUTO_INVAL_DATA == 0 {
+        send(dev, header.unique, -libc::EPROTO, &[])?;
+        return Err(io::Error::other("the kernel offers no writeback cache"));
+    }
     if options.require_io_uring && flags & OVER_IO_URING == 0 {
         send(dev, header.unique, -libc::EPROTO, &[])?;
         return Err(io::Error::other(

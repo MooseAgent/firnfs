@@ -8,11 +8,13 @@ use firn_core::store::StoreError;
 use firn_core::tree::{Body, Xattrs};
 use firn_fuse::abi::ROOT_ID;
 use firn_fuse::abi::{
-    AttrOut, EntryOut, FallocateIn, GetxattrIn, InHeader, IoctlOut, OpenOut, SetattrIn, StatfsOut,
-    WriteOut, FATTR_CTIME, FATTR_GID, FATTR_KILL_SUIDGID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW,
-    FATTR_SIZE, FATTR_UID, FOPEN_CACHE_DIR, FOPEN_KEEP_CACHE, WRITE_KILL_SUIDGID,
+    Attr, AttrOut, EntryOut, FallocateIn, GetxattrIn, InHeader, IoctlOut, OpenOut, SetattrIn,
+    StatfsOut, WriteOut, FATTR_CTIME, FATTR_FH, FATTR_GID, FATTR_KILL_SUIDGID, FATTR_MODE,
+    FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE, WRITE_CACHE,
+    WRITE_KILL_SUIDGID,
 };
 use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -26,6 +28,9 @@ pub struct Mount {
     /// sent from own thread: kernel may block sender on
     /// the request that found the name stale
     stale: OnceLock<Mutex<Sender<(u64, Vec<u8>)>>>,
+    kernel: OnceLock<Kernel>,
+    /// last fork or drop: the top directory's mtime
+    listed: AtomicU64,
     tally: Tally,
 }
 
@@ -72,28 +77,37 @@ fn within(key: Key) -> Result<(Vol, Ino), Errno> {
     }
 }
 
-fn attr_of(state: &State, key: Key) -> Result<firn_fuse::abi::Attr, Errno> {
-    match key {
-        Key::Top => Ok(top_attr()),
-        Key::Node { vol, ino } => Ok(attr(ino, state.node(vol, ino).ok_or(libc::ESTALE)?)),
-    }
-}
-
-fn attr_out(state: &State, key: Key) -> Result<AttrOut, Errno> {
-    Ok(AttrOut {
-        attr_valid: TTL,
-        attr: attr_of(state, key)?,
-        ..Default::default()
-    })
-}
-
 impl Mount {
     pub fn new(engine: Arc<Engine>) -> Mount {
         Mount {
             engine,
             stale: OnceLock::new(),
+            kernel: OnceLock::new(),
+            listed: AtomicU64::new(now()),
             tally: Tally::default(),
         }
+    }
+
+    fn attr_of(&self, state: &State, key: Key) -> Result<Attr, Errno> {
+        match key {
+            Key::Top => Ok(top_attr(self.listed.load(Ordering::Relaxed))),
+            Key::Node { vol, ino } => Ok(attr(ino, state.node(vol, ino).ok_or(libc::ESTALE)?)),
+        }
+    }
+
+    fn attr_out(&self, state: &State, key: Key) -> Result<AttrOut, Errno> {
+        Ok(AttrOut {
+            attr_valid: TTL,
+            attr: self.attr_of(state, key)?,
+            ..Default::default()
+        })
+    }
+
+    /// volumes changed behind the kernel: its cached listing goes by this mtime
+    fn relisted(&self) {
+        self.listed.fetch_max(now(), Ordering::Relaxed);
+        self.listed.fetch_add(1, Ordering::Relaxed);
+        self.forget_attr(ROOT_ID);
     }
 
     fn key(&self, id: u64) -> Result<Key, Errno> {
@@ -102,7 +116,7 @@ impl Mount {
 
     /// holds one more lookup on `key`
     fn entry(&self, state: &State, key: Key, ttl: u64) -> Result<EntryOut, Errno> {
-        let attr = attr_of(state, key)?;
+        let attr = self.attr_of(state, key)?;
         Ok(EntryOut {
             nodeid: self.engine.handles().remember(key),
             entry_valid: ttl,
@@ -118,9 +132,7 @@ impl Mount {
                 let state = self.engine.view();
                 let vol = vol_named(name).ok_or(libc::ENOENT)?;
                 let key = self.engine.key(&state, vol, ROOT).ok_or(libc::ENOENT)?;
-                // volumes change behind the kernel: no entry TTL.
-                // container walks start below, do not pay
-                return self.entry(&state, key, 0);
+                return self.entry(&state, key, TTL);
             }
             Key::Node { vol, ino } => (vol, ino),
         };
@@ -173,6 +185,33 @@ impl Mount {
             // unmounted: nobody listens
             let _ = stale.send((dir, name.to_vec()));
         }
+    }
+
+    /// kernel asks attributes again. sent before the reply: caller's
+    /// next call already asks. takes no lock a request could hold
+    fn forget_attr(&self, id: u64) {
+        if let Some(kernel) = self.kernel.get() {
+            // failure: nothing cached
+            let _ = kernel.forget_attr(id);
+        }
+    }
+
+    /// kernel stamped a file after unlink, rename or link, and flushes
+    /// the stamp. file is a sealed owner's, reached by a fork's
+    /// name: the edit stamped the fork's copy. kernel also dropped a link
+    /// from the shared inode: it must ask again
+    fn echoed(&self, state: &State, id: u64, key: Key, set: &SetattrIn) -> bool {
+        let Key::Node { vol, ino } = key else {
+            return false;
+        };
+        let flushed = set.valid & !FATTR_FH == FATTR_MTIME | FATTR_CTIME;
+        let sealed = state.volume(vol).is_some_and(|volume| volume.sealed);
+        let kept = (state.node(vol, ino))
+            .is_some_and(|node| node.meta.mtime == nanos(set.mtime, set.mtimensec));
+        if flushed && sealed && kept {
+            self.forget_attr(id);
+        }
+        flushed && sealed && kept
     }
 
     /// file became fork's own: kernel holds old inode under its names.
@@ -343,6 +382,9 @@ impl Mount {
         let key = self.key(header.nodeid)?;
         let has = |bit| set.valid & bit != 0;
         let mut state = self.engine.lock();
+        if self.echoed(&state, header.nodeid, key, set) {
+            return self.attr_out(&state, key);
+        }
         self.changeable(&state, header, key)?;
         let (vol, ino) = within(key)?;
         let time = now();
@@ -363,7 +405,7 @@ impl Mount {
                 (true, false) => nanos(set.mtime, set.mtimensec),
                 (false, _) => old.mtime,
             },
-            // kernel sends ctime only under writeback cache
+            // files: kernel owns it
             ctime: match has(FATTR_CTIME) {
                 true => nanos(set.ctime, set.ctimensec),
                 false => time,
@@ -374,7 +416,7 @@ impl Mount {
             let set = Edit::SetMeta { ino, meta };
             state.edit(vol, set).map_err(errno)?;
         }
-        attr_out(&state, key)
+        self.attr_out(&state, key)
     }
 
     /// moves file end, reserves nothing.
@@ -554,7 +596,17 @@ impl Mount {
                 vec![]
             }
             control::DROP => {
-                self.engine.lock().discard(vol()?).map_err(errno)?;
+                let mut state = self.engine.lock();
+                state.discard(vol()?).map_err(errno)?;
+                // kernel trusts the name. a walk checks the root's
+                // attributes first: asked again, it finds the volume gone
+                let root = Key::Node {
+                    vol: vol()?,
+                    ino: ROOT,
+                };
+                if let Some(id) = self.engine.handles().id(root) {
+                    self.forget_attr(id);
+                }
                 vec![]
             }
             control::USAGE => {
@@ -572,6 +624,9 @@ impl Mount {
             // kernel still holds the name and all below
             self.forget_name(ROOT_ID, vol()?.to_string().as_bytes());
         }
+        if matches!(cmd, control::FORK | control::DROP) {
+            self.relisted();
+        }
         out.put(&IoctlOut::default())?;
         (answer.iter()).try_for_each(|word| out.bytes(&word.to_ne_bytes()))
     }
@@ -579,6 +634,7 @@ impl Mount {
 
 impl Serve for Mount {
     fn attach(&self, kernel: Kernel) {
+        let _ = self.kernel.set(kernel);
         let (stale, names) = channel::<(u64, Vec<u8>)>();
         if self.stale.set(Mutex::new(stale)).is_ok() {
             thread::spawn(move || {
@@ -607,7 +663,7 @@ impl Serve for Mount {
                 forgets(items).for_each(|one| self.engine.forget(one.nodeid, one.nlookup));
                 Ok(())
             }
-            Op::Getattr => out.put(&attr_out(&self.engine.view(), self.key(id)?)?),
+            Op::Getattr => out.put(&self.attr_out(&self.engine.view(), self.key(id)?)?),
             Op::Setattr(set) => out.put(&self.setattr(header, &set)?),
             Op::Readlink => {
                 let (vol, ino) = within(self.key(id)?)?;
@@ -663,7 +719,12 @@ impl Serve for Mount {
                 let (vol, ino) = within(self.key(id)?)?;
                 let mut state = self.engine.lock();
                 let fsetid = args.io_flags & WRITE_KILL_SUIDGID == 0;
-                (state.write(vol, ino, args.offset, data, now(), fsetid)).map_err(errno)?;
+                // from the page cache: kernel stamped, sends the stamp itself
+                let time = match args.io_flags & WRITE_CACHE {
+                    0 => now(),
+                    _ => state.node(vol, ino).ok_or(libc::ENOENT)?.meta.mtime,
+                };
+                (state.write(vol, ino, args.offset, data, time, fsetid)).map_err(errno)?;
                 out.put(&WriteOut {
                     size: data.len() as u32,
                     padding: 0,
@@ -687,17 +748,10 @@ impl Serve for Mount {
             }
             Op::Fsync | Op::Fsyncdir => self.engine.fsync().map_err(errno),
             Op::Fallocate(range) => self.fallocate(header, &range),
-            // volume dirs change only via kernel: listing cacheable.
-            // top changes behind it
-            Op::Opendir => out.put(&OpenOut {
-                open_flags: match self.key(id)? {
-                    Key::Top => 0,
-                    Key::Node { .. } => FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE,
-                },
-                ..Default::default()
-            }),
+            // ENOSYS: kernel stops sending both, caches every listing,
+            // and checks it against the directory's mtime
+            Op::Opendir | Op::Releasedir(_) => Err(libc::ENOSYS),
             Op::Readdir(args) => self.readdir(self.key(id)?, args.offset, args.size, out),
-            Op::Releasedir(_) => Ok(()),
             Op::Ioctl { cmd, data, .. } => self.control(header, cmd, data, out),
             Op::Create { args, name } => {
                 out.put(&self.create(

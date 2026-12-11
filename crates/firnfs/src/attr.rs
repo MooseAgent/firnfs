@@ -40,8 +40,8 @@ pub fn file_type(node: &Node) -> u32 {
 /// above any volume's inodes: no dir looks like its ancestor
 pub const TOP_INO: u64 = 1 << 63;
 
-/// owned by whoever runs the server
-pub fn top_attr() -> Attr {
+/// owned by whoever runs the server. `mtime`: last fork or drop
+pub fn top_attr(mtime: u64) -> Attr {
     // SAFETY: cannot fail
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     Attr {
@@ -50,9 +50,15 @@ pub fn top_attr() -> Attr {
         nlink: 1,
         uid,
         gid,
+        mtime: split(mtime).0,
+        mtimensec: split(mtime).1,
         blksize: BLOCK as u32,
         ..Default::default()
     }
+}
+
+fn split(time: u64) -> (u64, u32) {
+    (time / NANOS, (time % NANOS) as u32)
 }
 
 pub fn attr(ino: Ino, node: &Node) -> Attr {
@@ -64,7 +70,6 @@ pub fn attr(ino: Ino, node: &Node) -> Attr {
         mtime,
         ctime,
     } = node.meta;
-    let split = |time: u64| (time / NANOS, (time % NANOS) as u32);
     let ((secs, nsec), (csecs, cnsec)) = (split(mtime), split(ctime));
     let (size, nlink) = match &node.body {
         Body::File(file) => (file.len(), node.links.len() as u32),

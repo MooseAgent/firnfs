@@ -831,6 +831,9 @@ fn a_device_node_keeps_its_number() {
     check(&bench);
 }
 
+/// writeback cache: kernel stamps, on a coarse clock
+const TICK: Duration = Duration::from_millis(20);
+
 #[test]
 fn times_follow_changes() {
     let Some(mut bench) = Bench::new("times") else {
@@ -850,7 +853,7 @@ fn times_follow_changes() {
     // which of (mtime, ctime) moved
     let moved = |path: &Path, change: &dyn Fn()| {
         let before = times(path);
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(TICK);
         change();
         let after = times(path);
         (after.0 > before.0, after.1 > before.1)
@@ -883,7 +886,7 @@ fn times_follow_changes() {
         (true, true)
     );
     let before = times(&file);
-    std::thread::sleep(Duration::from_millis(2));
+    std::thread::sleep(TICK);
     fs::rename(&file, &other).unwrap();
     let after = times(&other);
     assert!(
@@ -1018,6 +1021,9 @@ fn a_listing_follows_its_directory() {
     assert_eq!(names(&dir.join("sub")), ["z"]);
 
     bench.seal(1);
+    for _ in 0..2 {
+        assert_eq!(names(&bench.top()), ["0", "1"]);
+    }
     let (one, two) = (bench.fork(1), bench.fork(1));
     let in_fork = |vol: u64| bench.vol(vol).join("d");
     assert_eq!(names(&in_fork(one)), ["c", "sub"]);
@@ -1030,6 +1036,42 @@ fn a_listing_follows_its_directory() {
     assert_eq!(names(&bench.top()), ["0", "1", "2", "3"]);
     bench.control("drop", two).unwrap();
     assert_eq!(names(&bench.top()), ["0", "1", "2"]);
+    assert!(
+        !bench.vol(two).exists(),
+        "a dropped volume's name still leads somewhere"
+    );
+    // kernel may still cache what was under the name
+    let reused = Command::new(env!("CARGO_BIN_EXE_firnfs"))
+        .args(["fork", bench.top().to_str().unwrap(), "1", &two.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        !reused.status.success(),
+        "a dropped volume's number came back"
+    );
+    assert!(served(&bench, "opendir") <= 1, "listings were opened");
+}
+
+/// kernel drops a link from the inode it saw unlinked: forks share that inode
+#[test]
+fn a_forks_unlink_leaves_other_link_counts() {
+    let Some(mut bench) = Bench::new("counts") else {
+        return;
+    };
+    bench.mount();
+    fs::write(bench.mnt().join("f"), "x").unwrap();
+    fs::hard_link(bench.mnt().join("f"), bench.mnt().join("g")).unwrap();
+    bench.seal(1);
+    let (one, two) = (bench.fork(1), bench.fork(1));
+    let links = |vol: u64, name: &str| fs::metadata(bench.vol(vol).join(name)).unwrap().nlink();
+    assert_eq!((links(1, "f"), links(one, "f"), links(two, "f")), (2, 2, 2));
+    fs::remove_file(bench.vol(one).join("g")).unwrap();
+    assert_eq!((links(1, "f"), links(one, "f"), links(two, "f")), (2, 1, 2));
+    fs::write(bench.vol(two).join("h"), "y").unwrap();
+    fs::rename(bench.vol(two).join("h"), bench.vol(two).join("g")).unwrap();
+    assert_eq!((links(1, "f"), links(one, "f"), links(two, "f")), (2, 1, 1));
+    let file = File::open(bench.vol(1).join("f")).unwrap();
+    file.sync_all().expect("the kernel's stamp was refused");
 }
 
 /// a listing in many replies, with the directory changing between them:

@@ -3,10 +3,11 @@
 
 use crate::handles::{Handles, Key};
 use firn_core::disk::FileDisk;
-use firn_core::model::{Edit, Ino, Link, Op, Vol, ROOT};
+use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, ROOT};
 use firn_core::store::{Store, StoreError};
 use firn_core::stored::StoredEdit;
 use firn_core::tree::{Body, File, Node, Volume};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::Duration;
@@ -35,6 +36,8 @@ pub struct State {
     store: Store<FileDisk>,
     next_ino: Ino,
     next_vol: Vol,
+    /// since mount: kernel may still cache what was under these names
+    dropped: BTreeSet<Vol>,
     /// log size after last checkpoint
     compact: u64,
 }
@@ -84,6 +87,7 @@ impl Engine {
             store,
             next_ino,
             next_vol,
+            dropped: BTreeSet::new(),
             compact: 0,
         };
         let open: Vec<Vol> = (state.store.vols().iter())
@@ -269,6 +273,9 @@ impl State {
 
     pub fn fork(&mut self, from: Vol, wanted: Option<Vol>) -> Result<Vol, StoreError> {
         let to = wanted.unwrap_or(self.next_vol);
+        if self.dropped.contains(&to) {
+            return Err(StoreError::Fs(Error::Exists));
+        }
         self.mutate(Op::Fork { from, to })?;
         self.next_vol = self.next_vol.max(to.saturating_add(1));
         Ok(to)
@@ -281,7 +288,9 @@ impl State {
     }
 
     pub fn discard(&mut self, vol: Vol) -> Result<(), StoreError> {
-        self.mutate(Op::Drop { vol })
+        self.mutate(Op::Drop { vol })?;
+        self.dropped.insert(vol);
+        Ok(())
     }
 
     /// changed since fork: nodes, blocks. time in the difference

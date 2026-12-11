@@ -48,8 +48,6 @@ probe  measures the device that holds <image> and prints values for
                     forked
 --relaxed           fsync returns at once; a crash may lose one commit
                     interval of acknowledged work, never its ordering
---writeback-cache   let the kernel batch small writes; faster for many
-                    small overwrites, slower for create, unlink and fsync
 --io-uring          fail unless requests travel over io_uring
 
 tuning, by what the device costs:
@@ -171,7 +169,6 @@ fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failur
         match *option {
             "--relaxed" => durability = Durability::Relaxed,
             "--unshared" => shared = false,
-            "--writeback-cache" => transport.writeback_cache = true,
             "--io-uring" => transport.require_io_uring = true,
             "--commit-ms" => {
                 let millis = options.next().and_then(|n| n.parse().ok()).ok_or(USAGE)?;

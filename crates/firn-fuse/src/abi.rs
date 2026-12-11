@@ -114,6 +114,7 @@ pub fn opcode_name(opcode: u32) -> Option<&'static str> {
 
 pub const ASYNC_READ: u64 = 1 << 0;
 pub const BIG_WRITES: u64 = 1 << 5;
+pub const AUTO_INVAL_DATA: u64 = 1 << 12;
 pub const WRITEBACK_CACHE: u64 = 1 << 16;
 pub const MAX_PAGES: u64 = 1 << 22;
 pub const CACHE_SYMLINKS: u64 = 1 << 23;
@@ -121,6 +122,7 @@ pub const HANDLE_KILLPRIV_V2: u64 = 1 << 28;
 pub const INIT_EXT: u64 = 1 << 30;
 pub const OVER_IO_URING: u64 = 1 << 41;
 
+pub const NOTIFY_INVAL_INODE: i32 = 2;
 pub const NOTIFY_INVAL_ENTRY: i32 = 3;
 
 pub const FATTR_MODE: u32 = 1 << 0;
@@ -128,10 +130,12 @@ pub const FATTR_UID: u32 = 1 << 1;
 pub const FATTR_GID: u32 = 1 << 2;
 pub const FATTR_SIZE: u32 = 1 << 3;
 pub const FATTR_MTIME: u32 = 1 << 5;
+pub const FATTR_FH: u32 = 1 << 6;
 pub const FATTR_MTIME_NOW: u32 = 1 << 8;
 pub const FATTR_CTIME: u32 = 1 << 10;
 pub const FATTR_KILL_SUIDGID: u32 = 1 << 11;
 
+pub const WRITE_CACHE: u32 = 1 << 0;
 pub const WRITE_KILL_SUIDGID: u32 = 1 << 2;
 
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
@@ -237,6 +241,12 @@ pod!(CreateIn (16) {
     mode: u32,
     umask: u32,
     open_flags: u32,
+});
+
+pod!(NotifyInvalInodeOut (24) {
+    ino: u64,
+    off: i64,
+    len: i64,
 });
 
 pod!(NotifyInvalEntryOut (16) {

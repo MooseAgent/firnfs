@@ -4,14 +4,15 @@ use crate::attr::{attr, errno, file_type, nanos, now, top_attr, PERM_MASK, SPECI
 use crate::control;
 use crate::engine::{link, Engine, State};
 use crate::handles::Key;
+use crate::tally::Tally;
 use firn_core::model::{Edit, Error, Ino, Meta, Vol, BLOCK, NAME_MAX, ROOT, XATTR_MAX};
 use firn_core::store::StoreError;
 use firn_core::tree::{Body, Xattrs};
 use firn_fuse::abi::ROOT_ID;
 use firn_fuse::abi::{
-    AttrOut, EntryOut, GetxattrIn, InHeader, IoctlOut, OpenOut, SetattrIn, StatfsOut, WriteOut,
-    FATTR_CTIME, FATTR_GID, FATTR_KILL_SUIDGID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW,
-    FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE, WRITE_KILL_SUIDGID,
+    AttrOut, EntryOut, FallocateIn, GetxattrIn, InHeader, IoctlOut, OpenOut, SetattrIn, StatfsOut,
+    WriteOut, FATTR_CTIME, FATTR_GID, FATTR_KILL_SUIDGID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW,
+    FATTR_SIZE, FATTR_UID, FOPEN_CACHE_DIR, FOPEN_KEEP_CACHE, WRITE_KILL_SUIDGID,
 };
 use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 /// Seconds the kernel may cache an entry or its attributes. Inside a
 /// volume this process is the only writer, so any length is safe.
@@ -40,6 +42,7 @@ pub struct Mount {
     /// from a thread of its own: the kernel may make the sender wait for
     /// the very request that found the name stale.
     stale: OnceLock<Mutex<Sender<(u64, Vec<u8>)>>>,
+    tally: Tally,
 }
 
 /// The longest list of attribute names the kernel takes.
@@ -113,6 +116,7 @@ impl Mount {
             listings: Mutex::default(),
             next_handle: AtomicU64::new(1),
             stale: OnceLock::new(),
+            tally: Tally::default(),
         }
     }
 
@@ -414,6 +418,26 @@ impl Mount {
         attr_out(&state, key)
     }
 
+    /// Makes sure a file reaches to the end of a range. Nothing is set
+    /// aside for it: blocks are found when they are written, as for any
+    /// write. The request does not say whether its caller may keep set-id
+    /// bits, so it is taken for one who may not.
+    fn fallocate(&self, header: &InHeader, range: &FallocateIn) -> Result<(), Errno> {
+        let end = (range.offset.checked_add(range.length)).ok_or(libc::EFBIG)?;
+        let key = self.key(header.nodeid)?;
+        let mut state = self.engine.lock();
+        self.changeable(&state, header, key)?;
+        let (vol, ino) = within(key)?;
+        let Body::File(file) = &state.node(vol, ino).ok_or(libc::ENOENT)?.body else {
+            return Err(libc::EISDIR);
+        };
+        match range.mode as i32 {
+            0 if end > file.len() => state.truncate(vol, ino, end, now(), false).map_err(errno),
+            0 | libc::FALLOC_FL_KEEP_SIZE => Ok(()),
+            _ => Err(libc::EOPNOTSUPP),
+        }
+    }
+
     /// The extended attributes of the node `id` names. The directory of
     /// volumes has none.
     fn xattrs<'a>(&self, state: &'a State, id: u64) -> Result<Option<&'a Xattrs>, Errno> {
@@ -554,8 +578,9 @@ impl Mount {
         }
     }
 
-    /// Fork, seal or drop, asked of the top directory by whoever runs the
-    /// filesystem or by root. Durable when it returns, as `fsync` is.
+    /// A request of `control`, asked of the top directory by whoever runs
+    /// the filesystem or by root. A change is durable when it returns, as
+    /// `fsync` is.
     fn control(
         &self,
         header: &InHeader,
@@ -570,33 +595,39 @@ impl Mount {
         if header.uid != 0 && header.uid != unsafe { libc::geteuid() } {
             return Err(libc::EPERM);
         }
-        let vol = word(data, 0)?;
-        let made = {
-            let mut state = self.engine.lock();
-            match cmd {
-                control::FORK => {
-                    let wanted = Some(word(data, 1)?).filter(|wanted| *wanted != 0);
-                    Some(state.fork(vol, wanted).map_err(errno)?)
-                }
-                control::SEAL => state.seal(vol).map(|()| None).map_err(errno)?,
-                control::DROP => state.discard(vol).map(|()| None).map_err(errno)?,
-                _ => return Err(libc::ENOTTY),
+        let vol = || word(data, 0);
+        let answer: Vec<u64> = match cmd {
+            control::FORK => {
+                let wanted = Some(word(data, 1)?).filter(|wanted| *wanted != 0);
+                let made = self.engine.lock().fork(vol()?, wanted).map_err(errno)?;
+                vec![vol()?, made]
             }
+            control::SEAL => {
+                self.engine.lock().seal(vol()?).map_err(errno)?;
+                vec![]
+            }
+            control::DROP => {
+                self.engine.lock().discard(vol()?).map_err(errno)?;
+                vec![]
+            }
+            control::USAGE => {
+                let used = self.engine.view().usage(vol()?);
+                let (nodes, blocks) = used.ok_or(libc::ENOENT)?;
+                vec![nodes, blocks * BLOCK]
+            }
+            control::STATS => self.tally.counts().as_flattened().to_vec(),
+            _ => return Err(libc::ENOTTY),
         };
-        self.engine.fsync().map_err(errno)?;
+        if matches!(cmd, control::FORK | control::SEAL | control::DROP) {
+            self.engine.fsync().map_err(errno)?;
+        }
         if cmd == control::DROP {
             // The kernel still has the volume's name and all it looked up
             // below it. Nothing behind them answers any more.
-            self.forget_name(ROOT_ID, vol.to_string().as_bytes());
+            self.forget_name(ROOT_ID, vol()?.to_string().as_bytes());
         }
         out.put(&IoctlOut::default())?;
-        match made {
-            Some(made) => {
-                out.bytes(&vol.to_ne_bytes())?;
-                out.bytes(&made.to_ne_bytes())
-            }
-            None => Ok(()),
-        }
+        (answer.iter()).try_for_each(|word| out.bytes(&word.to_ne_bytes()))
     }
 }
 
@@ -611,6 +642,10 @@ impl Serve for Mount {
                 }
             });
         }
+    }
+
+    fn served(&self, opcode: u32, took: Duration) {
+        self.tally.add(opcode, took);
     }
 
     fn serve(&self, header: &InHeader, op: Op<'_>, out: &mut Out<'_>) -> Result<(), Errno> {
@@ -658,10 +693,10 @@ impl Serve for Mount {
                 name,
                 newname,
             } => self.rename(id, name, args.newdir, newname, args.flags),
+            Op::Link { target, name } => out.put(&self.link(header, target, name)?),
             // Without sharing no open needs an answer. The kernel stops
             // sending open and release once open is refused this way, and
             // keeps its page cache across opens.
-            Op::Link { target, name } => out.put(&self.link(header, target, name)?),
             Op::Open(_) if !self.engine.shared() => Err(libc::ENOSYS),
             Op::Open(args) => {
                 let reads = args.flags as i32 & libc::O_ACCMODE == libc::O_RDONLY;
@@ -707,11 +742,21 @@ impl Serve for Mount {
                 sized(out, size, &names.copied().collect::<Vec<u8>>())
             }
             Op::Fsync | Op::Fsyncdir => self.engine.fsync().map_err(errno),
+            Op::Fallocate(range) => self.fallocate(header, &range),
             Op::Opendir => {
+                let key = self.key(id)?;
                 let fh = self.next_handle.fetch_add(1, Ordering::Relaxed);
-                self.listings().insert(fh, self.list(self.key(id)?)?);
+                self.listings().insert(fh, self.list(key)?);
+                // A directory in a volume changes only through requests
+                // for it, which the kernel knows of, so it may keep the
+                // listing. Volumes come and go without it knowing.
+                let open_flags = match key {
+                    Key::Top => 0,
+                    Key::Node { .. } => FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE,
+                };
                 out.put(&OpenOut {
                     fh,
+                    open_flags,
                     ..Default::default()
                 })
             }

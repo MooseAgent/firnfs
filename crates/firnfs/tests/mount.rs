@@ -5,7 +5,7 @@
 //! Skipped where FUSE is unavailable.
 
 use std::ffi::CString;
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -948,4 +948,155 @@ fn times_follow_changes() {
     bench.mount();
     assert_eq!((times(&dir), times(&file)), (kept_dir, kept));
     assert_eq!((times(&forked_dir), times(&forked)), now);
+}
+
+/// What `firnfs stats` counts for one kind of request.
+fn served(bench: &Bench, kind: &str) -> u64 {
+    let stats = Command::new(env!("CARGO_BIN_EXE_firnfs"))
+        .arg("stats")
+        .arg(bench.top())
+        .output()
+        .unwrap();
+    assert!(stats.status.success());
+    let table = String::from_utf8(stats.stdout).unwrap();
+    let line = table.lines().find(|line| line.starts_with(kind));
+    line.map_or(0, |line| {
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    })
+}
+
+#[test]
+fn fallocate_moves_the_end_of_a_file() {
+    let Some(mut bench) = Bench::new("fallocate") else {
+        return;
+    };
+    bench.mount();
+    let path = bench.mnt().join("f");
+    fs::write(&path, "abc").unwrap();
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    let fallocate = |mode, offset, len| {
+        // SAFETY: the descriptor is open.
+        match unsafe { libc::fallocate(file.as_raw_fd(), mode, offset, len) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error().raw_os_error().unwrap()),
+        }
+    };
+    let len = || fs::metadata(&path).unwrap().len();
+
+    // Room past the end that keeps the size changes nothing to see.
+    assert_eq!(fallocate(libc::FALLOC_FL_KEEP_SIZE, 0, 1 << 20), Ok(()));
+    assert_eq!(len(), 3);
+    // The C library asks this way before a program fills a file. Refused,
+    // it would write a byte into every block instead.
+    let writes = served(&bench, "write");
+    // SAFETY: the descriptor is open.
+    assert_eq!(
+        unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, 1 << 20) },
+        0
+    );
+    assert_eq!(served(&bench, "write"), writes);
+    assert_eq!(len(), 1 << 20);
+    let mut expected = vec![0u8; 1 << 20];
+    expected[..3].copy_from_slice(b"abc");
+    assert_eq!(fs::read(&path).unwrap(), expected);
+    // A range inside the file is there already.
+    assert_eq!(fallocate(0, 4096, 4096), Ok(()));
+    assert_eq!(len(), 1 << 20);
+    let punch = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+    assert_eq!(fallocate(punch, 0, 4096), Err(libc::EOPNOTSUPP));
+    assert_eq!(fs::read(&path).unwrap(), expected);
+}
+
+/// The kernel keeps a directory's listing. Every change to the directory
+/// has to show in the next one.
+#[test]
+fn a_listing_follows_its_directory() {
+    let Some(mut bench) = Bench::new("listing") else {
+        return;
+    };
+    bench.mount();
+    let names = |dir: &Path| {
+        let mut names: Vec<String> = (fs::read_dir(dir).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let dir = bench.mnt().join("d");
+    fs::create_dir(&dir).unwrap();
+    for name in ["a", "b"] {
+        fs::write(dir.join(name), name).unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(names(&dir), ["a", "b"]);
+    }
+    let listed = served(&bench, "readdir");
+    assert_eq!(names(&dir), ["a", "b"]);
+    assert_eq!(
+        served(&bench, "readdir"),
+        listed,
+        "the listing was asked for again"
+    );
+
+    fs::write(dir.join("c"), "c").unwrap();
+    assert_eq!(names(&dir), ["a", "b", "c"]);
+    fs::rename(dir.join("a"), dir.join("z")).unwrap();
+    assert_eq!(names(&dir), ["b", "c", "z"]);
+    fs::remove_file(dir.join("b")).unwrap();
+    assert_eq!(names(&dir), ["c", "z"]);
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::rename(dir.join("z"), dir.join("sub/z")).unwrap();
+    assert_eq!(names(&dir), ["c", "sub"]);
+    assert_eq!(names(&dir.join("sub")), ["z"]);
+
+    // A fork lists what it was forked with and then only its own changes,
+    // and the volumes listed beside it come and go.
+    bench.seal(1);
+    let (one, two) = (bench.fork(1), bench.fork(1));
+    let in_fork = |vol: u64| bench.vol(vol).join("d");
+    assert_eq!(names(&in_fork(one)), ["c", "sub"]);
+    assert_eq!(names(&in_fork(two)), ["c", "sub"]);
+    fs::write(in_fork(one).join("mine"), "1").unwrap();
+    fs::remove_file(in_fork(two).join("c")).unwrap();
+    assert_eq!(names(&in_fork(one)), ["c", "mine", "sub"]);
+    assert_eq!(names(&in_fork(two)), ["sub"]);
+    assert_eq!(names(&dir), ["c", "sub"]);
+    assert_eq!(names(&bench.top()), ["0", "1", "2", "3"]);
+    bench.control("drop", two).unwrap();
+    assert_eq!(names(&bench.top()), ["0", "1", "2"]);
+}
+
+#[test]
+fn usage_is_what_a_volume_changed() {
+    let Some(mut bench) = Bench::new("usage") else {
+        return;
+    };
+    bench.mount();
+    let usage = |vol: u64| bench.control("usage", vol).unwrap();
+    fs::create_dir(bench.mnt().join("d")).unwrap();
+    fs::write(bench.mnt().join("d/big"), vec![1u8; 1 << 20]).unwrap();
+    fs::write(bench.mnt().join("small"), "x").unwrap();
+    // The root, a directory and two files, in 256 blocks and one.
+    assert_eq!(usage(1), format!("4 {}", 257 * 4096));
+    bench.seal(1);
+    let fork = bench.fork(1);
+    assert_eq!(usage(fork), "0 0");
+
+    // Three blocks of a file that came with the fork.
+    let big = OpenOptions::new()
+        .write(true)
+        .open(bench.vol(fork).join("d/big"))
+        .unwrap();
+    for block in [0, 7, 200] {
+        big.write_all_at(&[2u8; 4096], block * 4096).unwrap();
+    }
+    assert_eq!(usage(fork), format!("1 {}", 3 * 4096));
+    // A new file, and the directory that now names it.
+    fs::write(bench.vol(fork).join("d/new"), vec![3u8; 5000]).unwrap();
+    assert_eq!(usage(fork), format!("3 {}", 5 * 4096));
+    // A removed file takes nothing, and its directory has changed.
+    fs::remove_file(bench.vol(fork).join("small")).unwrap();
+    assert_eq!(usage(fork), format!("4 {}", 5 * 4096));
+    assert_eq!(usage(1), format!("4 {}", 257 * 4096));
+    assert!(bench.control("usage", 9).is_err());
 }

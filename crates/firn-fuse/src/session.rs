@@ -5,6 +5,8 @@ use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Largest read or write the kernel sends in one request.
 pub const MAX_IO: usize = 1 << 20;
@@ -27,6 +29,10 @@ pub trait Serve: Send + Sync + 'static {
     /// Called once, before the first request, with the way to tell the
     /// kernel of changes it did not ask for.
     fn attach(&self, _kernel: Kernel) {}
+
+    /// Called after each request, known to this crate or not, with how
+    /// long its handler took.
+    fn served(&self, _opcode: u32, _took: Duration) {}
 }
 
 /// The kernel's end of the connection, for what the server has to say
@@ -69,16 +75,21 @@ pub(crate) fn answer<S: Serve>(
     let Some(op) = decode(header.opcode, fixed, rest) else {
         return Some((-libc::EIO, 0));
     };
-    if matches!(op, Op::Other) {
-        return (header.opcode != INTERRUPT).then_some((-libc::ENOSYS, 0));
-    }
-    let wants_reply = op.wants_reply();
-    let mut out = Out::new(reply);
-    let done = server.serve(header, op, &mut out);
-    wants_reply.then(|| match done {
-        Ok(()) => (0, out.len()),
-        Err(errno) => (-errno, 0),
-    })
+    let start = Instant::now();
+    let answered = match op {
+        Op::Other => (header.opcode != INTERRUPT).then_some((-libc::ENOSYS, 0)),
+        op => {
+            let wants_reply = op.wants_reply();
+            let mut out = Out::new(reply);
+            let done = server.serve(header, op, &mut out);
+            wants_reply.then(|| match done {
+                Ok(()) => (0, out.len()),
+                Err(errno) => (-errno, 0),
+            })
+        }
+    };
+    server.served(header.opcode, start.elapsed());
+    answered
 }
 
 fn send(dev: RawFd, unique: u64, error: i32, body: &[u8]) -> io::Result<()> {
@@ -155,36 +166,75 @@ fn init(dev: RawFd, header: &InHeader, body: &[u8], options: Options) -> io::Res
     Ok(flags & OVER_IO_URING != 0)
 }
 
+/// Threads that read requests from `/dev/fuse`. More than there are
+/// processors, because a request such as `fsync` waits for the device, and
+/// those that wait together are made durable together.
+const READERS: usize = 8;
+
+/// Reads one request, into `request`. `None` once the filesystem is
+/// unmounted.
+fn receive(dev: RawFd, request: &mut [u8]) -> io::Result<Option<usize>> {
+    loop {
+        // SAFETY: the buffer is live and as long as stated.
+        let got = unsafe { libc::read(dev, request.as_mut_ptr().cast(), request.len()) };
+        if got >= 0 {
+            return Ok(Some(got as usize));
+        }
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENOENT | libc::EINTR | libc::EAGAIN) => continue,
+            Some(libc::ENODEV) => return Ok(None),
+            _ => return Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+fn header(request: &[u8]) -> io::Result<(InHeader, &[u8])> {
+    let header = read::<InHeader>(request)
+        .ok_or_else(|| io::Error::other("short request from the kernel"))?;
+    Ok((header, &request[size_of::<InHeader>()..]))
+}
+
+fn buffer() -> Vec<u8> {
+    vec![0u8; size_of::<InHeader>() + size_of::<ReadIn>() + MAX_IO]
+}
+
+/// Answers requests from `/dev/fuse` until the filesystem is unmounted.
+fn read_and_answer<S: Serve>(dev: RawFd, server: &S) -> io::Result<()> {
+    let (mut request, mut reply) = (buffer(), vec![0u8; MAX_IO]);
+    while let Some(got) = receive(dev, &mut request)? {
+        let (header, body) = header(&request[..got])?;
+        let (fixed, rest) = body.split_at(fixed_len(header.opcode).min(body.len()));
+        if let Some((error, len)) = answer(server, &header, fixed, rest, &mut reply) {
+            send(dev, header.unique, error, &reply[..len])?;
+        }
+    }
+    Ok(())
+}
+
 /// Serves requests until the filesystem is unmounted.
 pub fn serve<S: Serve>(dev: OwnedFd, server: Arc<S>, options: Options) -> io::Result<()> {
     let dev = dev.as_raw_fd();
     server.attach(Kernel(dev));
-    let mut request = vec![0u8; size_of::<InHeader>() + size_of::<ReadIn>() + MAX_IO];
-    let mut reply = vec![0u8; MAX_IO];
-    loop {
-        // SAFETY: the buffer is live and as long as stated.
-        let got = unsafe { libc::read(dev, request.as_mut_ptr().cast(), request.len()) };
-        if got < 0 {
-            match io::Error::last_os_error().raw_os_error() {
-                Some(libc::ENOENT | libc::EINTR | libc::EAGAIN) => continue,
-                Some(libc::ENODEV) => return Ok(()),
-                _ => return Err(io::Error::last_os_error()),
-            }
-        }
-        let request = &request[..got as usize];
-        let Some(header) = read::<InHeader>(request) else {
-            return Err(io::Error::other("short request from the kernel"));
-        };
-        let body = &request[size_of::<InHeader>()..];
-        if header.opcode == INIT {
-            if init(dev, &header, body, options)? {
-                uring::spawn(dev, &server, options.require_io_uring);
-            }
-            continue;
-        }
-        let (fixed, rest) = body.split_at(fixed_len(header.opcode).min(body.len()));
-        if let Some((error, len)) = answer(&*server, &header, fixed, rest, &mut reply) {
-            send(dev, header.unique, error, &reply[..len])?;
-        }
+    // The kernel says nothing else until `INIT` is answered.
+    let mut request = buffer();
+    let Some(got) = receive(dev, &mut request)? else {
+        return Ok(());
+    };
+    let (first, body) = header(&request[..got])?;
+    if first.opcode != INIT {
+        return Err(io::Error::other("the kernel did not start with INIT"));
     }
+    if init(dev, &first, body, options)? {
+        uring::spawn(dev, &server, options.require_io_uring);
+    }
+    drop(request);
+    // What does not travel over io_uring still comes here.
+    thread::scope(|readers| {
+        let readers: Vec<_> = (0..READERS)
+            .map(|_| readers.spawn(|| read_and_answer(dev, &*server)))
+            .collect();
+        (readers.into_iter())
+            .map(|reader| reader.join().expect("reader panicked"))
+            .collect()
+    })
 }

@@ -7,7 +7,7 @@ use firn_core::disk::FileDisk;
 use firn_core::model::{Edit, Ino, Link, Op, Vol, ROOT};
 use firn_core::store::{Store, StoreError};
 use firn_core::stored::StoredEdit;
-use firn_core::tree::{Body, Node, Volume};
+use firn_core::tree::{Body, File, Node, Volume};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::Duration;
@@ -307,6 +307,26 @@ impl State {
 
     pub fn discard(&mut self, vol: Vol) -> Result<(), StoreError> {
         self.mutate(Op::Drop { vol })
+    }
+
+    /// What `vol` holds that the volume it was forked from does not: how
+    /// many nodes it made or changed, and how many blocks of theirs it
+    /// wrote. Takes time in what the two differ by.
+    pub fn usage(&self, vol: Vol) -> Option<(u64, u64)> {
+        let volume = self.volume(vol)?;
+        let parent = self.volume(volume.parent)?;
+        let (mut nodes, mut blocks) = (0, 0);
+        for (_, was, now) in parent.fs.nodes().diff(volume.fs.nodes()) {
+            let Some(now) = now else { continue };
+            nodes += 1;
+            if let Body::File(file) = &now.body {
+                blocks += match was.map(|was| &was.body) {
+                    Some(Body::File(was)) => file.changed(was).count(),
+                    _ => file.changed(&File::new()).count(),
+                } as u64;
+            }
+        }
+        Some((nodes, blocks))
     }
 
     /// A checkpoint that finds no room changes nothing and is not an error:

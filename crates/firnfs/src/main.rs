@@ -4,6 +4,7 @@ mod engine;
 mod fuse;
 mod handles;
 mod probe;
+mod tally;
 
 use engine::{Durability, Engine, Tuning};
 use firn_core::disk::FileDisk;
@@ -20,6 +21,8 @@ usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
        firnfs fork <mountpoint> <volume> [<new volume>]
        firnfs seal <mountpoint> <volume>
        firnfs drop <mountpoint> <volume>
+       firnfs usage <mountpoint> <volume>
+       firnfs stats <mountpoint>
        firnfs probe <image>
 
 mkfs   creates <image> holding volume 1, empty, and writes every byte
@@ -32,6 +35,10 @@ fork   makes a new volume that starts as a copy of <volume>, which
        for a number, which must be free and above <volume>
 seal   makes <volume> read-only for good
 drop   removes <volume>; its forks have to go first
+usage  prints how many files and directories <volume> made or changed
+       since it was forked, and the bytes it wrote for them
+stats  prints how many requests of each kind the mount has served and
+       how long the server took over them
 probe  measures the device that holds <image> and prints values for
        the tuning options; it writes a scratch file beside the image
        and removes it
@@ -79,6 +86,12 @@ fn main() -> ExitCode {
         ["drop", mountpoint, vol] => {
             volume(vol).and_then(|vol| Ok(control::drop(Path::new(mountpoint), vol)?))
         }
+        ["usage", mountpoint, vol] => volume(vol).and_then(|vol| {
+            let (nodes, bytes) = control::usage(Path::new(mountpoint), vol)?;
+            println!("{nodes} {bytes}");
+            Ok(())
+        }),
+        ["stats", mountpoint] => stats(Path::new(mountpoint)),
         _ => Err(USAGE.into()),
     };
     match done {
@@ -112,6 +125,11 @@ fn volume(text: &str) -> Result<Vol, Failure> {
 fn fork(mountpoint: &Path, from: &str, wanted: Option<&str>) -> Result<(), Failure> {
     let wanted = wanted.map(volume).transpose()?;
     println!("{}", control::fork(mountpoint, volume(from)?, wanted)?);
+    Ok(())
+}
+
+fn stats(mountpoint: &Path) -> Result<(), Failure> {
+    print!("{}", tally::table(&control::stats(mountpoint)?));
     Ok(())
 }
 

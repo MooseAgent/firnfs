@@ -58,7 +58,63 @@ pub const CREATE: u32 = 35;
 pub const INTERRUPT: u32 = 36;
 pub const IOCTL: u32 = 39;
 pub const BATCH_FORGET: u32 = 42;
+pub const FALLOCATE: u32 = 43;
 pub const RENAME2: u32 = 45;
+
+/// What the kernel calls `opcode`, for the ones a filesystem on a disk
+/// may be sent. Those without a constant above are answered `ENOSYS`.
+pub fn opcode_name(opcode: u32) -> Option<&'static str> {
+    Some(match opcode {
+        LOOKUP => "lookup",
+        FORGET => "forget",
+        GETATTR => "getattr",
+        SETATTR => "setattr",
+        READLINK => "readlink",
+        SYMLINK => "symlink",
+        MKNOD => "mknod",
+        MKDIR => "mkdir",
+        UNLINK => "unlink",
+        RMDIR => "rmdir",
+        RENAME => "rename",
+        LINK => "link",
+        OPEN => "open",
+        READ => "read",
+        WRITE => "write",
+        STATFS => "statfs",
+        RELEASE => "release",
+        FSYNC => "fsync",
+        SETXATTR => "setxattr",
+        GETXATTR => "getxattr",
+        LISTXATTR => "listxattr",
+        REMOVEXATTR => "removexattr",
+        25 => "flush",
+        INIT => "init",
+        OPENDIR => "opendir",
+        READDIR => "readdir",
+        RELEASEDIR => "releasedir",
+        FSYNCDIR => "fsyncdir",
+        31 => "getlk",
+        32 => "setlk",
+        33 => "setlkw",
+        34 => "access",
+        CREATE => "create",
+        INTERRUPT => "interrupt",
+        37 => "bmap",
+        38 => "destroy",
+        IOCTL => "ioctl",
+        40 => "poll",
+        BATCH_FORGET => "batch_forget",
+        FALLOCATE => "fallocate",
+        44 => "readdirplus",
+        RENAME2 => "rename2",
+        46 => "lseek",
+        47 => "copy_file_range",
+        50 => "syncfs",
+        51 => "tmpfile",
+        52 => "statx",
+        _ => return None,
+    })
+}
 
 pub const ASYNC_READ: u64 = 1 << 0;
 pub const BIG_WRITES: u64 = 1 << 5;
@@ -83,6 +139,7 @@ pub const FATTR_KILL_SUIDGID: u32 = 1 << 11;
 pub const WRITE_KILL_SUIDGID: u32 = 1 << 2;
 
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
+pub const FOPEN_CACHE_DIR: u32 = 1 << 3;
 
 pod!(InHeader (40) {
     len: u32,
@@ -207,6 +264,14 @@ pod!(LinkIn (8) {
 pod!(OpenIn (8) {
     flags: u32,
     open_flags: u32,
+});
+
+pod!(FallocateIn (32) {
+    fh: u64,
+    offset: u64,
+    length: u64,
+    mode: u32,
+    padding: u32,
 });
 
 pod!(IoctlIn (32) {

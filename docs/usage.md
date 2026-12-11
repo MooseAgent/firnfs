@@ -1,9 +1,11 @@
 # Usage
 
+How to build firnfs, make and mount a filesystem, work with volumes, run containers on it, and tune a mount.
+
 ## Build
 
-```
-cargo build --release
+```console
+$ cargo build --release
 ```
 
 The binary is `target/release/firnfs`. Running it needs `fusermount3` on `PATH`. Checking the proofs is separate and optional: see [proof.md](proof.md).
@@ -23,21 +25,26 @@ The binary is `target/release/firnfs`. Running it needs `fusermount3` on `PATH`.
 
 ## Volumes
 
-```
-firnfs mkfs disk.img 1G
-firnfs mount disk.img /mnt/firn
-ls /mnt/firn            # 0  1
-fusermount3 -u /mnt/firn
+```console
+$ firnfs mkfs disk.img 1G
+$ firnfs mount disk.img /mnt/firn &
+$ ls /mnt/firn
+0  1
+$ fusermount3 -u /mnt/firn
 ```
 
 `mount` runs in the foreground. It needs `fusermount3` on `PATH`. The mount point is the directory of volumes, each named by its number. `mkfs` makes volume 1, empty and owned by whoever ran it, so `/mnt/firn/1` is where files go on a filesystem that is never forked.
 
+```console
+$ firnfs seal /mnt/firn 1
+$ firnfs fork /mnt/firn 1
+2
+$ firnfs fork /mnt/firn 0
+3
+$ firnfs drop /mnt/firn 2
 ```
-firnfs seal /mnt/firn 1          # volume 1 is read-only from here on
-firnfs fork /mnt/firn 1          # prints the new volume's number, say 2
-firnfs fork /mnt/firn 0          # a new empty volume
-firnfs drop /mnt/firn 2
-```
+
+`seal` makes volume 1 read-only for good. A fork of volume 0, which is always empty, is a new empty volume.
 
 These are ioctls on the mount point, open to whoever mounted the filesystem and to root, and durable when they return. A rename from one volume to another fails with `EXDEV`.
 

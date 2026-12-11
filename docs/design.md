@@ -14,15 +14,54 @@ Volume 0 is sealed and empty, so forking it makes an empty volume. All volumes s
 
 ## On-disk format
 
-A device has two small head slots and a body. The body has three regions:
+A device is two head slots, an operation log in two halves, and data blocks. The trees themselves are not stored: memory holds them, and a mount rebuilds them from the log. All integers are little-endian.
 
 ```
-log half 0 | log half 1 | data blocks (4096 bytes each)
+0          4096       8192
++----------+----------+--------------+--------------+----------------------+
+| head 0   | head 1   | log half 0   | log half 1   | data blocks          |
+| 4096 B   | 4096 B   |              |              | 4096 B each          |
++----------+----------+--------------+--------------+----------------------+
 ```
 
-So the format is two head slots, an operation log, and data blocks. The trees themselves are not stored: memory holds them, and a mount rebuilds them from the log.
+Each log half is 1/64 of the device, at least 1 MiB and at most a quarter. Only one half is in use at a time; a checkpoint writes the other and switches.
 
-A head names the live log half, the log's length, the BLAKE3 digest of the log, and the digest of the data its batch wrote. It also records the size of the device the filesystem was made for, since the layout follows from it, and a set of feature flags, none defined yet. A mount refuses a device of another size and a filesystem with a flag it does not know.
+A head is 152 bytes at the start of its slot. Each slot has a block to itself, so writing one cannot tear the other.
+
+```
+offset  bytes  field
+     0      8  magic   "firnfs", NUL, format version (7)
+     8      8  seq     larger is newer
+    16      8  half    log half in use
+    24      8  len     committed bytes of the log
+    32      8  safe    log below this was durable before this head
+    40      8  size    device size at mkfs
+    48      8  flags   features a reader must know (none yet)
+    56     32  log     BLAKE3 of the committed log
+    88     32  data    BLAKE3 of the data this head's batch wrote
+   120     32  seal    BLAKE3 of bytes 0 to 120
+```
+
+A torn head fails its seal and is not a head. A mount refuses a device whose size differs from `size`, since the layout follows from it, and a filesystem with a flag it does not know.
+
+The log is a sequence of records, one per operation. A record is 73 fixed bytes and two byte strings:
+
+```
+offset  bytes  field
+     0      1  tag     which operation
+     1      8  vol     volume acted on, or made by a fork
+     9      8  a       a number the tag gives meaning to, such as an inode
+    17      8  b       another, such as an offset
+    25      8  mode and device number
+    33      8  owner and group
+    41      8  mtime
+    49      8  ctime
+    57      8  length of s
+    65      8  length of t
+    73         s, then t: byte strings, such as names
+```
+
+A write's record holds where its data is, never the data.
 
 ## How a write becomes durable
 

@@ -2,9 +2,9 @@
 
 `firn-core` is written in Rust with [Verus](https://github.com/verus-lang/verus). A Verus function carries its contract next to its body: what it requires and what it ensures. Verus checks at build time that the body meets the contract for every input, using the Z3 solver. A contract that does not hold is a build error.
 
-```
+```console
 $ cargo verus verify -p firn-core
-verification results:: 435 verified, 0 errors
+verification results:: 429 verified, 0 errors
 ```
 
 The crate contains no `assume` and no `admit`. What it does take on trust is listed under [Assumptions](#assumptions).

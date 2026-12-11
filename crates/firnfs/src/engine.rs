@@ -38,8 +38,8 @@ pub struct State {
     next_vol: Vol,
     /// since mount: kernel may still cache what was under these names
     dropped: BTreeSet<Vol>,
-    /// log size after last checkpoint
-    compact: u64,
+    /// log size when a checkpoint last found no room
+    stuck: u64,
 }
 
 /// device-dependent. `firnfs probe` measures.
@@ -88,7 +88,7 @@ impl Engine {
             next_ino,
             next_vol,
             dropped: BTreeSet::new(),
-            compact: 0,
+            stuck: 0,
         };
         let open: Vec<Vol> = (state.store.vols().iter())
             .filter(|(_, volume)| !volume.sealed)
@@ -97,7 +97,11 @@ impl Engine {
         for vol in open {
             state.reap_orphans(vol)?;
         }
-        state.checkpoint()?;
+        // log replays as it is: a mount pays only when the log is due
+        if state.due() {
+            state.checkpoint()?;
+        }
+        release_freed();
         let engine = Arc::new(Engine {
             state: RwLock::new(state),
             handles: Mutex::default(),
@@ -185,7 +189,7 @@ impl Engine {
             }
         }
         let mut state = self.lock();
-        if state.store.committed() > 2 * state.compact + SMALL_LOG {
+        if state.due() {
             state.checkpoint()?;
         }
         Ok(())
@@ -311,13 +315,19 @@ impl State {
         Some((nodes, blocks))
     }
 
+    /// log doubled since it was last compact
+    fn due(&self) -> bool {
+        let compact = self.store.compacted().max(self.stuck);
+        self.store.committed() > 2 * compact + SMALL_LOG
+    }
+
     /// no room: not an error, log stays
     fn checkpoint(&mut self) -> Result<(), StoreError> {
         match self.store.checkpoint() {
-            Ok(()) | Err(StoreError::NoSpace) => {}
+            Ok(()) => {}
+            Err(StoreError::NoSpace) => self.stuck = self.store.committed(),
             Err(e) => return Err(e),
         }
-        self.compact = self.store.committed();
         release_freed();
         self.store.commit()
     }

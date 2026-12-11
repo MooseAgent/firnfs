@@ -73,7 +73,11 @@ pub enum Op<'a> {
     Fsync,
     Fallocate(FallocateIn),
     Opendir,
-    Readdir(ReadIn),
+    /// `plus`: every entry with what a lookup would answer
+    Readdir {
+        args: ReadIn,
+        plus: bool,
+    },
     Releasedir(ReleaseIn),
     Fsyncdir,
     /// restricted ioctl. reply carries up to `out_size`
@@ -116,7 +120,7 @@ pub fn fixed_len(opcode: u32) -> usize {
         MKDIR => size_of::<MkdirIn>(),
         RENAME => size_of::<RenameIn>(),
         RENAME2 => size_of::<Rename2In>(),
-        READ | WRITE | READDIR => size_of::<ReadIn>(),
+        READ | WRITE | READDIR | READDIRPLUS => size_of::<ReadIn>(),
         SETXATTR | GETXATTR | LISTXATTR => size_of::<GetxattrIn>(),
         LINK => size_of::<LinkIn>(),
         OPEN | OPENDIR => size_of::<OpenIn>(),
@@ -220,7 +224,10 @@ pub fn decode<'a>(opcode: u32, fixed: &[u8], rest: &'a [u8]) -> Option<Op<'a>> {
         FSYNC => Op::Fsync,
         FALLOCATE => Op::Fallocate(read(fixed)?),
         OPENDIR => Op::Opendir,
-        READDIR => Op::Readdir(read(fixed)?),
+        READDIR | READDIRPLUS => Op::Readdir {
+            args: read(fixed)?,
+            plus: opcode == READDIRPLUS,
+        },
         RELEASEDIR => Op::Releasedir(read(fixed)?),
         FSYNCDIR => Op::Fsyncdir,
         IOCTL => {
@@ -279,9 +286,17 @@ impl<'a> Out<'a> {
         self.len = self.len.min(len);
     }
 
-    /// false: would pass `limit`. `off`: where a later readdir resumes
-    pub fn dirent(&mut self, limit: usize, ino: u64, off: u64, kind: u32, name: &[u8]) -> bool {
-        let padded = (size_of::<Dirent>() + name.len()).next_multiple_of(8);
+    /// false: would pass `limit`. `off`: where a later readdir resumes.
+    /// `plus`: readdirplus entry. node id 0 there: no lookup counted
+    pub fn dirent(
+        &mut self,
+        limit: usize,
+        plus: Option<&EntryOut>,
+        (ino, off, kind): (u64, u64, u32),
+        name: &[u8],
+    ) -> bool {
+        let fixed = size_of::<Dirent>() + plus.map_or(0, |_| size_of::<EntryOut>());
+        let padded = (fixed + name.len()).next_multiple_of(8);
         if self.len + padded > limit.min(self.buf.len()) {
             return false;
         }
@@ -292,6 +307,7 @@ impl<'a> Out<'a> {
             namelen: name.len() as u32,
             kind,
         };
+        let _ = plus.map_or(Ok(()), |entry| self.put(entry));
         let _ = self.put(&header).and_then(|()| self.bytes(name));
         self.buf[self.len..start + padded].fill(0);
         self.len = start + padded;
@@ -350,11 +366,22 @@ mod tests {
     fn dirents_are_padded_and_stop_at_the_limit() {
         let mut buf = [0xff; 64];
         let mut out = Out::new(&mut buf);
-        assert!(out.dirent(64, 5, 1, 4, b"a"));
+        assert!(out.dirent(64, None, (5, 1, 4), b"a"));
         assert_eq!(out.len(), 32);
-        assert!(!out.dirent(63, 6, 2, 8, b"b"));
-        assert!(out.dirent(64, 6, 2, 8, b"b"));
-        assert!(!out.dirent(1 << 20, 7, 3, 8, b"c"));
+        assert!(!out.dirent(63, None, (6, 2, 8), b"b"));
+        assert!(out.dirent(64, None, (6, 2, 8), b"b"));
+        assert!(!out.dirent(1 << 20, None, (7, 3, 8), b"c"));
         assert_eq!(buf[24..32], *b"a\0\0\0\0\0\0\0");
+
+        let mut buf = [0xff; 320];
+        let mut out = Out::new(&mut buf);
+        let entry = EntryOut {
+            nodeid: 9,
+            ..Default::default()
+        };
+        assert!(out.dirent(320, Some(&entry), (5, 1, 4), b"a"));
+        assert_eq!(out.len(), 160);
+        assert_eq!(buf[..8], 9u64.to_ne_bytes());
+        assert_eq!(buf[128..136], 5u64.to_ne_bytes());
     }
 }

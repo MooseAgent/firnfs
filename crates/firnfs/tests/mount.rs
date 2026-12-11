@@ -1052,6 +1052,38 @@ fn a_listing_follows_its_directory() {
     assert!(served(&bench, "opendir") <= 1, "listings were opened");
 }
 
+/// a walk that looks at every entry asks per listing, not per entry
+#[test]
+fn a_cold_walk_does_not_look_up_each_name() {
+    let Some(mut bench) = Bench::new("walk") else {
+        return;
+    };
+    bench.mount();
+    let dir = bench.mnt().join("d");
+    fs::create_dir(&dir).unwrap();
+    for n in 0..500 {
+        fs::write(dir.join(format!("f{n}")), "x").unwrap();
+    }
+    fs::hard_link(dir.join("f0"), dir.join("again")).unwrap();
+    bench.unmount();
+    bench.mount();
+    let before = served(&bench, "lookup");
+    let sizes: u64 = (fs::read_dir(&dir).unwrap())
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum();
+    assert_eq!(sizes, 501);
+    assert!(
+        served(&bench, "lookup") - before < 20,
+        "names were looked up one by one"
+    );
+    // what the listing handed out is held and let go like a lookup's
+    for n in 0..500 {
+        fs::remove_file(dir.join(format!("f{n}"))).unwrap();
+    }
+    assert_eq!(fs::read(dir.join("again")).unwrap(), b"x");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}
+
 /// kernel drops a link from the inode it saw unlinked: forks share that inode
 #[test]
 fn a_forks_unlink_leaves_other_link_counts() {
@@ -1063,13 +1095,23 @@ fn a_forks_unlink_leaves_other_link_counts() {
     fs::hard_link(bench.mnt().join("f"), bench.mnt().join("g")).unwrap();
     bench.seal(1);
     let (one, two) = (bench.fork(1), bench.fork(1));
-    let links = |vol: u64, name: &str| fs::metadata(bench.vol(vol).join(name)).unwrap().nlink();
-    assert_eq!((links(1, "f"), links(one, "f"), links(two, "f")), (2, 2, 2));
+    let links = |vol: u64| fs::metadata(bench.vol(vol).join("f")).unwrap().nlink();
+    // fork's other name follows a moment later
+    let settles = |vol: u64| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while links(vol) != 1 {
+            assert!(Instant::now() < deadline, "volume {vol} kept the old count");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert_eq!((links(1), links(one), links(two)), (2, 2, 2));
     fs::remove_file(bench.vol(one).join("g")).unwrap();
-    assert_eq!((links(1, "f"), links(one, "f"), links(two, "f")), (2, 1, 2));
+    assert_eq!((links(1), links(two)), (2, 2));
+    settles(one);
     fs::write(bench.vol(two).join("h"), "y").unwrap();
     fs::rename(bench.vol(two).join("h"), bench.vol(two).join("g")).unwrap();
-    assert_eq!((links(1, "f"), links(one, "f"), links(two, "f")), (2, 1, 1));
+    assert_eq!((links(1), links(one)), (2, 1));
+    settles(two);
     let file = File::open(bench.vol(1).join("f")).unwrap();
     file.sync_all().expect("the kernel's stamp was refused");
 }

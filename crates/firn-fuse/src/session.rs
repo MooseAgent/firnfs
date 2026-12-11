@@ -137,10 +137,13 @@ fn init(dev: RawFd, header: &InHeader, body: &[u8], options: Options) -> io::Res
     };
     let offered = asked.flags as u64 | (asked.flags2 as u64) << 32;
     // writeback cache: kernel batches writes, owns file size and times.
-    // auto inval: a cached listing is checked against its directory's mtime
+    // auto inval: a cached listing is checked against its directory's mtime.
+    // readdirplus auto: kernel asks for attributes when lookups followed
     let wanted = ASYNC_READ
         | BIG_WRITES
         | AUTO_INVAL_DATA
+        | DO_READDIRPLUS
+        | READDIRPLUS_AUTO
         | WRITEBACK_CACHE
         | MAX_PAGES
         | CACHE_SYMLINKS

@@ -56,6 +56,7 @@ pub const INTERRUPT: u32 = 36;
 pub const IOCTL: u32 = 39;
 pub const BATCH_FORGET: u32 = 42;
 pub const FALLOCATE: u32 = 43;
+pub const READDIRPLUS: u32 = 44;
 pub const RENAME2: u32 = 45;
 
 /// no constant above: answered ENOSYS
@@ -101,7 +102,7 @@ pub fn opcode_name(opcode: u32) -> Option<&'static str> {
         40 => "poll",
         BATCH_FORGET => "batch_forget",
         FALLOCATE => "fallocate",
-        44 => "readdirplus",
+        READDIRPLUS => "readdirplus",
         RENAME2 => "rename2",
         46 => "lseek",
         47 => "copy_file_range",
@@ -115,6 +116,8 @@ pub fn opcode_name(opcode: u32) -> Option<&'static str> {
 pub const ASYNC_READ: u64 = 1 << 0;
 pub const BIG_WRITES: u64 = 1 << 5;
 pub const AUTO_INVAL_DATA: u64 = 1 << 12;
+pub const DO_READDIRPLUS: u64 = 1 << 13;
+pub const READDIRPLUS_AUTO: u64 = 1 << 14;
 pub const WRITEBACK_CACHE: u64 = 1 << 16;
 pub const MAX_PAGES: u64 = 1 << 22;
 pub const CACHE_SYMLINKS: u64 = 1 << 23;

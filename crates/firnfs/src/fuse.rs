@@ -8,9 +8,9 @@ use firn_core::store::StoreError;
 use firn_core::tree::{Body, Xattrs};
 use firn_fuse::abi::ROOT_ID;
 use firn_fuse::abi::{
-    Attr, AttrOut, EntryOut, FallocateIn, GetxattrIn, InHeader, IoctlOut, OpenOut, SetattrIn,
-    StatfsOut, WriteOut, FATTR_CTIME, FATTR_FH, FATTR_GID, FATTR_KILL_SUIDGID, FATTR_MODE,
-    FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE, WRITE_CACHE,
+    Attr, AttrOut, EntryOut, FallocateIn, GetxattrIn, InHeader, IoctlOut, OpenOut, ReadIn,
+    SetattrIn, StatfsOut, WriteOut, FATTR_CTIME, FATTR_FH, FATTR_GID, FATTR_KILL_SUIDGID,
+    FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE, WRITE_CACHE,
     WRITE_KILL_SUIDGID,
 };
 use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
@@ -491,11 +491,13 @@ impl Mount {
 
     /// stateless: `offset` says where to resume, stable under changes.
     /// 0: `.`, 1: `..`, then places in rising order, each resumed at place + 3.
-    /// entries of one place share an offset: all go in one reply
-    fn readdir(&self, key: Key, offset: u64, size: u32, out: &mut Out<'_>) -> Result<(), Errno> {
+    /// entries of one place share an offset: all go in one reply.
+    /// `plus`: each entry holds one more lookup, as `entry`
+    fn readdir(&self, key: Key, args: &ReadIn, plus: bool, out: &mut Out<'_>) -> Result<(), Errno> {
         let state = self.engine.view();
-        let limit = size as usize;
+        let (offset, limit) = (args.offset, args.size as usize);
         let dir = libc::S_IFDIR >> 12;
+        let unnamed = plus.then(EntryOut::default);
         let (own, parent) = match key {
             Key::Top => (TOP_INO, TOP_INO),
             Key::Node { vol, ino } => {
@@ -507,19 +509,19 @@ impl Mount {
                 }
             }
         };
-        if offset == 0 && !out.dirent(limit, own, 1, dir, b".") {
+        if offset == 0 && !out.dirent(limit, unnamed.as_ref(), (own, 1, dir), b".") {
             return Ok(());
         }
-        if offset <= 1 && !out.dirent(limit, parent, 2, dir, b"..") {
+        if offset <= 1 && !out.dirent(limit, unnamed.as_ref(), (parent, 2, dir), b"..") {
             return Ok(());
         }
         let from = offset.saturating_sub(2);
-        // (place, inode, type, name)
-        let entries: Box<dyn Iterator<Item = (u64, Ino, u32, Vec<u8>)> + '_> = match key {
+        // (place, volume, inode, type, name)
+        let entries: Box<dyn Iterator<Item = (u64, Vol, Ino, u32, Vec<u8>)> + '_> = match key {
             Key::Top => Box::new(
                 (state.store().vols().iter())
                     .filter(move |(vol, _)| *vol >= from)
-                    .map(move |(vol, _)| (vol, ROOT, dir, vol.to_string().into_bytes())),
+                    .map(move |(vol, _)| (vol, vol, ROOT, dir, vol.to_string().into_bytes())),
             ),
             Key::Node { vol, ino } => {
                 let Some(Body::Dir(names)) = state.node(vol, ino).map(|node| &node.body) else {
@@ -528,16 +530,34 @@ impl Mount {
                 let state = &state;
                 Box::new(names.from(from).filter_map(move |(hash, name, ino)| {
                     let kind = file_type(state.node(vol, ino)?) >> 12;
-                    Some((hash, ino, kind, name.to_vec()))
+                    Some((hash, vol, ino, kind, name.to_vec()))
                 }))
             }
         };
         let (mut place, mut start) = (None, out.len());
-        for (at, ino, kind, name) in entries {
+        // node ids given at this place
+        let mut given = Vec::new();
+        for (at, vol, ino, kind, name) in entries {
             if place != Some(at) {
                 (place, start) = (Some(at), out.len());
+                given.clear();
             }
-            if !out.dirent(limit, ino, at.saturating_add(3), kind, &name) {
+            let entry = (self.engine.key(&state, vol, ino))
+                .filter(|_| plus)
+                .and_then(|key| self.entry(&state, key, TTL).ok());
+            given.extend(entry.map(|entry| entry.nodeid));
+            let entry = entry.or(unnamed);
+            if !out.dirent(
+                limit,
+                entry.as_ref(),
+                (ino, at.saturating_add(3), kind),
+                &name,
+            ) {
+                // kernel counts a lookup for what the reply holds, no more
+                let mut handles = self.engine.handles();
+                for id in &given {
+                    handles.forget(*id, 1);
+                }
                 // names that share a place and fill a whole reply: the hash is broken
                 if start == 0 {
                     return Err(libc::EIO);
@@ -751,7 +771,7 @@ impl Serve for Mount {
             // ENOSYS: kernel stops sending both, caches every listing,
             // and checks it against the directory's mtime
             Op::Opendir | Op::Releasedir(_) => Err(libc::ENOSYS),
-            Op::Readdir(args) => self.readdir(self.key(id)?, args.offset, args.size, out),
+            Op::Readdir { args, plus } => self.readdir(self.key(id)?, &args, plus, out),
             Op::Ioctl { cmd, data, .. } => self.control(header, cmd, data, out),
             Op::Create { args, name } => {
                 out.put(&self.create(

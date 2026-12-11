@@ -390,7 +390,12 @@ impl Mount {
         let time = now();
         if has(FATTR_SIZE) {
             let fsetid = !has(FATTR_KILL_SUIDGID);
-            (state.truncate(vol, ino, set.size, time, fsetid)).map_err(errno)?;
+            // kernel's stamp when it sends one: nothing left to set after
+            let stamp = match has(FATTR_CTIME) {
+                true => nanos(set.ctime, set.ctimensec),
+                false => time,
+            };
+            (state.truncate(vol, ino, set.size, stamp, fsetid)).map_err(errno)?;
         }
         let old = state.node(vol, ino).ok_or(libc::ENOENT)?.meta;
         let meta = Meta {
@@ -412,7 +417,7 @@ impl Mount {
             },
             ..old
         };
-        if has(FATTR_MODE | FATTR_UID | FATTR_GID | FATTR_MTIME | FATTR_CTIME) {
+        if has(FATTR_MODE | FATTR_UID | FATTR_GID | FATTR_MTIME | FATTR_CTIME) && meta != old {
             let set = Edit::SetMeta { ino, meta };
             state.edit(vol, set).map_err(errno)?;
         }

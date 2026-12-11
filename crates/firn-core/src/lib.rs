@@ -1,5 +1,5 @@
 //! verified core. `model` is the spec.
-//! unproved: `disk` model, planner, blake3, Arc helpers
+//! unproved: `disk` model, planner, blake3, name hash, Arc helpers
 
 use vstd::prelude::*;
 

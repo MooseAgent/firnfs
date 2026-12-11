@@ -1032,6 +1032,49 @@ fn a_listing_follows_its_directory() {
     assert_eq!(names(&bench.top()), ["0", "1", "2"]);
 }
 
+/// a listing in many replies, with the directory changing between them:
+/// what stays is listed once, and removing while listing empties it
+#[test]
+fn a_long_listing_survives_changes() {
+    let Some(mut bench) = Bench::new("paging") else {
+        return;
+    };
+    bench.mount();
+    let dir = bench.mnt().join("d");
+    fs::create_dir(&dir).unwrap();
+    let name = |n: usize| format!("file-with-a-longer-name-{n:05}");
+    for n in 0..3000 {
+        fs::write(dir.join(name(n)), "").unwrap();
+    }
+    let mut seen = Vec::new();
+    for (step, entry) in fs::read_dir(&dir).unwrap().enumerate() {
+        let entry = entry.unwrap().file_name().into_string().unwrap();
+        if entry.starts_with("file") {
+            seen.push(entry);
+        }
+        // every third step a name comes, and one of the first hundred goes
+        if step % 3 == 0 {
+            fs::write(dir.join(format!("new-{step}")), "").unwrap();
+            let _ = fs::remove_file(dir.join(name(step % 100)));
+        }
+    }
+    seen.sort();
+    seen.dedup_by(|a, b| a == b);
+    let stayed: Vec<String> = (100..3000).map(name).collect();
+    let kept: Vec<String> = (seen.iter().filter(|name| stayed.contains(name)).cloned()).collect();
+    assert_eq!(kept, stayed);
+    assert_eq!(
+        seen.len(),
+        seen.iter().collect::<std::collections::HashSet<_>>().len()
+    );
+
+    for entry in fs::read_dir(&dir).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    fs::remove_dir(&dir).unwrap();
+}
+
 #[test]
 fn usage_is_what_a_volume_changed() {
     let Some(mut bench) = Bench::new("usage") else {

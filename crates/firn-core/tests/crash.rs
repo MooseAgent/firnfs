@@ -208,7 +208,8 @@ fn dump(store: &Store<SimDisk>) -> Dump {
                 Body::File(_) => Ok(store.read(vol, ino, 0, usize::MAX).expect("read")),
                 Body::Dir(names) => {
                     let mut listed: Vec<_> = names
-                        .iter()
+                        .from(0)
+                        .map(|(_, name, ino)| (name, ino))
                         .map(|(name, ino)| (name.to_vec(), ino))
                         .collect();
                     listed.sort();

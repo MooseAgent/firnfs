@@ -1,6 +1,6 @@
 #[cfg(verus_keep_ghost)]
 use crate::digest::digest;
-use crate::digest::{mix_more, START};
+use crate::digest::hash;
 use crate::model::Ino;
 use std::collections::BTreeMap;
 use vstd::prelude::*;
@@ -105,7 +105,7 @@ impl Names {
                 None
             },
     {
-        let bucket = self.buckets.get(&mix_more(START, name))?;
+        let bucket = self.buckets.get(&hash(name))?;
         match find(bucket, name) {
             Some(i) => Some(bucket[i].ino),
             None => None,
@@ -122,7 +122,7 @@ impl Names {
         let ghost key = name@;
         let ghost before = self.buckets@;
         let ghost map = self.map@.insert(key, ino);
-        let h = mix_more(START, name.as_slice());
+        let h = hash(name.as_slice());
         let mut bucket = match self.buckets.remove(&h) {
             Some(bucket) => bucket,
             None => Vec::new(),
@@ -179,7 +179,7 @@ impl Names {
     {
         let ghost key = name@;
         let ghost before = self.buckets@;
-        let h = mix_more(START, name);
+        let h = hash(name);
         let Some(mut bucket) = self.buckets.remove(&h) else {
             assert(self.map@.remove(key) =~= self.map@);
             assert(self.buckets@ =~= before);
@@ -260,11 +260,11 @@ impl Names {
 
 } // verus!
 impl Names {
-    pub fn iter(&self) -> impl Iterator<Item = (&[u8], Ino)> {
-        self.buckets
-            .values()
-            .flatten()
-            .map(|entry| (entry.name.as_slice(), entry.ino))
+    /// hash order, from hash `from` on. a hash is a stable place to resume
+    pub fn from(&self, from: u64) -> impl Iterator<Item = (u64, &[u8], Ino)> {
+        (self.buckets.range(from..)).flat_map(|(hash, bucket)| {
+            (bucket.iter()).map(move |entry| (*hash, entry.name.as_slice(), entry.ino))
+        })
     }
 }
 

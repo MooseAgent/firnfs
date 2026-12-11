@@ -13,8 +13,6 @@ use firn_fuse::abi::{
     FATTR_SIZE, FATTR_UID, FOPEN_CACHE_DIR, FOPEN_KEEP_CACHE, WRITE_KILL_SUIDGID,
 };
 use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -23,17 +21,8 @@ use std::time::Duration;
 /// sole writer inside a volume: any TTL is safe
 const TTL: u64 = 3600;
 
-struct Listed {
-    ino: Ino,
-    file_type: u32,
-    name: Vec<u8>,
-}
-
 pub struct Mount {
     engine: Arc<Engine>,
-    /// snapshot per handle: stable paging under changes
-    listings: Mutex<HashMap<u64, Arc<[Listed]>>>,
-    next_handle: AtomicU64,
     /// sent from own thread: kernel may block sender on
     /// the request that found the name stale
     stale: OnceLock<Mutex<Sender<(u64, Vec<u8>)>>>,
@@ -102,17 +91,9 @@ impl Mount {
     pub fn new(engine: Arc<Engine>) -> Mount {
         Mount {
             engine,
-            listings: Mutex::default(),
-            next_handle: AtomicU64::new(1),
             stale: OnceLock::new(),
             tally: Tally::default(),
         }
-    }
-
-    fn listings(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<[Listed]>>> {
-        self.listings
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn key(&self, id: u64) -> Result<Key, Errno> {
@@ -466,67 +447,60 @@ impl Mount {
         state.edit(vol, set).map_err(errno)
     }
 
-    fn list(&self, key: Key) -> Result<Arc<[Listed]>, Errno> {
+    /// stateless: `offset` says where to resume, stable under changes.
+    /// 0: `.`, 1: `..`, then places in rising order, each resumed at place + 3.
+    /// entries of one place share an offset: all go in one reply
+    fn readdir(&self, key: Key, offset: u64, size: u32, out: &mut Out<'_>) -> Result<(), Errno> {
         let state = self.engine.view();
-        let dir = |ino, name: &[u8]| Listed {
-            ino,
-            file_type: libc::S_IFDIR,
-            name: name.to_vec(),
-        };
-        let (vol, ino) = match key {
-            Key::Top => {
-                let dots = [dir(TOP_INO, b"."), dir(TOP_INO, b"..")];
-                let vols = (state.store().vols().iter())
-                    .map(|(vol, _)| dir(ROOT, vol.to_string().as_bytes()));
-                return Ok(dots.into_iter().chain(vols).collect());
+        let limit = size as usize;
+        let dir = libc::S_IFDIR >> 12;
+        let (own, parent) = match key {
+            Key::Top => (TOP_INO, TOP_INO),
+            Key::Node { vol, ino } => {
+                let node = state.node(vol, ino).ok_or(libc::ENOENT)?;
+                match (node.links.first(), ino) {
+                    (Some(link), _) => (ino, link.dir),
+                    (None, ROOT) => (ino, TOP_INO),
+                    (None, _) => (ino, ino),
+                }
             }
-            Key::Node { vol, ino } => (vol, ino),
         };
-        let node = state.node(vol, ino).ok_or(libc::ENOENT)?;
-        let Body::Dir(names) = &node.body else {
-            return Err(libc::ENOTDIR);
+        if offset == 0 && !out.dirent(limit, own, 1, dir, b".") {
+            return Ok(());
+        }
+        if offset <= 1 && !out.dirent(limit, parent, 2, dir, b"..") {
+            return Ok(());
+        }
+        let from = offset.saturating_sub(2);
+        // (place, inode, type, name)
+        let entries: Box<dyn Iterator<Item = (u64, Ino, u32, Vec<u8>)> + '_> = match key {
+            Key::Top => Box::new(
+                (state.store().vols().iter())
+                    .filter(move |(vol, _)| *vol >= from)
+                    .map(move |(vol, _)| (vol, ROOT, dir, vol.to_string().into_bytes())),
+            ),
+            Key::Node { vol, ino } => {
+                let Some(Body::Dir(names)) = state.node(vol, ino).map(|node| &node.body) else {
+                    return Err(libc::ENOTDIR);
+                };
+                let state = &state;
+                Box::new(names.from(from).filter_map(move |(hash, name, ino)| {
+                    let kind = file_type(state.node(vol, ino)?) >> 12;
+                    Some((hash, ino, kind, name.to_vec()))
+                }))
+            }
         };
-        let parent = match node.links.first() {
-            Some(link) => link.dir,
-            None if ino == ROOT => TOP_INO,
-            None => ino,
-        };
-        let dots = [dir(ino, b"."), dir(parent, b"..")];
-        let listed = names.iter().filter_map(|(name, ino)| {
-            Some(Listed {
-                ino,
-                file_type: file_type(state.node(vol, ino)?),
-                name: name.to_vec(),
-            })
-        });
-        Ok(dots.into_iter().chain(listed).collect())
-    }
-
-    fn readdir(
-        &self,
-        key: Key,
-        handle: u64,
-        offset: u64,
-        size: u32,
-        out: &mut Out<'_>,
-    ) -> Result<(), Errno> {
-        // offset 0 is rewind: list afresh
-        let listing = if offset == 0 {
-            let listing = self.list(key)?;
-            self.listings().insert(handle, listing.clone());
-            listing
-        } else {
-            self.listings().get(&handle).cloned().ok_or(libc::EBADF)?
-        };
-        for (index, listed) in listing.iter().enumerate().skip(offset as usize) {
-            let kind = listed.file_type >> 12;
-            if !out.dirent(
-                size as usize,
-                listed.ino,
-                index as u64 + 1,
-                kind,
-                &listed.name,
-            ) {
+        let (mut place, mut start) = (None, out.len());
+        for (at, ino, kind, name) in entries {
+            if place != Some(at) {
+                (place, start) = (Some(at), out.len());
+            }
+            if !out.dirent(limit, ino, at.saturating_add(3), kind, &name) {
+                // names that share a place and fill a whole reply: the hash is broken
+                if start == 0 {
+                    return Err(libc::EIO);
+                }
+                out.rewind(start);
                 break;
             }
         }
@@ -713,27 +687,17 @@ impl Serve for Mount {
             }
             Op::Fsync | Op::Fsyncdir => self.engine.fsync().map_err(errno),
             Op::Fallocate(range) => self.fallocate(header, &range),
-            Op::Opendir => {
-                let key = self.key(id)?;
-                let fh = self.next_handle.fetch_add(1, Ordering::Relaxed);
-                self.listings().insert(fh, self.list(key)?);
-                // volume dirs change only via kernel: listing cacheable.
-                // top changes behind it
-                let open_flags = match key {
+            // volume dirs change only via kernel: listing cacheable.
+            // top changes behind it
+            Op::Opendir => out.put(&OpenOut {
+                open_flags: match self.key(id)? {
                     Key::Top => 0,
                     Key::Node { .. } => FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE,
-                };
-                out.put(&OpenOut {
-                    fh,
-                    open_flags,
-                    ..Default::default()
-                })
-            }
-            Op::Readdir(args) => self.readdir(self.key(id)?, args.fh, args.offset, args.size, out),
-            Op::Releasedir(args) => {
-                self.listings().remove(&args.fh);
-                Ok(())
-            }
+                },
+                ..Default::default()
+            }),
+            Op::Readdir(args) => self.readdir(self.key(id)?, args.offset, args.size, out),
+            Op::Releasedir(_) => Ok(()),
             Op::Ioctl { cmd, data, .. } => self.control(header, cmd, data, out),
             Op::Create { args, name } => {
                 out.put(&self.create(

@@ -274,6 +274,11 @@ impl<'a> Out<'a> {
         })
     }
 
+    /// forgets what was written past `len`
+    pub fn rewind(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+
     /// false: would pass `limit`. `off`: where a later readdir resumes
     pub fn dirent(&mut self, limit: usize, ino: u64, off: u64, kind: u32, name: &[u8]) -> bool {
         let padded = (size_of::<Dirent>() + name.len()).next_multiple_of(8);

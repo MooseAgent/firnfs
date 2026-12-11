@@ -516,52 +516,107 @@ impl File {
         {
             let k = (at / BLOCK) as usize;
             let r = at % BLOCK;
-            let stop = if end - at < BLOCK - r {
-                end
-            } else {
-                at - r + BLOCK
-            };
-            let stored = if k < self.blocks.len() && r < self.blocks.get(k).len {
-                let block = self.blocks.get(k);
-                let have = if stop - at < block.len - r {
-                    stop - at
+            let ghost before = out@;
+            if k < self.blocks.len() && r < self.blocks.get(k).len {
+                // one device read for blocks that follow each other there
+                let first = self.blocks.get(k);
+                let mut run = if end - at < first.len - r {
+                    end - at
                 } else {
-                    block.len - r
+                    first.len - r
                 };
+                let mut next = k + 1;
                 proof {
-                    assert(below(body.len())(block.addr + r));
-                    assert(below(body.len())(block.addr + (r + have - 1)));
+                    assert(below(body.len())(first.addr + r));
+                    assert(below(body.len())(first.addr + (r + run - 1)));
                 }
-                let got = disk.read(block.addr + r, have as usize)?;
-                let mut got = got;
-                out.append(&mut got);
-                have
-            } else {
-                0
-            };
-            let ghost filled = out@;
-            let mut zero = at + stored;
-            while zero < stop
-                invariant
-                    at + stored <= zero <= stop,
-                    out@ == filled + Seq::new((zero - (at + stored)) as nat, |i: int| 0u8),
-                decreases stop - zero,
-            {
-                out.push(0);
-                zero += 1;
-            }
-            proof {
-                let next = all.subrange(start as int, stop as int);
-                assert forall|j: int| 0 <= j < out@.len() implies out@[j] == next[j] by {
-                    let p = start + j;
-                    if p >= at {
-                        assert(all[p] == byte(self.blocks@, body, p));
-                        assert(p / BLOCK as int == k);
+                while at + run < end && (at + run) % BLOCK == 0 && next < self.blocks.len() && self.blocks.get(next).len
+                    > 0 && self.blocks.get(next).addr == first.addr + r + run
+                    invariant
+                        self.inv(),
+                        self.confined(below(body.len())),
+                        body.len() <= u64::MAX,
+                        k == at / BLOCK,
+                        r == at % BLOCK,
+                        first == self.blocks@[k as int],
+                        k < next <= self.blocks@.len(),
+                        0 < run <= end - at,
+                        at <= end <= self.size <= FILE_MAX,
+                        first.addr + r + run <= body.len(),
+                        (next - 1) * BLOCK < at + run <= next * BLOCK,
+                        forall|p: int|
+                            at <= p < at + run ==> {
+                                let b = #[trigger] self.blocks@[p / BLOCK as int];
+                                &&& (p / BLOCK as int) < next
+                                &&& (p % BLOCK as int) < b.len
+                                &&& b.addr + p % BLOCK as int == first.addr + r + (p - at)
+                            },
+                    decreases end - at - run,
+                {
+                    let block = self.blocks.get(next);
+                    let more = if end - at - run < block.len {
+                        end - at - run
+                    } else {
+                        block.len
+                    };
+                    proof {
+                        assert(below(body.len())(block.addr + 0));
+                        assert(below(body.len())(block.addr + (more - 1)));
+                        assert(at + run == next * BLOCK) by (nonlinear_arith)
+                            requires
+                                (next - 1) * BLOCK < at + run <= next * BLOCK,
+                                (at + run) % BLOCK as int == 0,
+                        ;
+                        assert forall|p: int| at + run <= p < at + run + more implies {
+                            let b = #[trigger] self.blocks@[p / BLOCK as int];
+                            &&& (p / BLOCK as int) < next + 1
+                            &&& (p % BLOCK as int) < b.len
+                            &&& b.addr + p % BLOCK as int == first.addr + r + (p - at)
+                        } by {
+                            assert(p / BLOCK as int == next && p % BLOCK as int == p - next * BLOCK);
+                        }
                     }
+                    run += more;
+                    next += 1;
                 }
-                assert(out@ =~= next);
+                let mut got = disk.read(first.addr + r, run as usize)?;
+                out.append(&mut got);
+                proof {
+                    let want = all.subrange(start as int, at + run);
+                    assert forall|j: int| 0 <= j < out@.len() implies out@[j] == want[j] by {
+                        let p = start + j;
+                        if p >= at {
+                            assert(all[p] == byte(self.blocks@, body, p));
+                            let b = self.blocks@[p / BLOCK as int];
+                            assert(b.addr + p % BLOCK as int == first.addr + r + (p - at));
+                        }
+                    }
+                    assert(out@ =~= want);
+                }
+                at += run;
+            } else {
+                // hole, or past what the block stores: zeros to its end
+                let stop = if end - at < BLOCK - r {
+                    end
+                } else {
+                    at - r + BLOCK
+                };
+                out.resize(out.len() + (stop - at) as usize, 0);
+                proof {
+                    let want = all.subrange(start as int, stop as int);
+                    assert forall|j: int| 0 <= j < out@.len() implies out@[j] == want[j] by {
+                        let p = start + j;
+                        if p >= at {
+                            assert(all[p] == byte(self.blocks@, body, p));
+                            assert(p / BLOCK as int == k);
+                        } else {
+                            assert(out@[j] == before[j]);
+                        }
+                    }
+                    assert(out@ =~= want);
+                }
+                at = stop;
             }
-            at = stop;
         }
         Ok(out)
     }

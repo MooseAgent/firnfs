@@ -599,6 +599,11 @@ impl<D: Disk> Store<D> {
         self.head.len
     }
 
+    /// of them, what the last checkpoint wrote
+    pub fn compacted(&self) -> u64 {
+        self.head.base
+    }
+
     /// see `HASH_BUDGET`
     pub fn set_hash_budget(&mut self, bytes: u64)
         requires

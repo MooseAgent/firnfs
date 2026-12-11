@@ -306,6 +306,7 @@ impl<D: Disk> Store<D> {
             half: other,
             len,
             safe: len,
+            base: len,
             log: log.digest(),
             data: Hasher::new().digest(),
             ..self.head

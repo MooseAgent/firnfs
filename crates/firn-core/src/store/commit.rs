@@ -330,6 +330,7 @@ impl<D: Disk> Store<D> {
         let bytes = put_head(&next);
         let ghost moved = written.write_head(1 - self.slot, bytes@);
         proof {
+            assert(next.half == self.head.half && next.size == self.head.size && next.flags == self.head.flags);
             assert(enc_log(none) =~= Seq::<u8>::empty());
             assert(batch_data(none, body) =~= Seq::<u8>::empty());
             assert(tail@ =~= enc_log(mid) + enc_log(tip));

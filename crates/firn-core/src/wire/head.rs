@@ -13,9 +13,9 @@ verus! {
 pub const MAGIC: u64 = 0x0800_7366_6e72_6966;
 
 /// bytes before seal
-pub const NAMED_LEN: usize = 120;
+pub const NAMED_LEN: usize = 128;
 
-pub const HEAD_LEN: usize = 152;
+pub const HEAD_LEN: usize = 160;
 
 /// two slots. commit writes the older one
 #[derive(Clone, Copy)]
@@ -32,6 +32,9 @@ pub struct Head {
     pub size: u64,
     /// features a reader must know. none yet
     pub flags: u64,
+    /// log length the last checkpoint left. only says when the next
+    /// one pays: any value is safe
+    pub base: u64,
     /// of committed log
     pub log: Digest,
     /// of batch's written data, log order
@@ -40,7 +43,7 @@ pub struct Head {
 
 pub open spec fn enc_named(h: Head) -> Seq<u8> {
     le64(MAGIC) + le64(h.seq) + le64(h.half) + le64(h.len) + le64(h.safe) + le64(h.size) + le64(h.flags)
-        + enc_digest(h.log) + enc_digest(h.data)
+        + le64(h.base) + enc_digest(h.log) + enc_digest(h.data)
 }
 
 /// torn slot fails digest: does not decode
@@ -58,8 +61,9 @@ pub open spec fn dec_head(b: Seq<u8>) -> Option<Head> {
                 safe: u64_at(b, 32),
                 size: u64_at(b, 40),
                 flags: u64_at(b, 48),
-                log: dec_digest(b.subrange(56, 88)),
-                data: dec_digest(b.subrange(88, 120)),
+                base: u64_at(b, 56),
+                log: dec_digest(b.subrange(64, 96)),
+                data: dec_digest(b.subrange(96, 128)),
             },
         )
     } else {
@@ -87,8 +91,9 @@ pub proof fn dec_head_inverts_enc(h: Head)
     assert(b.subrange(32, 40) =~= le64(h.safe));
     assert(b.subrange(40, 48) =~= le64(h.size));
     assert(b.subrange(48, 56) =~= le64(h.flags));
-    assert(b.subrange(56, 88) =~= enc_digest(h.log));
-    assert(b.subrange(88, 120) =~= enc_digest(h.data));
+    assert(b.subrange(56, 64) =~= le64(h.base));
+    assert(b.subrange(64, 96) =~= enc_digest(h.log));
+    assert(b.subrange(96, 128) =~= enc_digest(h.data));
 }
 
 pub fn put_head(h: &Head) -> (out: Vec<u8>)
@@ -103,6 +108,7 @@ pub fn put_head(h: &Head) -> (out: Vec<u8>)
     put_u64(&mut out, h.safe);
     put_u64(&mut out, h.size);
     put_u64(&mut out, h.flags);
+    put_u64(&mut out, h.base);
     h.log.put(&mut out);
     h.data.put(&mut out);
     assert(out@ =~= enc_named(*h));
@@ -135,8 +141,9 @@ pub fn get_head(buf: &[u8]) -> (head: Option<Head>)
             safe: get_u64(buf, 0, 32),
             size: get_u64(buf, 0, 40),
             flags: get_u64(buf, 0, 48),
-            log: Digest::get(buf, 0, 56),
-            data: Digest::get(buf, 0, 88),
+            base: get_u64(buf, 0, 56),
+            log: Digest::get(buf, 0, 64),
+            data: Digest::get(buf, 0, 96),
         },
     )
 }

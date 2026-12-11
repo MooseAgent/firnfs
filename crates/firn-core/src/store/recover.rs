@@ -109,7 +109,7 @@ impl<D: Disk> Store<D> {
         let empty = log.digest();
         // both slots name empty log. older: fallback for torn first commit
         let size = disk.capacity();
-        let before = Head { seq: 1, half: 0, len: 0, safe: 0, size, flags: 0, log: empty, data: empty };
+        let before = Head { seq: 1, half: 0, len: 0, safe: 0, size, flags: 0, base: 0, log: empty, data: empty };
         let head = Head { seq: 2, ..before };
         proof {
             dec_head_inverts_enc(before);

@@ -104,13 +104,14 @@ jobs:
           sudo tar -xzf "$archive" -C /usr/local
           sudo containerd --version
           sudo runc --version
+      # test's own timeout first: it prints where every goroutine waits
       - name: Run containers
         working-directory: snapshotter
         timeout-minutes: 15
         run: |
           go test -tags containers -c -o containers.test .
           sudo --preserve-env=FIRNFS_MOUNT_OPTIONS env FIRNFS="$GITHUB_WORKSPACE/target/debug/firnfs" \
-            ./containers.test -test.run Containers -test.v
+            ./containers.test -test.run Containers -test.v -test.timeout 12m
       # table lands in job summary. runner is noisy
       - name: Measure container workloads
         working-directory: snapshotter

@@ -148,7 +148,7 @@ Every request is a round trip to user space, so firnfs lets the kernel answer wh
 
 Inside a volume the kernel is the only writer, so a name or an attribute it holds stays true, and it may keep them for an hour. Two things change behind it: a fork or a drop changes the top directory, and a file's first change in a fork changes which inode its names lead to. For those the server tells the kernel what to drop.
 
-There are two kinds of message. One drops a name. It takes the directory's lock in the kernel, which a request the server has not answered yet may hold, so it goes from a thread of its own and arrives a moment later. The other makes the kernel ask for an inode's attributes again. It takes no lock a request can hold, so the server sends it before the reply, and the caller's next call already asks.
+There are two kinds of message, and the kernel may make the sender of either wait. One drops a name. It takes the directory's lock, which a request the server has not answered yet may hold. The other makes the kernel ask for an inode's attributes again. It waits for an inode that is being evicted, and evicting a file can wait for a flush, which is a request. So a request handler sends neither for a file: both go from a thread of their own and arrive a moment later. A directory is the exception. Evicting one waits for no request, so the server sends a directory's attribute message itself, before the reply and outside its lock, and the caller's next call already asks.
 
 A drop uses the second kind on the volume's root. A later walk through the name checks the root's permissions first, is told the volume is gone, and looks the name up again. So volume names are cached like any other, and a dropped one stops resolving when the drop returns.
 
@@ -162,7 +162,7 @@ A listing answers what a lookup of each entry would (`READDIRPLUS`) when the ker
 
 The kernel's writeback cache is on: a `write` returns once the kernel has the page, and pages reach the server in batches. The kernel then owns a regular file's size and times and sends the times in requests of their own. A write that comes from the cache keeps the times the store has, so the store ends with the kernel's.
 
-After an unlink, a rename or a link the kernel stamps the file and sends the stamp. When a fork still shares the file with its sealed parent, the stamp arrives for the shared inode. The operation has already stamped the fork's copy, so the server answers and stores nothing. By then the kernel has also taken a link off the shared inode, which every fork sees, so the server makes it ask for the attributes again.
+After an unlink, a rename or a link the kernel stamps the file and sends the stamp. When a fork still shares the file with its sealed parent, the stamp arrives for the shared inode. The operation has already stamped the fork's copy, so the server answers and stores nothing. By then the kernel has also taken a link off the shared inode, which every fork sees, so the server has it ask for the attributes again, a moment later.
 
 ### What this rests on
 

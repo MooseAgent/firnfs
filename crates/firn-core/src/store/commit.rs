@@ -19,7 +19,7 @@ use crate::model::SpecOp;
 #[cfg(verus_keep_ghost)]
 use crate::stored::SpecStoredOp;
 #[cfg(verus_keep_ghost)]
-use crate::stored::{covered, extent};
+use crate::stored::{covered, runs};
 #[cfg(verus_keep_ghost)]
 use crate::wire::{dec_head_inverts_enc, enc_head, enc_log};
 #[cfg(verus_keep_ghost)]
@@ -442,9 +442,9 @@ impl<D: Disk> Store<D> {
     {
         self.within_all();
         self.image.space_is_replay(self.all(), body);
-        assert forall|i: int| 0 <= i < tip.len() implies extent(#[trigger] tip[i]).within(body.len()) by {
+        assert forall|i: int, r: int| 0 <= i < tip.len() && 0 <= r < runs(tip[i]).len() implies (#[trigger] runs(tip[i])[r]).within(body.len()) by {
             let j = choose|j: int| 0 <= j < self.all().len() && self.all()[j] == tip[i];
-            assert(extent(self.all()[j]).within(body.len()));
+            assert(runs(self.all()[j])[r].within(body.len()));
         }
     }
 
@@ -739,8 +739,8 @@ impl<D: Disk> Store<D> {
             Self::clear(Set::<int>::empty(), layout, ops),
     {
         let late = Set::<int>::empty();
-        assert forall|i: int| 0 <= i < ops.len() implies late.disjoint(
-            set_int_range(extent(#[trigger] ops[i]).addr as int, extent(ops[i]).addr + extent(ops[i]).len),
+        assert forall|i: int, r: int| 0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() implies late.disjoint(
+            set_int_range((#[trigger] runs(ops[i])[r]).addr as int, runs(ops[i])[r].addr + runs(ops[i])[r].len),
         ) by {}
     }
 
@@ -808,12 +808,10 @@ impl<D: Disk> Store<D> {
             held(d.flush_end(), part),
     {
         image.space_is_replay(all, d.body);
-        assert forall|i: int| 0 <= i < part.len() implies extent(#[trigger] part[i]).within(d.body.len()) && (extent(
-            part[i],
-        ).len > 0 ==> d.flush_end().holds(extent(part[i]).addr as int, extent(part[i]).of(d.body))) by {
+        assert forall|i: int, r: int| 0 <= i < part.len() && 0 <= r < runs(part[i]).len() implies (#[trigger] runs(part[i])[r]).within(d.body.len()) && (runs(part[i])[r].len > 0 ==> d.flush_end().holds(runs(part[i])[r].addr as int, runs(part[i])[r].of(d.body))) by {
             let j = choose|j: int| 0 <= j < all.len() && all[j] == part[i];
-            assert(extent(all[j]).within(d.body.len()));
-            d.flushed_bytes_are_held(extent(part[i]).addr as int, extent(part[i]).len as int);
+            assert(runs(all[j])[r].within(d.body.len()));
+            d.flushed_bytes_are_held(runs(part[i])[r].addr as int, runs(part[i])[r].len as int);
         }
     }
 

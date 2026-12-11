@@ -5,7 +5,7 @@ use crate::handles::{Handles, Key};
 use firn_core::disk::FileDisk;
 use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, ROOT};
 use firn_core::store::{Store, StoreError};
-use firn_core::stored::StoredEdit;
+use firn_core::stored::{StoredEdit, StoredOp};
 use firn_core::tree::{Body, File, Node, Volume};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -233,7 +233,7 @@ impl State {
         }
     }
 
-    fn mutate(&mut self, op: Op<Vec<u8>, firn_core::disk::Extent>) -> Result<(), StoreError> {
+    fn mutate(&mut self, op: StoredOp) -> Result<(), StoreError> {
         self.retrying(|state| state.store.mutate(&op))
     }
 

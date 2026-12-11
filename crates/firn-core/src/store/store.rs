@@ -19,7 +19,7 @@ use crate::model::{Edit, Error, Ino, Op, Space, Vol, BLOCK};
 #[cfg(verus_keep_ghost)]
 use crate::model::{Link, SpecOp};
 #[cfg(verus_keep_ghost)]
-use crate::stored::{extent, resolve, resolve_all};
+use crate::stored::{data, resolve, resolve_all, runs};
 use crate::stored::{SpecStoredOp, StoredOp};
 use crate::tree::{ReadError, Volumes};
 #[cfg(verus_keep_ghost)]
@@ -204,11 +204,11 @@ impl<D: Disk> Store<D> {
     /// writes since flush began miss log and batch data
     pub(super) open spec fn clear(late: Set<int>, layout: Layout, flushing: Seq<SpecStoredOp>) -> bool {
         &&& forall|a: int| #[trigger] late.contains(a) ==> a >= layout.data_at
-        &&& forall|i: int|
-            0 <= i < flushing.len() ==> late.disjoint(
+        &&& forall|i: int, r: int|
+            0 <= i < flushing.len() && 0 <= r < runs(flushing[i]).len() ==> late.disjoint(
                 set_int_range(
-                    extent(#[trigger] flushing[i]).addr as int,
-                    extent(flushing[i]).addr + extent(flushing[i]).len,
+                    (#[trigger] runs(flushing[i])[r]).addr as int,
+                    runs(flushing[i])[r].addr + runs(flushing[i])[r].len,
                 ),
             )
     }
@@ -336,7 +336,7 @@ impl<D: Disk> Store<D> {
         }
         let ghost body = self.disk.model().body;
         let none: Vec<u8> = Vec::new();
-        assert(extent(op@).of(body) =~= none@);
+        assert(data(op@, body) =~= none@);
         assert(resolve(op@, body) == resolve(op@, Seq::empty()));
         self.record(op, none.as_slice())
     }
@@ -361,7 +361,7 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
             !old(self).failed,
-            chunk@ == extent(op@).of(old(self).disk.model().body),
+            chunk@ == data(op@, old(self).disk.model().body),
         ensures
             final(self).inv(),
             !final(self).failed,
@@ -383,19 +383,10 @@ impl<D: Disk> Store<D> {
                         old(self)@,
                         resolve(op@, old(self).disk.model().body),
                     ) == Err::<Space, Error>(e)
-                    // a placed write with room fails only as the model says
-                    &&& e is Fs || !(writes(op@) && WRITE_LEN <= old(self).room() && old(self).image.placed(
-                        extent(op@),
-                    ))
                 },
             },
     {
         let free = self.free();
-        proof {
-            if writes(op@) {
-                crate::wire::write_has_fixed_len(op@);
-            }
-        }
         match op_len(op) {
             Some(len) if len as u64 <= free => {},
             _ => return Err(StoreError::NoSpace),

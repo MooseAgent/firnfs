@@ -17,7 +17,7 @@ use crate::model::replay;
 use crate::model::{SpecOp, ROOT};
 use crate::stored::SpecStoredOp;
 #[cfg(verus_keep_ghost)]
-use crate::stored::{extent, resolve, resolve_all};
+use crate::stored::{resolve, resolve_all, runs};
 use crate::tree::plan;
 #[cfg(verus_keep_ghost)]
 use crate::wire::dec_log_inverts_enc;
@@ -80,9 +80,6 @@ impl<D: Disk> Store<D> {
             }
             put_op(&mut log, op);
             proof {
-                if writes(op@) {
-                    crate::wire::write_has_fixed_len(op@);
-                }
                 assert(ops.push(op@).drop_last() =~= ops);
                 ops = ops.push(op@);
             }
@@ -316,11 +313,11 @@ impl<D: Disk> Store<D> {
             assert(batch_data(none, body) =~= Seq::<u8>::empty());
             assert(ops + none =~= ops);
             quiet.quiet_bytes_are_held(at, len as int);
-            assert forall|i: int| 0 <= i < ops.len() && extent(#[trigger] ops[i]).len > 0 implies quiet.holds(
-                extent(ops[i]).addr as int,
-                extent(ops[i]).of(body),
+            assert forall|i: int, r: int| 0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() && (#[trigger] runs(ops[i])[r]).len > 0 implies quiet.holds(
+                runs(ops[i])[r].addr as int,
+                runs(ops[i])[r].of(body),
             ) by {
-                quiet.quiet_bytes_are_held(extent(ops[i]).addr as int, extent(ops[i]).len as int);
+                quiet.quiet_bytes_are_held(runs(ops[i])[r].addr as int, runs(ops[i])[r].len as int);
             }
             assert(settled(moved, self.slot, self.head, self.base@, self.last@));
             assert(proposed(moved, self.slot, self.head, next, ops, none));

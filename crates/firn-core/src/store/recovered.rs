@@ -17,7 +17,9 @@ use crate::model::SpecOp;
 #[cfg(verus_keep_ghost)]
 use crate::stored::SpecStoredOp;
 #[cfg(verus_keep_ghost)]
-use crate::stored::{extent, resolve_all};
+use crate::stored::{
+    data, joined_apart, joined_len, resolve, resolve_all, resolve_depends_on_runs, runs,
+};
 #[cfg(verus_keep_ghost)]
 use crate::wire::Head;
 #[cfg(verus_keep_ghost)]
@@ -43,12 +45,12 @@ pub open spec fn batch_data(ops: Seq<SpecStoredOp>, body: Seq<u8>) -> Seq<u8>
     if ops.len() == 0 {
         Seq::empty()
     } else {
-        batch_data(ops.drop_last(), body) + extent(ops.last()).of(body)
+        batch_data(ops.drop_last(), body) + data(ops.last(), body)
     }
 }
 
 pub open spec fn fit(ops: Seq<SpecStoredOp>, size: nat) -> bool {
-    forall|i: int| 0 <= i < ops.len() ==> extent(#[trigger] ops[i]).within(size)
+    forall|i: int, r: int| 0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() ==> (#[trigger] runs(ops[i])[r]).within(size)
 }
 
 /// log and batch data must hash to head's digests.
@@ -98,60 +100,82 @@ pub(super) proof fn batch_len(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     decreases ops.len(),
 {
     if ops.len() > 0 {
-        assert(extent(ops.last()) == extent(ops[ops.len() - 1]));
-        assert forall|i: int| 0 <= i < ops.drop_last().len() implies extent(#[trigger] ops.drop_last()[i]).within(
-            a.len(),
-        ) by {
-            assert(ops.drop_last()[i] == ops[i]);
+        let (front, op) = (ops.drop_last(), ops.last());
+        assert(op == ops[ops.len() - 1]);
+        assert forall|i: int, r: int| 0 <= i < front.len() && 0 <= r < runs(front[i]).len() implies (#[trigger] runs(
+            front[i],
+        )[r]).within(a.len()) by {
+            assert(front[i] == ops[i]);
         }
-        batch_len(ops.drop_last(), a, b);
+        batch_len(front, a, b);
+        joined_len(runs(op), a);
+        joined_len(runs(op), b);
     }
 }
 
 pub(super) proof fn same_extents_same_batch(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     requires
-        forall|i: int| 0 <= i < ops.len() ==> extent(#[trigger] ops[i]).of(a) == extent(ops[i]).of(b),
+        forall|i: int, r: int|
+            0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() ==> (#[trigger] runs(ops[i])[r]).of(a) == runs(
+                ops[i],
+            )[r].of(b),
     ensures
         batch_data(ops, a) == batch_data(ops, b),
         resolve_all(ops, a) == resolve_all(ops, b),
     decreases ops.len(),
 {
+    assert forall|i: int| 0 <= i < ops.len() implies resolve(ops[i], a) == resolve(ops[i], b) by {
+        resolve_depends_on_runs(ops[i], a, b);
+    }
     assert(resolve_all(ops, a) =~= resolve_all(ops, b));
     if ops.len() > 0 {
+        let front = ops.drop_last();
         assert(ops.last() == ops[ops.len() - 1]);
-        assert forall|i: int| 0 <= i < ops.drop_last().len() implies extent(#[trigger] ops.drop_last()[i]).of(a)
-            == extent(ops.drop_last()[i]).of(b) by {
-            assert(ops.drop_last()[i] == ops[i]);
+        assert forall|i: int, r: int| 0 <= i < front.len() && 0 <= r < runs(front[i]).len() implies (#[trigger] runs(
+            front[i],
+        )[r]).of(a) == runs(front[i])[r].of(b) by {
+            assert(front[i] == ops[i]);
         }
-        same_extents_same_batch(ops.drop_last(), a, b);
+        same_extents_same_batch(front, a, b);
+        resolve_depends_on_runs(ops.last(), a, b);
     }
 }
 
-/// converse: extent lengths known
+/// converse: run lengths known
 pub(super) proof fn same_batch_same_extents(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     requires
         a.len() == b.len(),
         fit(ops, a.len()),
         batch_data(ops, a) == batch_data(ops, b),
     ensures
-        forall|i: int| 0 <= i < ops.len() ==> extent(#[trigger] ops[i]).of(a) == extent(ops[i]).of(b),
+        forall|i: int, r: int|
+            0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() ==> (#[trigger] runs(ops[i])[r]).of(a) == runs(
+                ops[i],
+            )[r].of(b),
     decreases ops.len(),
 {
     if ops.len() > 0 {
-        let front = ops.drop_last();
-        let e = extent(ops.last());
-        assert(ops.last() == ops[ops.len() - 1]);
-        assert forall|i: int| 0 <= i < front.len() implies extent(#[trigger] front[i]).within(a.len()) by {
+        let (front, op) = (ops.drop_last(), ops.last());
+        assert(op == ops[ops.len() - 1]);
+        assert forall|i: int, r: int| 0 <= i < front.len() && 0 <= r < runs(front[i]).len() implies (#[trigger] runs(
+            front[i],
+        )[r]).within(a.len()) by {
             assert(front[i] == ops[i]);
         }
         batch_len(front, a, b);
+        joined_len(runs(op), a);
+        joined_len(runs(op), b);
         let (x, y) = (batch_data(front, a), batch_data(front, b));
-        assert(x =~= (x + e.of(a)).subrange(0, x.len() as int));
-        assert(y =~= (y + e.of(b)).subrange(0, y.len() as int));
-        assert(e.of(a) =~= (x + e.of(a)).subrange(x.len() as int, (x + e.of(a)).len() as int));
-        assert(e.of(b) =~= (y + e.of(b)).subrange(y.len() as int, (y + e.of(b)).len() as int));
+        let (p, q) = (data(op, a), data(op, b));
+        assert(x =~= (x + p).subrange(0, x.len() as int));
+        assert(y =~= (y + q).subrange(0, y.len() as int));
+        assert(p =~= (x + p).subrange(x.len() as int, (x + p).len() as int));
+        assert(q =~= (y + q).subrange(y.len() as int, (y + q).len() as int));
         same_batch_same_extents(front, a, b);
-        assert forall|i: int| 0 <= i < ops.len() implies extent(#[trigger] ops[i]).of(a) == extent(ops[i]).of(b) by {
+        joined_apart(runs(op), a, b);
+        assert forall|i: int, r: int| 0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() implies (#[trigger] runs(
+            ops[i],
+        )[r]).of(a) == runs(ops[i])[r].of(b) by {
             if i < front.len() {
                 assert(front[i] == ops[i]);
             }
@@ -199,14 +223,14 @@ pub(super) proof fn reads_append(a: Seq<SpecStoredOp>, b: Seq<SpecStoredOp>, bod
 pub(super) proof fn same_members(all: Seq<SpecStoredOp>, part: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     requires
         forall|i: int| 0 <= i < part.len() ==> all.contains(#[trigger] part[i]),
-        forall|i: int| 0 <= i < all.len() ==> extent(#[trigger] all[i]).of(a) == extent(all[i]).of(b),
+        forall|i: int, r: int| 0 <= i < all.len() && 0 <= r < runs(all[i]).len() ==> (#[trigger] runs(all[i])[r]).of(a) == runs(all[i])[r].of(b),
     ensures
         batch_data(part, a) == batch_data(part, b),
         resolve_all(part, a) == resolve_all(part, b),
 {
-    assert forall|i: int| 0 <= i < part.len() implies extent(#[trigger] part[i]).of(a) == extent(part[i]).of(b) by {
+    assert forall|i: int, r: int| 0 <= i < part.len() && 0 <= r < runs(part[i]).len() implies (#[trigger] runs(part[i])[r]).of(a) == runs(part[i])[r].of(b) by {
         let j = choose|j: int| 0 <= j < all.len() && all[j] == part[i];
-        assert(extent(all[j]).of(a) == extent(all[j]).of(b));
+        assert(runs(all[j])[r].of(a) == runs(all[j])[r].of(b));
     }
     same_extents_same_batch(part, a, b);
 }
@@ -216,12 +240,12 @@ pub(super) proof fn same_part(all: Seq<SpecStoredOp>, part: Seq<SpecStoredOp>, l
         0 <= lo,
         lo + part.len() <= all.len(),
         part == all.subrange(lo, lo + part.len()),
-        forall|i: int| 0 <= i < all.len() ==> extent(#[trigger] all[i]).of(a) == extent(all[i]).of(b),
+        forall|i: int, r: int| 0 <= i < all.len() && 0 <= r < runs(all[i]).len() ==> (#[trigger] runs(all[i])[r]).of(a) == runs(all[i])[r].of(b),
     ensures
         batch_data(part, a) == batch_data(part, b),
         resolve_all(part, a) == resolve_all(part, b),
 {
-    assert forall|i: int| 0 <= i < part.len() implies extent(#[trigger] part[i]).of(a) == extent(part[i]).of(b) by {
+    assert forall|i: int, r: int| 0 <= i < part.len() && 0 <= r < runs(part[i]).len() implies (#[trigger] runs(part[i])[r]).of(a) == runs(part[i])[r].of(b) by {
         assert(part[i] == all[lo + i]);
     }
     same_extents_same_batch(part, a, b);

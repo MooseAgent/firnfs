@@ -58,21 +58,26 @@ fn restate(edits: &mut Vec<StoredEdit>, ino: Ino, old: Option<&Xattrs>, new: &Xa
     }));
 }
 
-/// one write per run contiguous in file and on device
+/// most runs in one record
+const RUNS: usize = 4096;
+
+/// one write per stretch of the file. a hole or a short block ends it
 fn writes(ino: Ino, blocks: impl Iterator<Item = (usize, Extent)>) -> Vec<StoredEdit> {
-    let mut runs: Vec<(u64, Extent)> = Vec::new();
+    let mut all: Vec<(u64, Vec<Extent>)> = Vec::new();
+    let mut end = None;
     for (k, block) in blocks {
         let off = k as u64 * BLOCK;
-        match runs.last_mut() {
-            _ if block.len == 0 => {}
-            Some((start, run))
-                if run.len % BLOCK == 0
-                    && *start + run.len == off
-                    && run.addr + run.len == block.addr =>
-            {
-                run.len += block.len;
-            }
-            _ => runs.push((off, block)),
+        if block.len == 0 {
+            continue;
+        }
+        let joins = end == Some(off);
+        end = (block.len == BLOCK).then_some(off + BLOCK);
+        match all.last_mut() {
+            Some((_, runs)) if joins && runs.len() < RUNS => match runs.last_mut() {
+                Some(run) if run.addr + run.len == block.addr => run.len += block.len,
+                _ => runs.push(block),
+            },
+            _ => all.push((off, vec![block])),
         }
     }
     let write = |(off, data)| Edit::Write {
@@ -81,12 +86,12 @@ fn writes(ino: Ino, blocks: impl Iterator<Item = (usize, Extent)>) -> Vec<Stored
         data,
         time: 0,
     };
-    runs.into_iter().map(write).collect()
+    all.into_iter().map(write).collect()
 }
 
 fn end(edits: &[StoredEdit]) -> u64 {
     match edits.last() {
-        Some(Edit::Write { off, data, .. }) => off + data.len,
+        Some(Edit::Write { off, data, .. }) => off + data.iter().map(|run| run.len).sum::<u64>(),
         _ => 0,
     }
 }

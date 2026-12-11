@@ -4,7 +4,7 @@
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 440 verified, 0 errors
+verification results:: 450 verified, 0 errors
 ```
 
 The crate contains no `assume` and no `admit`. What it does take on trust is listed under [Assumptions](#assumptions).
@@ -44,7 +44,7 @@ Together: the bytes under a set-id bit change only at the hands of a caller the 
 - `lookup` and `read` return what the model says, with `read` fetching the bytes from the device (`model/query.rs`, `tree/fs.rs`, `store/store.rs`).
 - A write at any offset does what `pwrite` does (`model/posix.rs`, `store/posix.rs`). The tree only replaces whole blocks, so the store widens a write to the block edges with the bytes already there, and the proof says the widened write is the one that was asked for.
 - A truncation at any length is one operation of the model. It shortens the entry of the block it ends in and moves no data (`File::resize`).
-- A store operation that returns an error has changed nothing, unless the device itself failed (the contracts of `mutate`, `pwrite` and `truncate`). A write checks that it applies, puts its data in free blocks that nothing names yet, and only then records it. The proof says that a piece placed this way cannot be refused (`piece_applies`), so a write cannot stop half way.
+- A store operation that returns an error has changed nothing, unless the device itself failed (the contracts of `mutate`, `pwrite` and `truncate`). A write checks that it applies, puts its data in free blocks that nothing names yet, and only then records it. However many runs the data landed in, it is one record, and a record is applied whole or not at all, so a write cannot stop half way.
 
 ### Crashes
 

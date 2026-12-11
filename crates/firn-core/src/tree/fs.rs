@@ -22,7 +22,7 @@ use crate::model::{
 };
 use crate::stored::StoredEdit;
 #[cfg(verus_keep_ghost)]
-use crate::stored::{edit_covered, resolve_edit};
+use crate::stored::{edit_covered, joined, joined_len, resolve_edit, shaped, total, total_grows};
 use vstd::prelude::*;
 use vstd::slice::slice_to_vec;
 
@@ -541,13 +541,12 @@ impl Fs {
         Ok(())
     }
 
-    fn write(&mut self, by: Vol, ino: Ino, off: u64, at: Extent, time: u64, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<
-        (),
-        Error,
-    >)
+    fn write(&mut self, by: Vol, ino: Ino, off: u64, runs: &[Extent], time: u64, Ghost(body): Ghost<Seq<u8>>) -> (done:
+        Result<(), Error>)
         requires
             old(self).inv(body),
-            at.within(body.len()),
+            forall|r: int| 0 <= r < runs@.len() ==> (#[trigger] runs@[r]).within(body.len()),
+            shaped(runs@),
             body.len() <= u64::MAX,
         ensures
             final(self).sound(),
@@ -555,23 +554,28 @@ impl Fs {
                 old(self).tree(body),
                 final(self).tree(body),
                 done,
-                model::write(old(self).tree(body), by, ino, off, at.of(body), time),
+                model::write(old(self).tree(body), by, ino, off, joined(runs@, body), time),
             ),
             forall|allowed: spec_fn(int) -> bool|
-                old(self).confined(allowed) && (forall|i: int|
-                    at.addr <= i < at.addr + at.len ==> #[trigger] allowed(i)) ==> #[trigger] final(self).confined(
+                old(self).confined(allowed) && (forall|r: int, a: int|
+                    #![trigger runs@[r], allowed(a)]
+                    0 <= r < runs@.len() && runs@[r].holds(a) ==> allowed(a)) ==> #[trigger] final(self).confined(
                     allowed,
                 ),
     {
         let size = self.size_of(ino, Ghost(body))?;
-        if at.len > FILE_MAX || off > FILE_MAX - at.len {
-            return Err(Error::TooBig);
+        proof {
+            joined_len(runs@, body);
         }
-        if off % BLOCK != 0 || ((off + at.len) % BLOCK != 0 && off + at.len < size) {
+        let len = match length(runs) {
+            Some(len) if off <= FILE_MAX - len => len,
+            _ => return Err(Error::TooBig),
+        };
+        if off % BLOCK != 0 || ((off + len) % BLOCK != 0 && off + len < size) {
             return Err(Error::Invalid);
         }
         let mut node = self.take(ino, Ghost(body));
-        node.write(off, at, time, by, Ghost(body));
+        node.write(off, runs, time, by, Ghost(body));
         self.put(ino, node, Ghost(body));
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
         Ok(())
@@ -816,7 +820,8 @@ impl Fs {
     pub fn apply(&mut self, e: &StoredEdit, by: Vol, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
-            crate::stored::edit_extent(e@).within(body.len()),
+            crate::stored::edit_within(e@, body.len()),
+            shaped(crate::stored::edit_runs(e@)),
             body.len() <= u64::MAX,
         ensures
             final(self).inv(body),
@@ -834,7 +839,7 @@ impl Fs {
             Edit::Unlink { at, time } => self.unlink(by, at, *time, Ghost(body)),
             Edit::Rename { from, to, time } => self.rename(by, from, to, *time, Ghost(body)),
             Edit::Link { ino, at, time } => self.link(by, *ino, at, *time, Ghost(body)),
-            Edit::Write { ino, off, data, time } => self.write(by, *ino, *off, *data, *time, Ghost(body)),
+            Edit::Write { ino, off, data, time } => self.write(by, *ino, *off, data.as_slice(), *time, Ghost(body)),
             Edit::Truncate { ino, len, time } => self.truncate(by, *ino, *len, *time, Ghost(body)),
             Edit::SetMeta { ino, meta } => self.set_meta(by, *ino, *meta, Ghost(body)),
             Edit::SetXattr { ino, name, value, time } => self.set_xattr(by, *ino, name, value, *time, Ghost(body)),
@@ -846,6 +851,38 @@ impl Fs {
         }
         done
     }
+}
+
+/// None: longer than a file
+fn length(runs: &[Extent]) -> (len: Option<u64>)
+    ensures
+        match len {
+            Some(len) => len == total(runs@) <= FILE_MAX,
+            None => total(runs@) > FILE_MAX,
+        },
+{
+    let (mut k, mut len): (usize, u64) = (0, 0);
+    while k < runs.len()
+        invariant
+            k <= runs@.len(),
+            len == total(runs@.take(k as int)) <= FILE_MAX,
+        decreases runs@.len() - k,
+    {
+        proof {
+            total_grows(runs@, k as int);
+            total_grows(runs@, k + 1);
+        }
+        if runs[k].len > FILE_MAX - len {
+            return None;
+        }
+        len += runs[k].len;
+        k += 1;
+    }
+    proof {
+        assert(runs@.take(0) =~= Seq::<Extent>::empty());
+        assert(runs@.take(k as int) =~= runs@);
+    }
+    Some(len)
 }
 
 } // verus!

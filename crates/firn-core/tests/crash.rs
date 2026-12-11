@@ -659,6 +659,70 @@ fn a_failed_operation_changes_nothing() {
 }
 
 /// multi-chunk file overwritten, cut, grown across checkpoints
+/// planner is not verified: a plan it gets wrong fails the checkpoint
+#[test]
+fn a_write_into_scattered_blocks_is_one_record() {
+    let mut rng = Rng(11);
+    let disk = SimDisk::new(8 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let meta = Meta {
+        mode: 0o100644,
+        rdev: 0,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+        ctime: 0,
+    };
+    let (vol, odd, even, big) = (1, 2, 3, 4);
+    let fork = Op::Fork {
+        from: SCRATCH,
+        to: vol,
+    };
+    store.mutate(&fork).unwrap();
+    for (ino, name) in [(odd, "odd"), (even, "even"), (big, "big")] {
+        let at = Link {
+            dir: ROOT,
+            name: name.as_bytes().to_vec(),
+        };
+        let edit = Edit::Create {
+            at,
+            ino,
+            dir: false,
+            meta,
+        };
+        store.mutate(&Op::Edit { vol, edit }).unwrap();
+    }
+    let block = vec![0x55; BLOCK as usize];
+    while store.free_blocks() >= 2 {
+        for ino in [odd, even] {
+            let off = store.size(vol, ino).unwrap();
+            store.pwrite(vol, ino, off, &block, 0, true).unwrap();
+        }
+    }
+    store.truncate(vol, even, 0, 0, true).unwrap();
+    store.checkpoint().unwrap();
+
+    // every other block is free: seventeen runs, the last short
+    let log = store.committed();
+    let data: Vec<u8> = (0..16 * BLOCK as u32 + 100)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    store.pwrite(vol, big, 0, &data, 0, true).unwrap();
+    store.commit().unwrap();
+    assert_eq!(store.committed() - log, 73 + 16 * 17);
+
+    // a short block, a hole, then more: three stretches to restate
+    store.truncate(vol, big, 6000, 0, true).unwrap();
+    let tail = &data[..2 * BLOCK as usize + 7];
+    store.pwrite(vol, big, 3 * BLOCK, tail, 0, true).unwrap();
+    store.commit().unwrap();
+    let before = dump(&store);
+    store.checkpoint().unwrap();
+    assert_eq!(dump(&store), before);
+    let recovered = Store::recover(disk.crash(&mut rng)).unwrap();
+    assert_eq!(dump(&recovered), before);
+}
+
 #[test]
 fn a_checkpoint_restates_a_big_file_by_what_changed() {
     for seed in 1..=4 {

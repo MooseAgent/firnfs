@@ -11,7 +11,7 @@ use crate::model::{self, apply_preserves_sound, init, init_sound, sound, tree_of
 use crate::model::{Error, Ino, Op, Vol, SCRATCH};
 use crate::stored::StoredOp;
 #[cfg(verus_keep_ghost)]
-use crate::stored::{covered, extent, resolve};
+use crate::stored::{covered, resolve, within};
 use std::collections::BTreeMap;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -290,7 +290,8 @@ impl Volumes {
     >)
         requires
             old(self).inv(body),
-            crate::stored::edit_extent(e@).within(body.len()),
+            crate::stored::edit_within(e@, body.len()),
+            crate::stored::shaped(crate::stored::edit_runs(e@)),
             body.len() <= u64::MAX,
         ensures
             final(self).inv(body),
@@ -348,7 +349,8 @@ impl Volumes {
     pub fn apply(&mut self, op: &StoredOp, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
-            extent(op@).within(body.len()),
+            within(op@, body.len()),
+            crate::stored::shaped(crate::stored::runs(op@)),
             body.len() <= u64::MAX,
         ensures
             final(self).inv(body),

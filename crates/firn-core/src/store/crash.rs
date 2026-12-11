@@ -18,7 +18,7 @@ use crate::model::SpecOp;
 #[cfg(verus_keep_ghost)]
 use crate::stored::SpecStoredOp;
 #[cfg(verus_keep_ghost)]
-use crate::stored::{covered, extent, resolve_all};
+use crate::stored::{covered, resolve_all, runs};
 #[cfg(verus_keep_ghost)]
 use crate::wire::Head;
 #[cfg(verus_keep_ghost)]
@@ -29,9 +29,9 @@ verus! {
 
 /// every extent on stable storage
 pub(super) open spec fn held(d: DiskView, stored: Seq<SpecStoredOp>) -> bool {
-    forall|i: int|
-        0 <= i < stored.len() ==> extent(#[trigger] stored[i]).within(d.body.len()) && (extent(stored[i]).len > 0
-            ==> d.holds(extent(stored[i]).addr as int, extent(stored[i]).of(d.body)))
+    forall|i: int, r: int|
+        0 <= i < stored.len() && 0 <= r < runs(stored[i]).len() ==> (#[trigger] runs(stored[i])[r]).within(d.body.len()) && (runs(stored[i])[r].len > 0
+            ==> d.holds(runs(stored[i])[r].addr as int, runs(stored[i])[r].of(d.body)))
 }
 
 pub(super) open spec fn older(found: Seq<u8>, head: Head) -> bool {
@@ -90,9 +90,7 @@ pub(super) proof fn held_append(d: DiskView, a: Seq<SpecStoredOp>, b: Seq<SpecSt
     ensures
         held(d, a + b),
 {
-    assert forall|i: int| 0 <= i < (a + b).len() implies extent(#[trigger] (a + b)[i]).within(d.body.len()) && (extent(
-        (a + b)[i],
-    ).len > 0 ==> d.holds(extent((a + b)[i]).addr as int, extent((a + b)[i]).of(d.body))) by {
+    assert forall|i: int, r: int| 0 <= i < (a + b).len() && 0 <= r < runs((a + b)[i]).len() implies (#[trigger] runs((a + b)[i])[r]).within(d.body.len()) && (runs((a + b)[i])[r].len > 0 ==> d.holds(runs((a + b)[i])[r].addr as int, runs((a + b)[i])[r].of(d.body))) by {
         if i < a.len() {
             assert((a + b)[i] == a[i]);
         } else {
@@ -122,11 +120,11 @@ pub(super) proof fn held_survives(
 {
     let w = d.write(at, data);
     image.space_is_replay(all, d.body);
-    assert forall|i: int| 0 <= i < part.len() && extent(#[trigger] part[i]).len > 0 implies w.holds(
-        extent(part[i]).addr as int,
-        extent(part[i]).of(w.body),
+    assert forall|i: int, r: int| 0 <= i < part.len() && 0 <= r < runs(part[i]).len() && (#[trigger] runs(part[i])[r]).len > 0 implies w.holds(
+        runs(part[i])[r].addr as int,
+        runs(part[i])[r].of(w.body),
     ) by {
-        let e = extent(part[i]);
+        let e = runs(part[i])[r];
         let j = choose|j: int| 0 <= j < all.len() && all[j] == part[i];
         assert(covered(all[j], image.allowed()));
         // overlap would be a byte marked and unmarked
@@ -150,11 +148,11 @@ pub(super) proof fn held_through_flush(d: DiskView, part: Seq<SpecStoredOp>)
     ensures
         held(d.flush_end(), part),
 {
-    assert forall|i: int| 0 <= i < part.len() && extent(#[trigger] part[i]).len > 0 implies d.flush_end().holds(
-        extent(part[i]).addr as int,
-        extent(part[i]).of(d.body),
+    assert forall|i: int, r: int| 0 <= i < part.len() && 0 <= r < runs(part[i]).len() && (#[trigger] runs(part[i])[r]).len > 0 implies d.flush_end().holds(
+        runs(part[i])[r].addr as int,
+        runs(part[i])[r].of(d.body),
     ) by {
-        d.held_bytes_survive_flush(extent(part[i]).addr as int, extent(part[i]).of(d.body));
+        d.held_bytes_survive_flush(runs(part[i])[r].addr as int, runs(part[i])[r].of(d.body));
     }
 }
 
@@ -177,15 +175,15 @@ pub(super) proof fn held_head_accepted(d: DiskView, c: Crashed, slot: u64, head:
     assert(log_in(body, head.half, head.safe) =~= log.subrange(0, head.safe as int));
     assert(tail_in(c.body, head.half, head.safe, head.len) =~= log.subrange(head.safe as int, head.len as int));
     assert(tail_in(body, head.half, head.safe, head.len) =~= log.subrange(head.safe as int, head.len as int));
-    assert forall|i: int| 0 <= i < ops.len() implies extent(#[trigger] ops[i]).of(c.body) == extent(ops[i]).of(body) by {
-        let e = extent(ops[i]);
+    assert forall|i: int, r: int| 0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() implies (#[trigger] runs(ops[i])[r]).of(c.body) == runs(ops[i])[r].of(body) by {
+        let e = runs(ops[i])[r];
         if e.len > 0 {
             d.held_bytes_survive_crash(c, e.addr as int, e.of(body));
         }
         assert(e.of(c.body) =~= e.of(body));
     }
-    assert forall|i: int| 0 <= i < last.len() implies extent(#[trigger] last[i]).of(c.body) == extent(last[i]).of(body)
-        && extent(last[i]).within(c.body.len()) by {
+    assert forall|i: int, r: int| 0 <= i < last.len() && 0 <= r < runs(last[i]).len() implies (#[trigger] runs(last[i])[r]).of(c.body) == runs(last[i])[r].of(body)
+        && runs(last[i])[r].within(c.body.len()) by {
         assert(last[i] == ops[base.len() + i]);
     }
     same_extents_same_batch(last, c.body, body);
@@ -220,8 +218,8 @@ pub(super) proof fn accepted_is_intended(
     assert(tail_in(body, next.half, next.safe, next.len) =~= log.subrange(next.safe as int, next.len as int));
     no_collision(batch_data(new, c.body), batch_data(new, body));
     same_batch_same_extents(new, c.body, body);
-    assert forall|i: int| 0 <= i < ops.len() implies extent(#[trigger] ops[i]).of(c.body) == extent(ops[i]).of(body) by {
-        let e = extent(ops[i]);
+    assert forall|i: int, r: int| 0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() implies (#[trigger] runs(ops[i])[r]).of(c.body) == runs(ops[i])[r].of(body) by {
+        let e = runs(ops[i])[r];
         if i < old.len() {
             assert(ops[i] == old[i]);
             if e.len > 0 {

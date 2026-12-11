@@ -35,7 +35,7 @@ fn create(store: &mut Store<FileDisk>, dir: Ino, name: &str, ino: Ino, is_dir: b
 
 fn edit(
     store: &mut Store<FileDisk>,
-    edit: Edit<Vec<u8>, firn_core::disk::Extent>,
+    edit: firn_core::stored::StoredEdit,
 ) -> Result<(), StoreError> {
     store.mutate(&Op::Edit { vol: VOL, edit })
 }

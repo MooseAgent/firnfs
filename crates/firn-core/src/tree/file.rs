@@ -8,7 +8,9 @@ use crate::model::BLOCK;
 #[cfg(verus_keep_ghost)]
 use crate::model::FILE_MAX;
 #[cfg(verus_keep_ghost)]
-use crate::model::{block_aligned, resized, spliced};
+use crate::model::{block_aligned, resized, spliced, spliced_in_pieces};
+#[cfg(verus_keep_ghost)]
+use crate::stored::{joined, joined_len, shaped, total, total_grows};
 use vstd::prelude::*;
 
 verus! {
@@ -359,8 +361,103 @@ impl File {
         self.size
     }
 
+    /// runs end to end from `off`
+    pub fn write(&mut self, off: u64, runs: &[Extent], Ghost(body): Ghost<Seq<u8>>)
+        requires
+            old(self).inv(),
+            forall|r: int| 0 <= r < runs@.len() ==> (#[trigger] runs@[r]).within(body.len()),
+            shaped(runs@),
+            body.len() <= u64::MAX,
+            off + total(runs@) <= FILE_MAX,
+            block_aligned(old(self).size(), off as nat, total(runs@)),
+        ensures
+            final(self).inv(),
+            final(self).bytes(body) == spliced(old(self).bytes(body), off as nat, joined(runs@, body)),
+            forall|allowed: spec_fn(int) -> bool|
+                old(self).confined(allowed) && (forall|r: int, a: int|
+                    #![trigger runs@[r], allowed(a)]
+                    0 <= r < runs@.len() && runs@[r].holds(a) ==> allowed(a)) ==> #[trigger] final(self).confined(
+                    allowed,
+                ),
+    {
+        let ghost was = self.bytes(body);
+        let ghost size = self.size();
+        let none = Extent { addr: 0, len: 0 };
+        proof {
+            self.size_is_len(body);
+            total_grows(runs@, 0);
+            assert(runs@.take(0) =~= Seq::<Extent>::empty());
+            assert(none.of(body) =~= Seq::<u8>::empty());
+        }
+        // a write of nothing still reaches `off`
+        self.lay(off, none, Ghost(body));
+        let (mut k, mut at): (usize, u64) = (0, off);
+        while k < runs.len()
+            invariant
+                self.inv(),
+                k <= runs@.len(),
+                at == off + total(runs@.take(k as int)),
+                k < runs@.len() ==> at % BLOCK == 0,
+                was.len() == size,
+                off % BLOCK == 0,
+                off + total(runs@) <= FILE_MAX,
+                (off + total(runs@)) % BLOCK as int == 0 || off + total(runs@) >= size,
+                shaped(runs@),
+                body.len() <= u64::MAX,
+                forall|r: int| 0 <= r < runs@.len() ==> (#[trigger] runs@[r]).within(body.len()),
+                self.bytes(body) == spliced(was, off as nat, joined(runs@.take(k as int), body)),
+                forall|allowed: spec_fn(int) -> bool|
+                    old(self).confined(allowed) && (forall|r: int, a: int|
+                        #![trigger runs@[r], allowed(a)]
+                        0 <= r < runs@.len() && runs@[r].holds(a) ==> allowed(a)) ==> #[trigger] self.confined(allowed),
+            decreases runs@.len() - k,
+        {
+            let run = runs[k];
+            let ghost head = runs@.take(k as int);
+            let ghost mid = *self;
+            proof {
+                total_grows(runs@, k as int);
+                total_grows(runs@, k + 1);
+                assert(runs@.take(k + 1).drop_last() =~= head);
+                assert forall|r: int| 0 <= r < head.len() implies (#[trigger] head[r]).within(body.len()) by {
+                    assert(head[r] == runs@[r]);
+                }
+                joined_len(head, body);
+                self.size_is_len(body);
+                if k + 1 < runs@.len() {
+                    assert(runs@[k as int].len % BLOCK == 0);
+                    assert((at + run.len) % BLOCK as int == 0) by (nonlinear_arith)
+                        requires
+                            at % BLOCK == 0,
+                            run.len % BLOCK == 0,
+                    ;
+                } else {
+                    assert(runs@.take(k + 1) =~= runs@);
+                }
+            }
+            self.lay(at, run, Ghost(body));
+            proof {
+                spliced_in_pieces(was, off as nat, joined(head, body), run.of(body));
+                assert forall|allowed: spec_fn(int) -> bool|
+                    old(self).confined(allowed) && (forall|r: int, a: int|
+                        #![trigger runs@[r], allowed(a)]
+                        0 <= r < runs@.len() && runs@[r].holds(a) ==> allowed(a)) implies #[trigger] self.confined(
+                    allowed,
+                ) by {
+                    assert(mid.confined(allowed));
+                    assert forall|i: int| run.addr <= i < run.addr + run.len implies #[trigger] allowed(i) by {
+                        assert(runs@[k as int].holds(i));
+                    }
+                }
+            }
+            at += run.len;
+            k += 1;
+        }
+        assert(runs@.take(k as int) =~= runs@);
+    }
+
     #[verifier::loop_isolation(false)]
-    pub fn write(&mut self, off: u64, at: Extent, Ghost(body): Ghost<Seq<u8>>)
+    fn lay(&mut self, off: u64, at: Extent, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
             at.within(body.len()),

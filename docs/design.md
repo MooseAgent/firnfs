@@ -30,7 +30,7 @@ A head is 152 bytes at the start of its slot. Each slot has a block to itself, s
 
 ```
 offset  bytes  field
-     0      8  magic   "firnfs", NUL, format version (7)
+     0      8  magic   "firnfs", NUL, format version (8)
      8      8  seq     larger is newer
     16      8  half    log half in use
     24      8  len     committed bytes of the log
@@ -61,13 +61,13 @@ offset  bytes  field
     73         s, then t: byte strings, such as names
 ```
 
-A write's record holds where its data is, never the data.
+A write's record holds where its data is, never the data: `s` is a list of runs on the device, 16 bytes each (address, length), laid end to end from the write's offset. Every run but the last is a whole number of blocks. A write into scattered free blocks is still one record, 73 bytes and 16 per run.
 
 ## How a write becomes durable
 
 ### Write
 
-A write first puts its bytes into free blocks, then updates the in-memory block map and queues a small record that names the extent. The record carries no data.
+A write first puts its bytes into free blocks, then updates the in-memory block map and queues one small record that names the runs. The record carries no data.
 
 Nothing is overwritten in place. Overwriting a block allocates a new one. Blocks are freed only at a checkpoint, so every block the durable history refers to stays intact until the head has moved past that history.
 

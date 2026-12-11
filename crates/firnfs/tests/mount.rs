@@ -1144,22 +1144,23 @@ fn a_forks_unlink_leaves_other_link_counts() {
     bench.seal(1);
     let (one, two) = (bench.fork(1), bench.fork(1));
     let links = |vol: u64| fs::metadata(bench.vol(vol).join("f")).unwrap().nlink();
-    // fork's other name follows a moment later
-    let settles = |vol: u64| {
+    // kernel is told a moment after the call returns
+    let settles = |counts: [u64; 3]| {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while links(vol) != 1 {
-            assert!(Instant::now() < deadline, "volume {vol} kept the old count");
+        while [links(1), links(one), links(two)] != counts {
+            assert!(
+                Instant::now() < deadline,
+                "link counts did not settle at {counts:?}"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     };
-    assert_eq!((links(1), links(one), links(two)), (2, 2, 2));
+    settles([2, 2, 2]);
     fs::remove_file(bench.vol(one).join("g")).unwrap();
-    assert_eq!((links(1), links(two)), (2, 2));
-    settles(one);
+    settles([2, 1, 2]);
     fs::write(bench.vol(two).join("h"), "y").unwrap();
     fs::rename(bench.vol(two).join("h"), bench.vol(two).join("g")).unwrap();
-    assert_eq!((links(1), links(one)), (2, 1));
-    settles(two);
+    settles([2, 1, 1]);
     let file = File::open(bench.vol(1).join("f")).unwrap();
     file.sync_all().expect("the kernel's stamp was refused");
 }

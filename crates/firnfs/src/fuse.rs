@@ -23,11 +23,18 @@ use std::time::Duration;
 /// sole writer inside a volume: any TTL is safe
 const TTL: u64 = 3600;
 
+/// what the kernel caches and must ask for again
+enum Stale {
+    Name { dir: u64, name: Vec<u8> },
+    Attr { id: u64 },
+}
+
 pub struct Mount {
     engine: Arc<Engine>,
-    /// sent from own thread: kernel may block sender on
-    /// the request that found the name stale
-    stale: OnceLock<Mutex<Sender<(u64, Vec<u8>)>>>,
+    /// sent from own thread: kernel may block the sender until a
+    /// request is answered. a name: its directory's lock. a file's
+    /// attributes: its eviction, which can wait for a flush
+    stale: OnceLock<Mutex<Sender<Stale>>>,
     kernel: OnceLock<Kernel>,
     /// last fork or drop: the top directory's mtime
     listed: AtomicU64,
@@ -107,7 +114,7 @@ impl Mount {
     fn relisted(&self) {
         self.listed.fetch_max(now(), Ordering::Relaxed);
         self.listed.fetch_add(1, Ordering::Relaxed);
-        self.forget_attr(ROOT_ID);
+        self.forget_dir(ROOT_ID);
     }
 
     fn key(&self, id: u64) -> Result<Key, Errno> {
@@ -177,19 +184,26 @@ impl Mount {
         self.entry(&state, key, TTL)
     }
 
-    fn forget_name(&self, dir: u64, name: &[u8]) {
+    /// a moment later, from the thread that may wait
+    fn forget(&self, what: Stale) {
         if let Some(stale) = self.stale.get() {
             let stale = stale
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // unmounted: nobody listens
-            let _ = stale.send((dir, name.to_vec()));
+            let _ = stale.send(what);
         }
     }
 
-    /// kernel asks attributes again. sent before the reply: caller's
-    /// next call already asks. takes no lock a request could hold
-    fn forget_attr(&self, id: u64) {
+    fn forget_name(&self, dir: u64, name: &[u8]) {
+        let name = name.to_vec();
+        self.forget(Stale::Name { dir, name });
+    }
+
+    /// directory only, engine lock not held. kernel asks its attributes
+    /// again, before the reply: caller's next call already asks.
+    /// evicting a directory waits for no request, so neither does this
+    fn forget_dir(&self, id: u64) {
         if let Some(kernel) = self.kernel.get() {
             // failure: nothing cached
             let _ = kernel.forget_attr(id);
@@ -199,7 +213,7 @@ impl Mount {
     /// kernel stamped a file after unlink, rename or link, and flushes
     /// the stamp. file is a sealed owner's, reached by a fork's
     /// name: the edit stamped the fork's copy. kernel also dropped a link
-    /// from the shared inode: it must ask again
+    /// from the shared inode: it must ask again, once this is answered
     fn echoed(&self, state: &State, id: u64, key: Key, set: &SetattrIn) -> bool {
         let Key::Node { vol, ino } = key else {
             return false;
@@ -209,7 +223,7 @@ impl Mount {
         let kept = (state.node(vol, ino))
             .is_some_and(|node| node.meta.mtime == nanos(set.mtime, set.mtimensec));
         if flushed && sealed && kept {
-            self.forget_attr(id);
+            self.forget(Stale::Attr { id });
         }
         flushed && sealed && kept
     }
@@ -610,6 +624,7 @@ impl Mount {
             return Err(libc::EPERM);
         }
         let vol = || word(data, 0);
+        let mut dropped = None;
         let answer: Vec<u64> = match cmd {
             control::FORK => {
                 let wanted = Some(word(data, 1)?).filter(|wanted| *wanted != 0);
@@ -623,15 +638,11 @@ impl Mount {
             control::DROP => {
                 let mut state = self.engine.lock();
                 state.discard(vol()?).map_err(errno)?;
-                // kernel trusts the name. a walk checks the root's
-                // attributes first: asked again, it finds the volume gone
                 let root = Key::Node {
                     vol: vol()?,
                     ino: ROOT,
                 };
-                if let Some(id) = self.engine.handles().id(root) {
-                    self.forget_attr(id);
-                }
+                dropped = self.engine.handles().id(root);
                 vec![]
             }
             control::USAGE => {
@@ -649,6 +660,11 @@ impl Mount {
             // kernel still holds the name and all below
             self.forget_name(ROOT_ID, vol()?.to_string().as_bytes());
         }
+        // kernel trusts the name. a walk checks the root's attributes
+        // first: asked again, it finds the volume gone
+        if let Some(root) = dropped {
+            self.forget_dir(root);
+        }
         if matches!(cmd, control::FORK | control::DROP) {
             self.relisted();
         }
@@ -660,12 +676,15 @@ impl Mount {
 impl Serve for Mount {
     fn attach(&self, kernel: Kernel) {
         let _ = self.kernel.set(kernel);
-        let (stale, names) = channel::<(u64, Vec<u8>)>();
+        let (stale, all) = channel::<Stale>();
         if self.stale.set(Mutex::new(stale)).is_ok() {
             thread::spawn(move || {
-                for (dir, name) in names {
-                    // failure: name goes stale by itself
-                    let _ = kernel.forget_name(dir, &name);
+                for stale in all {
+                    // failure: nothing cached, or the TTL ends it
+                    let _ = match stale {
+                        Stale::Name { dir, name } => kernel.forget_name(dir, &name),
+                        Stale::Attr { id } => kernel.forget_attr(id),
+                    };
                 }
             });
         }

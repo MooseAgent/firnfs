@@ -7,10 +7,10 @@
 use super::file::File;
 use super::fs::Fs;
 use super::node::{copy, same, Body, Node};
-use super::volumes::Volumes;
+use super::volumes::{Volume, Volumes};
 use super::xattrs::Xattrs;
 use crate::disk::Extent;
-use crate::model::{born, Edit, Ino, Link, Meta, Op, BLOCK, ROOT, SCRATCH};
+use crate::model::{born, Edit, Ino, Link, Meta, Op, Vol, BLOCK, ROOT, SCRATCH};
 use crate::stored::{StoredEdit, StoredOp};
 use std::collections::{HashMap, HashSet};
 use vstd::prelude::*;
@@ -367,22 +367,33 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
     d.edits
 }
 
+fn restated(vols: &Volumes) -> impl Iterator<Item = (Vol, &Volume)> {
+    vols.iter().filter(|(vol, _)| *vol != SCRATCH)
+}
+
 verus! {
 
+/// volumes a plan restates
 #[verifier::external_body]
-pub fn plan(vols: &Volumes) -> Vec<StoredOp> {
-    let mut ops = Vec::new();
-    for (vol, volume) in vols.iter() {
-        if vol == SCRATCH {
-            continue;
-        }
-        let Some(parent) = vols.volume(volume.parent) else { continue };
-        ops.push(Op::Fork { from: volume.parent, to: vol });
-        let edits = delta(&parent.fs, &volume.fs);
-        ops.extend(edits.into_iter().map(|edit| Op::Edit { vol, edit }));
-        if volume.sealed {
-            ops.push(Op::Seal { vol });
-        }
+pub fn sections(vols: &Volumes) -> usize {
+    restated(vols).count()
+}
+
+/// `k`th volume: fork of its parent, what sets it apart, its seal.
+/// one at a time: a plan never holds more than one volume's edits
+#[verifier::external_body]
+pub fn section(vols: &Volumes, k: usize) -> Vec<StoredOp> {
+    let Some((vol, volume)) = restated(vols).nth(k) else {
+        return Vec::new();
+    };
+    let Some(parent) = vols.volume(volume.parent) else {
+        return Vec::new();
+    };
+    let mut ops = vec![Op::Fork { from: volume.parent, to: vol }];
+    let edits = delta(&parent.fs, &volume.fs);
+    ops.extend(edits.into_iter().map(|edit| Op::Edit { vol, edit }));
+    if volume.sealed {
+        ops.push(Op::Seal { vol });
     }
     ops
 }

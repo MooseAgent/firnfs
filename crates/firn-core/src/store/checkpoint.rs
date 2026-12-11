@@ -18,7 +18,7 @@ use crate::model::{SpecOp, ROOT};
 use crate::stored::SpecStoredOp;
 #[cfg(verus_keep_ghost)]
 use crate::stored::{resolve, resolve_all, runs};
-use crate::tree::plan;
+use crate::tree::{section, sections};
 #[cfg(verus_keep_ghost)]
 use crate::wire::dec_log_inverts_enc;
 #[cfg(verus_keep_ghost)]
@@ -55,35 +55,48 @@ impl<D: Disk> Store<D> {
             assert(self.all() =~= mine);
             self.image.space_is_replay(mine, body);
         }
-        let steps = plan(self.image.vols());
+        let count = sections(self.image.vols());
         let mut image = Image::new(self.layout, Ghost(body));
         let mut log: Vec<u8> = Vec::new();
         let ghost mut ops = Seq::<SpecStoredOp>::empty();
-        let mut n = 0;
-        while n < steps.len()
+        let mut k = 0;
+        while k < count
             invariant
-                n <= steps.len(),
                 image.inv(ops, body),
                 image.layout() == self.layout,
                 all_encodable(ops),
                 log@ == enc_log(ops),
                 log@.len() <= self.layout.room,
-            decreases steps.len() - n,
+            decreases count - k,
         {
-            let op = &steps[n];
-            match op_len(op) {
-                Some(len) if len as u64 <= self.layout.room - log.len() as u64 => {},
-                _ => return Err(StoreError::NoSpace),
+            let steps = section(self.image.vols(), k);
+            let mut n = 0;
+            while n < steps.len()
+                invariant
+                    n <= steps.len(),
+                    image.inv(ops, body),
+                    image.layout() == self.layout,
+                    all_encodable(ops),
+                    log@ == enc_log(ops),
+                    log@.len() <= self.layout.room,
+                decreases steps.len() - n,
+            {
+                let op = &steps[n];
+                match op_len(op) {
+                    Some(len) if len as u64 <= self.layout.room - log.len() as u64 => {},
+                    _ => return Err(StoreError::NoSpace),
+                }
+                if image.absorb(op, Ghost(ops), Ghost(body)).is_err() {
+                    return Err(StoreError::BadPlan);
+                }
+                put_op(&mut log, op);
+                proof {
+                    assert(ops.push(op@).drop_last() =~= ops);
+                    ops = ops.push(op@);
+                }
+                n += 1;
             }
-            if image.absorb(op, Ghost(ops), Ghost(body)).is_err() {
-                return Err(StoreError::BadPlan);
-            }
-            put_op(&mut log, op);
-            proof {
-                assert(ops.push(op@).drop_last() =~= ops);
-                ops = ops.push(op@);
-            }
-            n += 1;
+            k += 1;
         }
         if !self.image.same_space(&image, Ghost(mine), Ghost(ops), Ghost(body)) {
             return Err(StoreError::BadPlan);

@@ -42,16 +42,23 @@ jobs:
           echo Y | sudo tee "$flag"
           FIRNFS_MOUNT_OPTIONS=--io-uring cargo test -p firnfs
 
-  # The snapshotter and real containers on it, once for each way of mounting.
-  # The tests are in snapshotter/ and run the same way on any Linux host; this
-  # job only installs what they need.
+  # The snapshotter and real containers on it, once for each way of mounting
+  # and of carrying requests. The tests are in snapshotter/ and run the same
+  # way on any Linux host; this job only installs what they need.
   snapshotter:
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        mount: ["", "--unshared"]
-    name: snapshotter ${{ matrix.mount || '(shared)' }}
+        include:
+          - name: shared
+            mount: ""
+          - name: unshared
+            mount: "--unshared"
+          - name: shared, io_uring
+            mount: ""
+            uring: true
+    name: snapshotter (${{ matrix.name }})
     env:
       FIRNFS_MOUNT_OPTIONS: ${{ matrix.mount }}
     steps:
@@ -61,6 +68,17 @@ jobs:
           go-version-file: snapshotter/go.mod
           cache-dependency-path: snapshotter/go.sum
       - run: cargo build -p firnfs
+      # The server takes io_uring by itself once the kernel offers it.
+      - name: Offer FUSE over io_uring
+        if: matrix.uring
+        run: |
+          sudo modprobe fuse
+          flag=/sys/module/fuse/parameters/enable_uring
+          if [ -e "$flag" ]; then
+            echo Y | sudo tee "$flag"
+          else
+            echo "::warning::kernel $(uname -r) has no FUSE over io_uring; this run is on /dev/fuse"
+          fi
       - name: Vet and build
         working-directory: snapshotter
         run: |
@@ -96,3 +114,14 @@ jobs:
           go test -tags containers -c -o containers.test .
           sudo --preserve-env=FIRNFS_MOUNT_OPTIONS env FIRNFS="$GITHUB_WORKSPACE/target/debug/firnfs" \
             ./containers.test -test.run Containers -test.v
+      # Numbers to read, beside overlayfs on the same runner. They land in
+      # the job's summary. A shared runner is noisy: compare runs of one
+      # commit before blaming a change.
+      - name: Measure container workloads
+        working-directory: snapshotter
+        timeout-minutes: 20
+        run: |
+          cargo build --release -p firnfs
+          sudo --preserve-env=FIRNFS_MOUNT_OPTIONS,GITHUB_STEP_SUMMARY \
+            env FIRNFS="$GITHUB_WORKSPACE/target/release/firnfs" \
+            ./containers.test -test.run Workloads

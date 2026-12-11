@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,17 +22,18 @@ func firnfs() string {
 	return "firnfs"
 }
 
-// mounted makes a filesystem under root, mounts it, and returns where and
-// how to unmount.
-func mounted(root string) (string, func() error, error) {
+// mounted makes a filesystem of a size under root, mounts it with the
+// options in FIRNFS_MOUNT_OPTIONS, and returns where and how to unmount.
+func mounted(root, size string) (string, func() error, error) {
 	image, mountpoint := filepath.Join(root, "image"), filepath.Join(root, "volumes")
 	if err := os.MkdirAll(mountpoint, 0755); err != nil {
 		return "", nil, err
 	}
-	if out, err := exec.Command(firnfs(), "mkfs", image, "256M", "--sparse").CombinedOutput(); err != nil {
+	if out, err := exec.Command(firnfs(), "mkfs", image, size, "--sparse").CombinedOutput(); err != nil {
 		return "", nil, &exec.Error{Name: string(out), Err: err}
 	}
-	server := exec.Command(firnfs(), "mount", image, mountpoint)
+	options := strings.Fields(os.Getenv("FIRNFS_MOUNT_OPTIONS"))
+	server := exec.Command(firnfs(), append([]string{"mount", image, mountpoint}, options...)...)
 	server.Stderr = os.Stderr
 	if err := server.Start(); err != nil {
 		return "", nil, err
@@ -53,7 +55,7 @@ func mounted(root string) (string, func() error, error) {
 }
 
 func fresh(ctx context.Context, root string) (snapshots.Snapshotter, func() error, error) {
-	mountpoint, unmount, err := mounted(root)
+	mountpoint, unmount, err := mounted(root, "256M")
 	if err != nil {
 		return nil, nil, err
 	}

@@ -16,7 +16,7 @@ use super::node::{Body, Node};
 use super::volumes::Volumes;
 use super::xattrs::Xattrs;
 use crate::disk::Extent;
-use crate::model::{Edit, Ino, Link, Op, BLOCK, ROOT, SCRATCH};
+use crate::model::{Edit, Ino, Link, Meta, Op, BLOCK, ROOT, SCRATCH};
 use crate::stored::{StoredEdit, StoredOp};
 use std::collections::{HashMap, HashSet};
 use vstd::prelude::*;
@@ -374,10 +374,16 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
             d.edits.push(unstamped::unlink(at));
         }
         restate(&mut d.edits, ino, old.map(|old| &old.xattrs), &new.xattrs);
-        settled.push(Edit::SetMeta {
+        // A new owner takes the set-id bits, so a node that changed hands
+        // is given its owner first and its mode after.
+        let owner = |meta: &Meta| (meta.uid, meta.gid);
+        let handed = old.is_some_and(|old| owner(&old.meta) != owner(&new.meta));
+        let set = Edit::SetMeta {
             ino,
             meta: new.meta,
-        });
+        };
+        settled.extend(handed.then(|| set.clone()));
+        settled.push(set);
     }
 
     leaving.sort_unstable_by(|a, b| b.cmp(a));

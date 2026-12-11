@@ -15,7 +15,8 @@ use crate::model::{
     self, acyclic, bare, bare_acyclic, bare_wf, edit_preserves_acyclic, edit_preserves_wf, wf,
 };
 use crate::model::{
-    Edit, Error, Ino, Link, Meta, Vol, BLOCK, FILE_MAX, NAME_MAX, ROOT, SCRATCH, XATTR_MAX,
+    born, reset, set_id, Edit, Error, Ino, Link, Meta, Vol, BLOCK, FILE_MAX, NAME_MAX, ROOT,
+    SCRATCH, XATTR_MAX,
 };
 use crate::stored::StoredEdit;
 #[cfg(verus_keep_ghost)]
@@ -235,6 +236,19 @@ impl Fs {
         self.size_of(Ghost(body), ino)
     }
 
+    /// Whether `ino` is a file that lends an identity.
+    pub fn set_id(&self, Ghost(body): Ghost<Seq<u8>>, ino: Ino) -> (yes: bool)
+        requires
+            self.inv(body),
+        ensures
+            yes == (self.tree(body).contains_key(ino) && set_id(self.tree(body)[ino].meta)),
+    {
+        match self.peek(Ghost(body), ino) {
+            Some(node) => set_id(node.meta),
+            None => false,
+        }
+    }
+
     fn size_of(&self, Ghost(body): Ghost<Seq<u8>>, ino: Ino) -> (size: Result<u64, Error>)
         requires
             self.sound(),
@@ -357,7 +371,7 @@ impl Fs {
         let ghost linked = *self;
         let mut links = Vec::new();
         links.push(copy(at));
-        let node = Node { meta, links, body: content, xattrs: Xattrs::new(), owner: by };
+        let node = Node { meta: born(meta, dir), links, body: content, xattrs: Xattrs::new(), owner: by };
         proof {
             entries(node.links@).to_set_ensures();
             assert(entries(node.links@)[0] == at@);
@@ -605,7 +619,7 @@ impl Fs {
             return Err(Error::NotFound);
         }
         let mut node = self.take(Ghost(body), ino);
-        node.meta = meta;
+        node.meta = reset(node.meta, meta);
         node.owner = by;
         self.put(Ghost(body), ino, node);
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));

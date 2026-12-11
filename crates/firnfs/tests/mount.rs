@@ -9,7 +9,8 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{chown, symlink, FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{chown, symlink, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -120,8 +121,9 @@ impl Bench {
         }
     }
 
-    /// The kernel may still hold the mount for a moment after the last
-    /// file on it is closed, so a refused unmount is tried again.
+    /// A refused unmount is tried again. Tests run side by side, and a
+    /// child one of them has forked holds a copy of every open descriptor
+    /// until it execs, which can keep a mount busy for a moment.
     fn unmount(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(10);
         let unmount = || {
@@ -692,32 +694,94 @@ fn extended_attributes(name: &str, options: &'static [&'static str]) {
     check(&bench);
 }
 
-/// A write, a truncate or a new owner takes a file's capabilities, and
-/// from anyone but a privileged writer its set-id bits. The kernel leaves
-/// that to the server.
+/// A set-id file lends its owner's identity to whoever runs it, so its
+/// bytes and its bits have to change together or not at all. A caller
+/// the kernel does not trust to keep the bits cannot change the bytes;
+/// a new owner takes the bits; a new file starts without them.
 #[test]
-fn changes_take_privileges_from_a_file() {
-    let Some(mut bench) = Bench::new("privs") else {
+fn a_set_id_file_keeps_its_bytes_from_plain_callers() {
+    let Some(mut bench) = Bench::new("setid") else {
         return;
     };
     bench.mount();
     // SAFETY: no arguments, cannot fail.
     let root = unsafe { libc::geteuid() } == 0;
-    let file = bench.mnt().join("tool");
-    let set_id = |file: &Path| {
-        fs::set_permissions(file, Permissions::from_mode(0o6755)).unwrap();
-        assert_eq!(fs::metadata(file).unwrap().mode() & 0o7777, 0o6755);
-    };
     let mode = |file: &Path| fs::metadata(file).unwrap().mode() & 0o7777;
-    fs::write(&file, "v1").unwrap();
-    set_id(&file);
+    let chmod =
+        |file: &Path, mode| fs::set_permissions(file, Permissions::from_mode(mode)).unwrap();
+    // Runs a shell line on `file` as a caller with no privilege, which is
+    // this process unless it is root.
+    let plainly = |line: &str, file: &Path| {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", line, "sh"]).arg(file);
+        if root {
+            shell.uid(1000).gid(1000);
+        }
+        shell.output().unwrap()
+    };
+
+    let file = bench.mnt().join("tool");
+    let made = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o6755)
+        .open(&file);
+    made.unwrap().write_all(b"vouched").unwrap();
+    assert_eq!(mode(&file), 0o755, "a new file lends an identity");
+
+    chmod(&file, 0o6777);
+    for line in [
+        r#"printf x >> "$1""#,
+        r#": > "$1""#,
+        r#"truncate -s 1 "$1""#,
+    ] {
+        assert!(
+            !plainly(line, &file).status.success(),
+            "{line} changed a set-id file"
+        );
+    }
+    assert_eq!(fs::read(&file).unwrap(), b"vouched");
+    assert_eq!(mode(&file), 0o6777);
+    if !root {
+        let refused = File::options()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b"x");
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::ETXTBSY));
+    }
+
+    chmod(&file, 0o777);
+    assert!(plainly(r#"printf x >> "$1""#, &file).status.success());
+    assert_eq!(fs::read(&file).unwrap(), b"vouchedx");
+
     if root {
-        // Version 2 capabilities, none set.
+        // The whole point: what runs with the lent identity is what the
+        // owner left there.
+        let tool = bench.mnt().join("id");
+        fs::copy("/usr/bin/id", &tool).unwrap();
+        chmod(&tool, 0o4777);
+        let before = fs::read(&tool).unwrap();
+        assert!(!plainly(r#"printf x >> "$1""#, &tool).status.success());
+        assert_eq!(fs::read(&tool).unwrap(), before);
+        let ran = plainly(r#""$1" -u"#, &tool);
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "0");
+
+        // A caller the kernel trusts changes the bytes and keeps the bits.
+        chmod(&file, 0o6755);
+        File::options()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b"+")
+            .unwrap();
+        assert_eq!(mode(&file), 0o6755);
+
+        // The kernel takes capabilities away itself before any change.
         let caps = [0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let grant = |file: &Path| set_xattr(file, "security.capability", &caps, 0).unwrap();
         let granted = |file: &Path| xattr(file, "security.capability").is_some();
         grant(&file);
-        assert!(granted(&file));
         File::options()
             .append(true)
             .open(&file)
@@ -725,7 +789,6 @@ fn changes_take_privileges_from_a_file() {
             .write_all(b"+")
             .unwrap();
         assert!(!granted(&file), "a write keeps capabilities");
-        assert_eq!(mode(&file), 0o6755, "a privileged write takes set-id bits");
         grant(&file);
         File::options()
             .write(true)
@@ -738,31 +801,22 @@ fn changes_take_privileges_from_a_file() {
         chown(&file, Some(1), Some(1)).unwrap();
         assert!(!granted(&file), "a new owner keeps capabilities");
         assert_eq!(mode(&file), 0o755, "a new owner keeps set-id bits");
-    } else {
-        File::options()
-            .append(true)
-            .open(&file)
-            .unwrap()
-            .write_all(b"+")
-            .unwrap();
-        assert_eq!(mode(&file), 0o755, "a write keeps set-id bits");
-        set_id(&file);
-        File::options()
-            .write(true)
-            .open(&file)
-            .unwrap()
-            .set_len(1)
-            .unwrap();
-        assert_eq!(mode(&file), 0o755, "a truncate keeps set-id bits");
+
+        // A set-group-ID directory hands its group down.
+        let dir = bench.mnt().join("shared");
+        fs::create_dir(&dir).unwrap();
+        chown(&dir, None, Some(7)).unwrap();
+        chmod(&dir, 0o2775);
+        fs::write(dir.join("f"), "").unwrap();
+        fs::create_dir(dir.join("d")).unwrap();
+        assert_eq!(fs::metadata(dir.join("f")).unwrap().gid(), 7);
+        assert_eq!(fs::metadata(dir.join("d")).unwrap().gid(), 7);
+        assert_eq!(mode(&dir.join("d")) & 0o2000, 0o2000);
     }
-    let dir = bench.mnt().join("dir");
-    fs::create_dir(&dir).unwrap();
-    fs::set_permissions(&dir, Permissions::from_mode(0o2775)).unwrap();
-    fs::write(dir.join("inside"), "x").unwrap();
-    assert_eq!(mode(&dir), 0o2775);
+    let kept = mode(&file);
     bench.unmount();
     bench.mount();
-    assert_eq!(mode(&file), 0o755);
+    assert_eq!(mode(&file), kept);
 }
 
 /// A device node keeps its number, in a fork and across a remount, and

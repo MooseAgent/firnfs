@@ -1,0 +1,185 @@
+# Design
+
+firnfs keeps metadata in memory and treats the device as a log of operations plus a pool of data blocks. This document describes the on-disk format, how a write becomes durable, how forks share memory and cached pages, and the hardware the choices assume.
+
+## Volumes
+
+A device holds volumes. A volume is a directory tree with its own inode numbers. Three operations manage them:
+
+- `Fork` makes a new volume that starts as a copy of a sealed one.
+- `Seal` makes a volume read-only for good.
+- `Drop` removes a volume once its forks are gone.
+
+Volume 0 is sealed and empty, so forking it makes an empty volume. All volumes share one log, one allocator and one history.
+
+## On-disk format
+
+A device has two small head slots and a body. The body has three regions:
+
+```
+log half 0 | log half 1 | data blocks (4096 bytes each)
+```
+
+So the format is two head slots, an operation log, and data blocks. The trees themselves are not stored: memory holds them, and a mount rebuilds them from the log.
+
+A head names the live log half, the log's length, the BLAKE3 digest of the log, and the digest of the data its batch wrote. It also records the size of the device the filesystem was made for, since the layout follows from it, and a set of feature flags, none defined yet. A mount refuses a device of another size and a filesystem with a flag it does not know.
+
+## How a write becomes durable
+
+### Write
+
+A write first puts its bytes into free blocks, then updates the in-memory block map and queues a small record that names the extent. The record carries no data.
+
+Nothing is overwritten in place. Overwriting a block allocates a new one. Blocks are freed only at a checkpoint, so every block the durable history refers to stays intact until the head has moved past that history.
+
+### Commit
+
+Each successful operation is appended, encoded, to a pending buffer. A commit appends that buffer to the log, writes a head, and flushes once. There are two head slots, and a commit writes the one that does not hold the newest head.
+
+The flush runs outside the store. Operations go on meanwhile and collect in the next batch. Their data lands only in free blocks, so it cannot disturb the batch being flushed.
+
+### Recovery
+
+A crash can leave the new head with only part of its batch. Recovery takes the newest head whose digests match the device, and otherwise the other head, whose batch an earlier flush made durable. It then replays the log. It reads file data only for the newest batch, to check its digest.
+
+So one flush per commit is enough: the digests tell a whole batch from a torn one. That is all a digest is used for. It makes nothing durable, and it is not a defence against a failing medium.
+
+### What gets hashed
+
+A digest costs time per byte. The alternative, waiting for a flush before writing the head, costs time per commit. So a batch hashes at most 128 KiB of data, about what one core hashes during a device round trip. A write beyond that is not hashed. It rides the next flush, and the commit after that flush takes it with no digest, because its data is already durable.
+
+A large write followed by `fsync` therefore takes two flushes and no hashing. A small one takes one flush and a short hash.
+
+### Checkpoint
+
+A checkpoint keeps the log short and frees blocks. It writes a fresh log that rebuilds the current volumes into the idle log half, each volume as a fork of its parent followed by what sets it apart. It flushes that, writes a head that names it, flushes again, and then treats every block the new log does not name as free.
+
+A checkpoint runs at mount, when the log has doubled since the last one, and when the log or the data region is full.
+
+### Why this shape
+
+The choices follow from current hardware. Memory is large enough to hold the metadata of a big tree, so lookups never touch the device. Flash has no seek cost, so data goes wherever a free run is, and never overwriting in place costs nothing. The expensive device calls are a flush and a round trip that has to wait for another, so a commit is one wave of writes and one flush, shared by many operations. See [Hardware assumed](#hardware-assumed).
+
+## Sharing between forks
+
+A container host runs many forks of a few sealed volumes. Three things should cost what the forks changed and nothing more: time to fork, memory, and the kernel's page cache.
+
+### Time and memory
+
+A volume's nodes are a 64-way trie behind shared pointers. A fork takes a reference to its parent's root. A change copies the path to one node, at most eleven levels of 64 pointers, and the node.
+
+A file's node holds its block map in chunks of 512 blocks, shared the same way, so a write copies one chunk. File blocks are never copied: a fork's file names the same extents until a write replaces some of them with new blocks.
+
+Measured: 1,000 forks of a volume with 30,000 files took 75 microseconds each, most of it the commit, and added no measurable memory. A mount with those 1,000 forks present is ready in 0.14 seconds.
+
+### The page cache
+
+The kernel caches pages per inode, so forks share pages only if they share inodes. A FUSE request names an inode, not the path that led to it.
+
+firnfs gives a directory the id (volume, inode) and anything else the id (owner, inode), where the owner is the volume that last changed the node. A file no fork has changed then has one id in every fork, and its pages are cached once. A test uses `mincore` to show a page read through one fork resident when the file is opened through another.
+
+### The first change in a fork
+
+The first change through a fork has to give that fork its own file, and the request for it names only the shared inode. firnfs answers `ESTALE`. The kernel then looks the name up again and retries, which is how it treats a file handle that has gone stale on a network filesystem.
+
+That lookup names the directory, so it names the fork. firnfs makes the file the fork's own before it answers: one logged operation that copies no data. The retry lands on the new inode. The lookup and the refused request come from the same thread, which is how they are matched.
+
+### What sharing costs
+
+- The server has to answer `open`, which it otherwise leaves to the kernel. That is one more round trip per open and one for the close. See [performance.md](performance.md).
+- A descriptor opened before a file's first change in its fork keeps reading the shared file. A file's first change behaves like a replacement by rename, with the inode number kept. overlayfs documents the same behaviour for shared memory maps. Every later open sees the fork's file, and so does every other name of it: the kernel is told to drop them.
+- A change through a descriptor that was opened read-only, such as `fchmod`, fails with `ESTALE` on a file its fork has not changed. The kernel retries by path only. The same goes for a path through `/proc/self/fd` to a descriptor opened with `O_PATH`, which is how systemd changes modes and owners. Changes to directories, and to files the fork has already changed, are not affected.
+- Two forks that lock an inherited file through read-only descriptors lock one kernel inode, and so each other. A lock taken through a descriptor opened for writing is the fork's own.
+- The server must run in a PID namespace that can see the callers. Otherwise it cannot match the two requests, and the first write to a shared file fails.
+
+`firnfs mount --unshared` gives every fork its own inodes and has none of these costs. Forks then cache the same file once each.
+
+### Alternatives
+
+FUSE passthrough to a backing file shares the backing file's cache, but the kernel ties an inode to one backing file while it is open, so a writer cannot switch it under a reader.
+
+Extent maps for passthrough (FUSE 7.47) would share at block granularity with an inode per fork, which is the better answer. So far they work on DAX devices only.
+
+## Set-id files
+
+A set-uid file lends its owner's identity to whoever runs it. That is the owner's statement about those bytes, so it must not outlive a change to them that the owner did not make.
+
+On a filesystem in the kernel there is one copy of the mode. A write by an unprivileged caller clears the set-id bits in that copy before the data lands, and exec reads the same copy.
+
+Under FUSE there are two copies: the server's, and the inode the kernel caches. exec reads the kernel's. If the server cleared the bits during a write, the kernel would not hear of it: a write's reply carries no attributes. The kernel would go on running the changed bytes with the old bits until its copy expired.
+
+So firnfs never changes a mode in a write. The rules, all in `model/privilege.rs`:
+
+- Only a `SETATTR` changes mode, owner or group, and its reply tells the kernel the result. The kernel's copy is therefore never stale, and firnfs can let it live for an hour.
+- A write or truncation by a caller who lacks `CAP_FSETID` to a file with set-id bits is refused with `ETXTBSY`. The kernel marks such requests. A caller with the capability writes as usual and the bits stay, as on any Linux filesystem.
+- A change of owner or group clears the bits in the same operation.
+- A file is created without set-id bits, whatever mode was asked for. It has no bytes yet to vouch for. Tools set the mode after writing the content, so they lose nothing: `tar`, `cp -a`, `install` and Python's `shutil.copy2` were checked here, as root and as an ordinary user.
+- Capabilities need no rule here. The kernel reads them from the server at each exec and removes them itself before a write.
+
+This costs one test of the mode on a marked write, and no extra requests. What it gives up is Linux's behaviour for one case: an unprivileged write to a set-id file is an error, where Linux would write and drop the bits.
+
+A setgid directory passes its group to what is created in it, and the bit to directories created in it.
+
+## Hardware assumed
+
+Three kinds of device, by what a durable write costs. The figures are from published measurements and vendor data, not ours, except the last row.
+
+| Device | Write, one at a time | Flush | What limits a commit |
+| --- | --- | --- | --- |
+| Local NVMe with power-loss protection | about 10 µs | about free: an acknowledged write is durable | CPU per request |
+| Local NVMe without it | about 10 µs | 0.5 to 3 ms | the number of flushes |
+| Network volume | 40 µs to 2 ms | free or absent | round trips that wait for each other, and the number of requests |
+| The VM used for [the measurements](performance.md) | 39 µs | none is sent | the same as a network volume |
+
+Other figures the design relies on:
+
+- A PCIe 5.0 drive takes 6 to 10 GB/s of sequential writes, which is more than one core hashes, so hashing has to spread over cores.
+- A read costs several times a write on a local drive, so the write path should not read.
+- Requests of 128 KiB and more make the per-request CPU cost vanish.
+- Network volumes charge and throttle per request.
+
+One rule serves all three kinds: a commit is one wave of writes that do not wait for each other, then at most one flush. The digests in the head are what allow that, since no write has to land before another. Where hashing would cost more than a second wave, the commit takes the second wave.
+
+## The model
+
+The proofs are stated against this model. It lives in `crates/firn-core/src/model`.
+
+```
+Meta   = { mode, rdev, uid, gid, mtime, ctime }
+Entry  = { dir: Ino, name }
+Node   = { meta, links: Set<Entry>, body: File(bytes) | Dir(name -> Ino), xattrs: name -> bytes, owner: Vol }
+Tree   = Ino -> Node
+Volume = { tree, sealed, parent: Vol }
+Space  = Vol -> Volume
+```
+
+Well-formedness makes entries and links inverse: every entry names an existing node that lists the entry among its links, and every link is backed by its entry. A file may have many names. A directory has one at most.
+
+Edits change one tree: `Create`, `Unlink`, `Rename`, `Link`, `Write`, `Truncate`, `SetMeta`, `SetXattr`, `Reap`. `Unlink` removes a name. A node left with none is an orphan, and `Reap` removes it. The shell reaps once the kernel drops its last reference, so an unlinked file stays usable while it is open. Every node an edit touches becomes the editing volume's.
+
+Every edit carries its time. A node's `ctime` is the time of the last edit that touched it. Its `mtime` is the time its content last changed: a file's bytes, or a directory's names. There is no access time.
+
+Operations change the space: an edit in a volume that is not sealed, `Fork`, `Seal`, `Drop`. A fork's number has to be above its parent's, so every line of descent runs down to volume 0. `Drop` refuses a volume that still has forks, so an inherited node always has its owner to be read from.
+
+`Write` starts on a block edge and ends on one or at the end of the file. `Truncate` shrinks only to a block edge. These rules are in the model so that a stored file is always a list of whole blocks.
+
+`Rename` refuses to move a directory into itself or anything below it, and leaves two names of one file alone.
+
+The store keeps three histories: `durable`, `flushing` and `pending`. The state is always `replay(durable + flushing + pending)`. A commit moves `pending` to `flushing` when it writes the log and the head, and `flushing` to `durable` once the flush is done. `checkpoint` first finishes any batch in flight, then replaces everything with one durable history that replays to the same state. A crash drops `pending`, and keeps `flushing` whole or not at all. A stored operation names an extent where the model operation has bytes, and it is resolved against the device before it is replayed.
+
+## Source layout
+
+```
+crates/firn-core    verified library
+  model/            specification: trees, edits, volumes, replay, laws
+  tree/             in-memory trees, the node trie, volumes, proved against the model
+  stored.rs         operations as logged, and how they resolve to model operations
+  wire/             byte formats and round-trip proofs
+  hash.rs           BLAKE3 and the assumption made of it
+  digest.rs         hash for the directory table
+  disk/             device model (trusted) and file-backed device (trusted)
+  store/            layout, block allocator, commit, checkpoint, recovery
+crates/firn-fuse    unverified transport: the FUSE protocol over /dev/fuse and io_uring
+crates/firnfs       unverified shell: CLI, lock, kernel ids, request handlers
+snapshotter         unverified containerd snapshotter, in Go
+```

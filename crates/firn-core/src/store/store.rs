@@ -13,7 +13,7 @@ use crate::disk::DiskView;
 use crate::disk::{Crashed, Disk, Done, Extent, IoError, Pending};
 use crate::hash::Hasher;
 #[cfg(verus_keep_ghost)]
-use crate::model::{apply, file_at, init, lookup, read, replay, tree_of};
+use crate::model::{apply, file_at, init, lends, lookup, read, replay, tree_of};
 use crate::model::{Edit, Error, Ino, Op, Space, Vol, BLOCK, FILE_MAX};
 #[cfg(verus_keep_ghost)]
 use crate::model::{Link, SpecOp};
@@ -560,6 +560,19 @@ impl<D: Disk> Store<D> {
             Ok(ino) => Ok(ino),
             Err(e) => Err(StoreError::Fs(e)),
         }
+    }
+
+    /// Whether a file lends an identity to whoever runs it.
+    pub fn lends(&self, vol: Vol, ino: Ino) -> (yes: Result<bool, StoreError>)
+        requires
+            self.inv(),
+        ensures
+            yes matches Ok(yes) ==> yes == lends(self@, vol, ino),
+    {
+        if self.failed {
+            return Err(StoreError::Io);
+        }
+        Ok(self.image.lends(vol, ino, Ghost(self.all()), Ghost(self.disk.model().body)))
     }
 
     /// The size of a file.

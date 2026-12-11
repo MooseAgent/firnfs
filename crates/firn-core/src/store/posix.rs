@@ -7,8 +7,9 @@ use super::store::Store;
 use crate::disk::{Crashed, Disk};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
-    apply, block_floor, cut_is_aligned_cut_and_write, file_at, ptruncate_in, pwrite_in, spliced,
-    spliced_in_pieces, widened, widened_is_aligned_and_same, with_data, with_tree, zeros, Space,
+    apply, block_floor, cut_is_aligned_cut_and_write, file_at, ptruncate_by, ptruncate_in,
+    pwrite_by, pwrite_in, spliced, spliced_in_pieces, widened, widened_is_aligned_and_same,
+    with_data, with_tree, zeros, Space,
 };
 use crate::model::{Edit, Error, Ino, Op, Vol, BLOCK, FILE_MAX};
 use vstd::prelude::*;
@@ -303,14 +304,20 @@ impl<D: Disk> Store<D> {
     }
 
     /// `pwrite_within` under the tightest contract.
-    pub fn pwrite(&mut self, vol: Vol, ino: Ino, off: u64, data: &[u8], mtime: u64) -> (done: Result<(), StoreError>)
+    pub fn pwrite(&mut self, vol: Vol, ino: Ino, off: u64, data: &[u8], mtime: u64, fsetid: bool) -> (done: Result<
+        (),
+        StoreError,
+    >)
         requires
             old(self).inv(),
             data.len() > 0,
         ensures
             final(self).inv(),
-            done is Ok ==> pwrite_in(old(self)@, vol, ino, off, data@, mtime) == Ok::<Space, Error>(final(self)@),
+            done is Ok ==> pwrite_by(old(self)@, vol, ino, off, data@, mtime, fsetid) == Ok::<Space, Error>(final(self)@),
     {
+        if !fsetid && self.lends(vol, ino)? {
+            return Err(StoreError::Fs(Error::Privileged));
+        }
         let ghost (durable, flushing) = (self.durable(), self.flushing());
         self.pwrite_within(
             vol,
@@ -323,13 +330,19 @@ impl<D: Disk> Store<D> {
     }
 
     /// `ptruncate_within` under the tightest contract.
-    pub fn ptruncate(&mut self, vol: Vol, ino: Ino, len: u64, mtime: u64) -> (done: Result<(), StoreError>)
+    pub fn ptruncate(&mut self, vol: Vol, ino: Ino, len: u64, mtime: u64, fsetid: bool) -> (done: Result<
+        (),
+        StoreError,
+    >)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            done is Ok ==> ptruncate_in(old(self)@, vol, ino, len, mtime) == Ok::<Space, Error>(final(self)@),
+            done is Ok ==> ptruncate_by(old(self)@, vol, ino, len, mtime, fsetid) == Ok::<Space, Error>(final(self)@),
     {
+        if !fsetid && self.lends(vol, ino)? {
+            return Err(StoreError::Fs(Error::Privileged));
+        }
         let ghost (durable, flushing) = (self.durable(), self.flushing());
         self.ptruncate_within(
             vol,

@@ -260,11 +260,19 @@ impl Mount {
         let at = link(parent, checked(name)?);
         let mut state = self.engine.lock();
         let (ino, time) = (state.alloc_ino(), now());
+        // A set-group-ID directory gives what is made in it its group, and
+        // a directory made in it the bit.
+        let above = state.node(vol, parent).ok_or(libc::ENOENT)?.meta;
+        let (mode, gid) = match (above.mode & libc::S_ISGID != 0, dir) {
+            (true, true) => (mode | libc::S_ISGID, above.gid),
+            (true, false) => (mode, above.gid),
+            (false, _) => (mode, header.gid),
+        };
         let meta = Meta {
             mode,
             rdev,
             uid: header.uid,
-            gid: header.gid,
+            gid,
             mtime: time,
             ctime: time,
         };
@@ -275,7 +283,7 @@ impl Mount {
             meta,
         };
         state.edit(vol, create).map_err(errno)?;
-        if let Err(e) = state.write(vol, ino, 0, content, meta.mtime) {
+        if let Err(e) = state.write(vol, ino, 0, content, meta.mtime, true) {
             // A symlink without its target must not stay behind.
             let _ = state.edit(vol, Edit::Unlink { at, time });
             self.engine.reap_if_unreferenced(&mut state, vol, ino);
@@ -374,11 +382,9 @@ impl Mount {
         self.changeable(&state, header, key)?;
         let (vol, ino) = within(key)?;
         let time = now();
-        if has(FATTR_SIZE | FATTR_UID | FATTR_GID) {
-            (state.unprivilege(vol, ino, has(FATTR_KILL_SUIDGID), time)).map_err(errno)?;
-        }
         if has(FATTR_SIZE) {
-            state.truncate(vol, ino, set.size, time).map_err(errno)?;
+            let fsetid = !has(FATTR_KILL_SUIDGID);
+            (state.truncate(vol, ino, set.size, time, fsetid)).map_err(errno)?;
         }
         let old = state.node(vol, ino).ok_or(libc::ENOENT)?.meta;
         let meta = Meta {
@@ -677,10 +683,8 @@ impl Serve for Mount {
             Op::Write { args, data } => {
                 let (vol, ino) = within(self.key(id)?)?;
                 let mut state = self.engine.lock();
-                let ids = args.io_flags & WRITE_KILL_SUIDGID != 0;
-                let time = now();
-                state.unprivilege(vol, ino, ids, time).map_err(errno)?;
-                (state.write(vol, ino, args.offset, data, time)).map_err(errno)?;
+                let fsetid = args.io_flags & WRITE_KILL_SUIDGID == 0;
+                (state.write(vol, ino, args.offset, data, now(), fsetid)).map_err(errno)?;
                 out.put(&WriteOut {
                     size: data.len() as u32,
                     padding: 0,

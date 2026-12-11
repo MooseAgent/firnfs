@@ -4,7 +4,7 @@
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 429 verified, 0 errors
+verification results:: 440 verified, 0 errors
 ```
 
 The crate contains no `assume` and no `admit`. What it does take on trust is listed under [Assumptions](#assumptions).
@@ -33,7 +33,7 @@ A set-uid or set-gid file runs with its owner's or its group's identity, so its 
 - Only `SetMeta` changes a node's mode, owner or group. No write, truncate, link or rename does (`only_set_meta_resets`).
 - Only `Write` and `Truncate` change a file's bytes (`only_writes_rewrite`).
 - A new owner or group leaves a file without set-id bits (`new_owner_is_plain`), and a new file starts without them whatever mode it was created with (`born_plain`).
-- `Store::pwrite` and `Store::ptruncate` refuse a caller who may not keep set-id bits when the file has them, and change nothing (`set_id_bytes_are_kept`, and the two functions' contracts).
+- `Store::pwrite` and `Store::truncate` refuse a caller who may not keep set-id bits when the file has them, and change nothing (`set_id_bytes_are_kept`, and the two functions' contracts).
 
 Together: the bytes under a set-id bit change only at the hands of a caller the kernel trusts to keep it, and the mode the kernel was last told is the mode the file has.
 
@@ -42,7 +42,9 @@ Together: the bytes under a set-id bit change only at the hands of a caller the 
 - The in-memory volumes do what the model prescribes for every operation: the same new state on success, the same error and an unchanged state on failure (`tree/fs.rs`, `tree/volumes.rs`).
 - File contents are part of that. A file is a map from blocks to device extents, and its bytes are defined by reading those extents from the device (`tree/file.rs`).
 - `lookup` and `read` return what the model says, with `read` fetching the bytes from the device (`model/query.rs`, `tree/fs.rs`, `store/store.rs`).
-- A write or a truncation at any offset does what `pwrite` and `ftruncate` do (`model/posix.rs`, `store/posix.rs`). The tree only replaces whole blocks, so the store widens a change to the block edges with the bytes already there, and the proof says the widened change is the one that was asked for.
+- A write at any offset does what `pwrite` does (`model/posix.rs`, `store/posix.rs`). The tree only replaces whole blocks, so the store widens a write to the block edges with the bytes already there, and the proof says the widened write is the one that was asked for.
+- A truncation at any length is one operation of the model. It shortens the entry of the block it ends in and moves no data (`File::resize`).
+- A store operation that returns an error has changed nothing, unless the device itself failed (the contracts of `mutate`, `pwrite` and `truncate`). A write checks that it applies, puts its data in free blocks that nothing names yet, and only then records it. The proof says that a piece placed this way cannot be refused (`piece_applies`), so a write cannot stop half way.
 
 ### Crashes
 
@@ -67,7 +69,7 @@ Together: the bytes under a set-id bit change only at the hands of a caller the 
   - An unflushed write to the body may leave any bytes in its range.
   - A flush makes durable everything written before it began. Bytes written while it runs are not covered by it.
   - An unflushed write to a head slot leaves the old head, the new one, or bytes whose trailing digest does not match them.
-  - The store learns that a flush finished from a token that only waiting on that flush produces.
+  - A disk's flush reports success only when the flush is done. The store takes that report only through a ticket that names the store and the flush it was cut for.
 - `disk/file.rs` implements that model over a file. It has no proof.
 - BLAKE3, in two ways (`hash.rs`). The `blake3` crate computes it, with no proof. And the proof assumes that two different inputs never have the same digest. That is false as mathematics and is the standard cryptographic assumption: nobody can find such a pair.
 - The hash of a name (`digest.rs`) is the standard library's SipHash under a random key. The proof assumes only that equal names hash alike while the process runs.

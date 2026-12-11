@@ -65,7 +65,7 @@ Forks share one page cache for the files they have not changed. The kernel was n
 - A checkpoint rewrites the metadata log: every volume as what sets it apart from its parent. Mount replays it. Both grow with what volumes changed, not with the number of forks or the amount of data.
 - Each log half is 1/64 of the device, at least 1 MiB. What every volume changed has to fit in one half.
 - Space freed by an overwrite, a truncate, an unlink or a drop comes back at the next checkpoint. A full device triggers one.
-- A write that fills the device part-way fails with `ENOSPC` and can leave its first part applied.
+- A write that does not fit fails with `ENOSPC` and changes nothing. A truncation needs no free block.
 - A write that does not cover whole blocks reads the edge blocks first.
 - A filesystem cannot be resized.
 - A volume's usage counts what it changed since it was forked: a file counts by the blocks the volume wrote, and a file it only renamed or chmodded counts as a node with no bytes. There are no quotas.

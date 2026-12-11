@@ -245,7 +245,7 @@ Every edit carries its time. A node's `ctime` is the time of the last edit that 
 
 Operations change the space: an edit in a volume that is not sealed, `Fork`, `Seal`, `Drop`. A fork's number has to be above its parent's, so every line of descent runs down to volume 0. `Drop` refuses a volume that still has forks, so an inherited node always has its owner to be read from.
 
-`Write` starts on a block edge and ends on one or at the end of the file. `Truncate` shrinks only to a block edge. These rules are in the model so that a stored file is always a list of whole blocks.
+`Write` starts on a block edge and ends on one or at the end of the file, so that a stored file is a list of blocks and a write never needs the data it replaces. `Truncate` cuts at any byte: each block entry has its own length, and bytes past it read as zero.
 
 `Rename` refuses to move a directory into itself or anything below it, and leaves two names of one file alone.
 

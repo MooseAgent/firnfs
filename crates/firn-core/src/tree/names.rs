@@ -1,6 +1,6 @@
 #[cfg(verus_keep_ghost)]
 use crate::digest::digest;
-use crate::digest::{mix_more, START};
+use crate::digest::hash;
 use crate::model::Ino;
 use std::collections::BTreeMap;
 use vstd::prelude::*;
@@ -10,29 +10,6 @@ use vstd::std_specs::btree::btree_map_inv;
 verus! {
 
 broadcast use vstd::std_specs::btree::group_btree_axioms;
-
-fn same_bytes(a: &[u8], b: &[u8]) -> (eq: bool)
-    ensures
-        eq == (a@ == b@),
-{
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len()
-        invariant
-            i <= a.len() == b.len(),
-            forall|j: int| 0 <= j < i ==> a@[j] == b@[j],
-        decreases a.len() - i,
-    {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    assert(a@ =~= b@);
-    true
-}
 
 struct Entry {
     name: Vec<u8>,
@@ -53,7 +30,13 @@ fn find(bucket: &Vec<Entry>, name: &[u8]) -> (at: Option<usize>)
             forall|j: int| 0 <= j < i ==> (#[trigger] bucket[j]).name@ != name@,
         decreases bucket.len() - i,
     {
-        if same_bytes(bucket[i].name.as_slice(), name) {
+        let same = bucket[i].name.as_slice() == name;
+        assert(same == (bucket[i as int].name@ == name@)) by {
+            if same {
+                assert(bucket[i as int].name@ =~= name@);
+            }
+        }
+        if same {
             return Some(i);
         }
         i += 1;
@@ -61,8 +44,7 @@ fn find(bucket: &Vec<Entry>, name: &[u8]) -> (at: Option<usize>)
     None
 }
 
-/// A bucket agrees with the map: it is not empty, every entry hashes here
-/// and is in the map with this inode, and no name repeats.
+/// non-empty, all hash here, in map, no repeats
 spec fn agrees(map: Map<Seq<u8>, Ino>, h: u64, bucket: Seq<Entry>) -> bool {
     &&& bucket.len() > 0
     &&& forall|i: int|
@@ -78,8 +60,7 @@ spec fn has(bucket: Seq<Entry>, name: Seq<u8>) -> bool {
     exists|i: int| 0 <= i < bucket.len() && (#[trigger] bucket[i]).name@ == name
 }
 
-/// Directory contents: a hash table whose buckets hang off an ordered map.
-/// The ghost map is the view; the invariant ties the buckets to it.
+/// hash buckets in an ordered map. ghost map is the view
 pub struct Names {
     buckets: BTreeMap<u64, Vec<Entry>>,
     #[allow(dead_code)]
@@ -124,7 +105,7 @@ impl Names {
                 None
             },
     {
-        let bucket = self.buckets.get(&mix_more(START, name))?;
+        let bucket = self.buckets.get(&hash(name))?;
         match find(bucket, name) {
             Some(i) => Some(bucket[i].ino),
             None => None,
@@ -141,7 +122,7 @@ impl Names {
         let ghost key = name@;
         let ghost before = self.buckets@;
         let ghost map = self.map@.insert(key, ino);
-        let h = mix_more(START, name.as_slice());
+        let h = hash(name.as_slice());
         let mut bucket = match self.buckets.remove(&h) {
             Some(bucket) => bucket,
             None => Vec::new(),
@@ -198,7 +179,7 @@ impl Names {
     {
         let ghost key = name@;
         let ghost before = self.buckets@;
-        let h = mix_more(START, name);
+        let h = hash(name);
         let Some(mut bucket) = self.buckets.remove(&h) else {
             assert(self.map@.remove(key) =~= self.map@);
             assert(self.buckets@ =~= before);
@@ -279,11 +260,11 @@ impl Names {
 
 } // verus!
 impl Names {
-    pub fn iter(&self) -> impl Iterator<Item = (&[u8], Ino)> {
-        self.buckets
-            .values()
-            .flatten()
-            .map(|entry| (entry.name.as_slice(), entry.ino))
+    /// hash order, from hash `from` on. a hash is a stable place to resume
+    pub fn from(&self, from: u64) -> impl Iterator<Item = (u64, &[u8], Ino)> {
+        (self.buckets.range(from..)).flat_map(|(hash, bucket)| {
+            (bucket.iter()).map(move |entry| (*hash, entry.name.as_slice(), entry.ino))
+        })
     }
 }
 

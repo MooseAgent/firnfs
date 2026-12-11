@@ -1,16 +1,16 @@
+//! no directory below itself
+
 #[cfg(verus_keep_ghost)]
 use super::{edit::*, laws::*, state::*};
 use vstd::prelude::*;
 
 verus! {
 
-/// Every linked node ranks one above its parent.
 pub open spec fn ranked(t: Tree, rank: spec_fn(Ino) -> nat) -> bool {
     forall|i: Ino| #![trigger parent(t, i)] parent(t, i) matches Some(p) ==> rank(i) == rank(p) + 1
 }
 
-/// Climbing parent links from any node ends: a ranking exists, and each
-/// step up lowers it.
+/// ranking exists, so climbing ends
 pub open spec fn acyclic(t: Tree) -> bool {
     exists|rank: spec_fn(Ino) -> nat| ranked(t, rank)
 }
@@ -64,7 +64,6 @@ proof fn only_dirs_have_nodes_under(t: Tree, top: Ino, i: Ino, fuel: nat)
     }
 }
 
-/// Descending from `top` is the same question one link up.
 pub proof fn descends_steps(t: Tree, top: Ino, i: Ino)
     requires
         parent(t, i) is Some,
@@ -116,8 +115,6 @@ proof fn create_acyclic(t: Tree, by: Vol, at: Entry, ino: Ino, dir: bool, meta: 
     }
 }
 
-/// An edit that leaves every directory its links, or takes them away,
-/// leaves the parents that remain as they were.
 proof fn links_only_shrink(t: Tree, u: Tree)
     requires
         wf(t),
@@ -139,8 +136,7 @@ proof fn links_only_shrink(t: Tree, u: Tree)
     same_parents(t, u);
 }
 
-/// Moving a subtree shifts its ranks to sit one above the new parent. The
-/// new parent keeps its rank because it is not in the subtree.
+/// subtree ranks shift above new parent
 proof fn rename_acyclic(t: Tree, by: Vol, from: Entry, to: Entry, time: u64)
     requires
         wf(t),
@@ -201,7 +197,6 @@ proof fn rename_acyclic(t: Tree, by: Vol, from: Entry, to: Entry, time: u64)
     }
 }
 
-/// No edit closes a loop of parent links.
 pub proof fn edit_preserves_acyclic(t: Tree, by: Vol, e: SpecEdit)
     requires
         wf(t),

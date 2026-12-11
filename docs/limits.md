@@ -2,6 +2,15 @@
 
 What firnfs does differently from other Linux filesystems, and what it cannot do yet. [roadmap.md](roadmap.md) says what is planned.
 
+## Know these first
+
+- The on-disk format will change. An older image is refused, not converted.
+- There is one copy of the metadata. An unreadable sector in the log or under both heads loses every volume.
+- Metadata is held in memory, about 575 bytes per file, and has to fit in one log half.
+- Changes run one at a time across all volumes, and `fsync` on any file commits everything pending. One busy container slows the others.
+- If the server process dies, every container on it loses its root until the filesystem is mounted again.
+- Containers have run only as root, on containerd with runc.
+
 ## Where firnfs is stricter than POSIX requires
 
 - Every operation is crash-atomic, including multi-block writes.
@@ -9,19 +18,34 @@ What firnfs does differently from other Linux filesystems, and what it cannot do
 - Nobody needs to `fsync` a parent directory.
 - A crash leaves all volumes at one moment: a container's files and the layers under it never disagree about when the crash happened.
 
-## Differences from POSIX
+## Differences from Linux filesystems
 
-- With page sharing on, a descriptor opened before a file's first change in its fork keeps reading the file the fork inherited, a change through a read-only descriptor to such a file fails with `ESTALE`, and a first change made from outside a mount namespace takes off a mount that namespace has on the file. See [Sharing between forks](design.md#sharing-between-forks). `--unshared` has none of these.
-- Inode numbers are per volume. Two volumes show the same number for a file one was forked with, on one device number. Tools that walk several volumes at once and match files by device and inode will take a file and its fork's changed copy for one file.
 - A write or truncation of a set-uid or set-gid file by a caller without `CAP_FSETID` fails with `ETXTBSY`. Linux would clear the bits and go on. See [Set-id files](design.md#set-id-files).
 - A file created with set-id bits in its mode starts without them. Set them with `chmod` once the content is written.
+- `fallocate` moves the end of a file and sets nothing aside: a later write into the range can still find the device full. Punching holes and zeroing ranges are refused with `EOPNOTSUPP`. On a set-uid or set-gid file it is refused like an unprivileged write, whoever asks, because the request does not say who does.
+- `fsync` on any file commits every pending operation of every volume, in order. There is one history, so one file cannot become durable ahead of an earlier operation on another.
 - No rename or hard link from one volume to another. Both fail with `EXDEV`.
+- Inode numbers are per volume. Two volumes show the same number for a file one was forked with, on one device number. Tools that walk several volumes at once and match files by device and inode will take a file and its fork's changed copy for one file.
 - No access time. `atime` is reported as `mtime`.
+- The kernel keeps a regular file's size and times and tells the server. Its stamps come from a coarse clock, so two changes a few milliseconds apart can carry the same time.
+- A write the kernel still holds for an open file when its volume is sealed is refused afterwards. See [usage.md](usage.md#writes-held-by-the-kernel).
+- A dropped volume's number cannot be given to a new fork until the filesystem is mounted again. The kernel may still cache what was under it.
 - No POSIX ACLs. The two ACL attribute names are refused, because an ACL would be stored and not enforced. Other extended attributes are stored. A value is at most 64 KiB, and a node's names at most 64 KiB together.
 - No file locks beyond what the kernel does locally.
 - A directory's link count is 1.
+- A listing is in hash order under a key drawn at mount, so its order changes from mount to mount. Two names in one directory with the same hash are listed in one reply, and a program whose buffer ends between them misses the second. See [Directories](design.md#directories).
 - Permission checks are done by the kernel (`default_permissions`).
-- `fsync` on any file commits every pending operation of every volume, in order. There is one history, so one file cannot become durable ahead of an earlier operation on another.
+
+## Page sharing
+
+Forks share one page cache for the files they have not changed. The kernel was not designed for that, and it has costs. `firnfs mount --unshared` has none of them. [Sharing between forks](design.md#sharing-between-forks) explains why they happen.
+
+- Opening a file costs a round trip to the server.
+- When a fork first changes a file that has several names, its other names in that fork follow a moment later. Until the kernel has dropped them they show the file as the fork inherited it, content and link count. The window is the time one message takes to reach the kernel; the tests wait for it. See [roadmap.md](roadmap.md#before-it-holds-data-you-care-about).
+- When a fork removes, renames or links a name of a file it shares, the change time the kernel shows for that file moves in the other forks as well, until the kernel drops the inode. The stored time and every other attribute stay as they were.
+- A descriptor opened before a file's first change in its fork keeps reading the file the fork inherited.
+- A change through a read-only descriptor to a file the fork has not changed yet fails with `ESTALE`. The same change by path works. `systemd-tmpfiles` changes modes this way, so its `z` and `Z` lines fail on files that came with the image, with "Stale file handle". systemd itself boots and reports `running`.
+- A first change to a file made from outside a mount namespace takes off a mount that namespace has on the file. For a container that means a write from the host to a file such as `/etc/hosts` in the container's volume. We have not seen containerd or runc do this to a running container.
 
 ## Memory
 
@@ -33,7 +57,7 @@ What firnfs does differently from other Linux filesystems, and what it cannot do
 
 ## Concurrency
 
-- Changes run one at a time across all volumes. Reads run in parallel with each other, not with a change. One busy container slows the others.
+- Changes run one at a time across all volumes. Reads run in parallel with each other, not with a change.
 - Operations of every volume wait while a checkpoint is in progress. They do not wait for a commit's flush, only for its two short steps.
 
 ## Space and the log
@@ -44,6 +68,7 @@ What firnfs does differently from other Linux filesystems, and what it cannot do
 - A write that fills the device part-way fails with `ENOSPC` and can leave its first part applied.
 - A write that does not cover whole blocks reads the edge blocks first.
 - A filesystem cannot be resized.
+- A volume's usage counts what it changed since it was forked: a file counts by the blocks the volume wrote, and a file it only renamed or chmodded counts as a node with no bytes. There are no quotas.
 
 ## Failures
 
@@ -55,10 +80,8 @@ What firnfs does differently from other Linux filesystems, and what it cannot do
 ## Containers
 
 - Containers have run as root on containerd with runc: see [usage.md](usage.md#containerd) for what the test covers. Rootless containers and user namespaces have not been tried, and the server does not ask the kernel for id-mapped mounts. Docker and Kubernetes have not been tried.
-- With page sharing on, `systemd-tmpfiles` fails on `z` and `Z` lines for files that came with the image, with "Stale file handle". systemd boots and reports `running`. An image whose services depend on those lines needs `--unshared`.
-- With page sharing on, writing to a file in a container's volume from the host takes off a mount the container has on that file. We have not seen containerd or runc do this to a running container.
+- An image whose services depend on `systemd-tmpfiles` `z` or `Z` lines needs `--unshared`. See [Page sharing](#page-sharing).
 - containerd removes a snapshot in the background, so a removed container's volume is dropped a moment after the removal returns.
-- There is no accounting of what a volume holds alone. The snapshotter measures usage by walking the tree.
 - A snapshot's name and its volume are recorded in two places, containerd's database and the filesystem. A crash between the two can leave a volume no snapshot names. It is dropped when its number comes round again.
 
 ## Platform

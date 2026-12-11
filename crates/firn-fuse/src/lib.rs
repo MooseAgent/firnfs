@@ -1,12 +1,6 @@
-//! The FUSE protocol, spoken directly to the kernel.
-//!
-//! Requests arrive over `/dev/fuse`. Where the kernel offers it, they move
-//! to io_uring queues, one per CPU, each served by a thread pinned to that
-//! CPU. A request is then answered on the core its caller runs on, which
-//! avoids a cross-core wakeup in each direction.
-//!
-//! Nothing here is verified. It is trusted to carry requests and replies
-//! unchanged.
+//! FUSE protocol, direct to kernel. trusted, unverified.
+//! `/dev/fuse`: several reader threads.
+//! io_uring when offered: one pinned thread per CPU, no cross-core wakeup
 
 pub mod abi;
 mod mount;

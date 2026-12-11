@@ -1,10 +1,7 @@
-//! Runs the store against a device that fails at a chosen call and then
-//! crashes the way the model allows: a head slot written since the last
-//! flush keeps its old head, takes the new one or is torn between them, and
-//! every unflushed sector of the body holds its new bytes or garbage.
-//!
-//! The proofs already cover this. The test covers what they do not: the
-//! erased build, and that the model's crash states are the ones exercised.
+//! store on a device that fails at a chosen call,
+//! then crashes as the model allows.
+//! recovery must give a state the run could legally leave
+//! proofs cover this. test covers the erased build
 
 use firn_core::disk::{Crashed, Disk, Done, IoError, Pending};
 use firn_core::model::{Edit, Ino, Link, Meta, Op, Vol, BLOCK, ROOT, SCRATCH};
@@ -31,8 +28,7 @@ impl Rng {
     }
 }
 
-/// A shared handle, so the test can still reach the device after the store
-/// takes ownership of it.
+/// shared: test reaches the device after the store owns it
 #[derive(Clone)]
 struct SimDisk(Rc<RefCell<Sim>>);
 
@@ -43,9 +39,9 @@ struct Sim {
     body: Vec<u8>,
     stable: Vec<u8>,
     dirty: Vec<bool>,
-    /// Offsets written since a flush began, while one is in progress.
+    /// written during flush in progress
     late: Option<Vec<bool>>,
-    /// Device calls left before every call fails.
+    /// calls left before every call fails
     budget: usize,
 }
 
@@ -73,7 +69,7 @@ impl SimDisk {
         })))
     }
 
-    /// Flips one stored bit, as a failing medium would.
+    /// flips one stored bit
     fn rot(&self, pick: impl FnOnce(&mut Sim) -> &mut u8) {
         *pick(&mut self.0.borrow_mut()) ^= 1;
     }
@@ -96,8 +92,7 @@ impl SimDisk {
             }
         };
         let head = [slot(0), slot(1)];
-        // Each sector written since the last flush made it whole or not at
-        // all, so a crash can keep a batch's log and lose its data.
+        // per sector, all or nothing: crash may keep log, lose data
         let made_it: Vec<bool> = (0..=sim.body.len() / SECTOR)
             .map(|_| rng.below(2) == 0)
             .collect();
@@ -153,7 +148,7 @@ impl Disk for SimDisk {
     > {
         let mut sim = self.0.borrow_mut();
         assert!(sim.late.is_none() && sim.head[slot as usize] == sim.stable_head[slot as usize]);
-        // A failed write may still reach the device.
+        // failed write may still land
         sim.head[slot as usize] = head.to_vec();
         sim.spend()
     }
@@ -199,7 +194,7 @@ type Nodes = Vec<(
     Result<Vec<u8>, Vec<(Vec<u8>, Ino)>>,
 )>;
 
-/// Every volume: its name, whether it is sealed, its parent, its nodes.
+/// name, sealed, parent, nodes
 type Dump = Vec<(Vol, bool, Vol, Nodes)>;
 
 fn dump(store: &Store<SimDisk>) -> Dump {
@@ -213,7 +208,8 @@ fn dump(store: &Store<SimDisk>) -> Dump {
                 Body::File(_) => Ok(store.read(vol, ino, 0, usize::MAX).expect("read")),
                 Body::Dir(names) => {
                     let mut listed: Vec<_> = names
-                        .iter()
+                        .from(0)
+                        .map(|(_, name, ino)| (name, ino))
                         .map(|(name, ino)| (name.to_vec(), ino))
                         .collect();
                     listed.sort();
@@ -232,7 +228,6 @@ fn dump(store: &Store<SimDisk>) -> Dump {
     store.vols().iter().map(volume).collect()
 }
 
-/// Names for new inodes and volumes.
 struct Fresh {
     ino: Ino,
     vol: Vol,
@@ -247,14 +242,13 @@ impl Fresh {
     }
 }
 
-/// One random operation. Model errors and a full device are expected
-/// outcomes; anything else is passed up.
+/// model errors and full device are expected. rest passed up
 fn step(rng: &mut Rng, store: &mut Store<SimDisk>, fresh: &mut Fresh) -> Result<(), StoreError> {
     let vols: Vec<(Vol, bool)> = (store.vols().iter())
         .map(|(vol, volume)| (vol, volume.sealed))
         .collect();
     let open: Vec<Vol> = (vols.iter().filter(|v| !v.1).map(|v| v.0)).collect();
-    // Mostly a volume that can change, sometimes any.
+    // mostly an open volume
     let vol = if open.is_empty() || rng.below(8) == 0 {
         vols[rng.below(vols.len() as u64) as usize].0
     } else {
@@ -309,8 +303,7 @@ fn edit(
         },
     );
     let key = name();
-    // Half the modes are a regular file's, set-id bits and all, and owners
-    // change, so the rules for the identity a file lends come into play.
+    // set-id modes and changing owners: privilege rules in play
     let mode = match rng.below(2) {
         0 => 0o100000 | rng.next() as u32 & 0o7777,
         _ => rng.next() as u32,
@@ -324,7 +317,7 @@ fn edit(
         ctime: rng.next(),
     };
     let time = rng.next();
-    // Offsets and sizes land on block edges about half the time.
+    // block edges about half the time
     let ragged = |rng: &mut Rng| {
         rng.below(4) * BLOCK
             + if rng.below(2) == 0 {
@@ -368,17 +361,13 @@ fn edit(
     store.mutate(&Op::Edit { vol, edit })
 }
 
-/// A failed commit may already have written its head, so a crash may
-/// recover the state it was committing.
+/// failed commit may have written its head
 fn io(e: StoreError) {
     assert!(matches!(e, StoreError::Io), "{e:?}");
 }
 
-/// A commit in steps, as the shell does it, with operations running during
-/// each flush. A batch that leaves operations out takes a second round.
-///
-/// `trail` holds the states a crash may recover: the durable one, then the
-/// state at each seal since. Its last entry is the state at this call.
+/// commit in steps as the shell does, ops during each flush.
+/// `trail`: states a crash may recover
 fn pipeline(
     rng: &mut Rng,
     store: &mut Store<SimDisk>,
@@ -406,15 +395,12 @@ fn pipeline(
     Ok(())
 }
 
-/// Runs a seeded workload on a device that fails after `budget` calls, then
-/// crashes it. Returns whether the device failed, the crashed device, and
-/// the trees recovery may legally produce.
+/// returns: device failed, crashed device, legal recoveries
 fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
     let mut rng = Rng(seed);
     let disk = SimDisk::new(1 << 20);
     let mut store = Store::format(disk.clone()).unwrap();
-    // Some seeds hash no data, some little, so that batches also commit
-    // by waiting for a flush.
+    // vary hash budget: some batches wait for a flush
     match seed % 3 {
         0 => store.set_hash_budget(0),
         1 => store.set_hash_budget(2 * BLOCK),
@@ -468,9 +454,8 @@ fn recovery_after_a_crash_at_any_device_call_is_a_committed_tree() {
     }
 }
 
-/// A process death keeps unsynced writes in the page cache, so the next
-/// mount reads a head a later power loss may still undo. The mount then
-/// checkpoints into the half that undone head names.
+/// process death keeps unsynced writes: mount reads a head
+/// power loss may still undo, then checkpoints into its half
 #[test]
 fn a_power_loss_after_a_killed_checkpoint_and_a_remount_is_a_committed_tree() {
     for seed in 1..=20 {
@@ -532,9 +517,7 @@ fn checkpoint_keeps_the_tree_and_shortens_the_log() {
     assert_eq!(dump(&recovered), before);
 }
 
-/// The planner writes each volume as a fork and what sets it apart. A
-/// wrong plan fails the checkpoint, so many volumes in many shapes all
-/// have to come through.
+/// wrong plan fails the checkpoint: many shapes must pass
 #[test]
 fn checkpoint_rebuilds_every_volume() {
     for seed in 1..=40 {
@@ -560,10 +543,7 @@ fn checkpoint_rebuilds_every_volume() {
     }
 }
 
-/// A file's block map is kept in chunks that forks share, and a checkpoint
-/// restates a changed file by the blocks that changed. Here a file of
-/// several chunks is written over, cut and grown through a chain of
-/// forks, and every volume has to come through checkpoints and a crash.
+/// multi-chunk file overwritten, cut, grown across checkpoints
 #[test]
 fn a_checkpoint_restates_a_big_file_by_what_changed() {
     for seed in 1..=4 {
@@ -617,8 +597,7 @@ fn a_checkpoint_restates_a_big_file_by_what_changed() {
                 } else {
                     rng.below(BLOCK)
                 };
-                // Half the changes land on the blocks either side of a
-                // chunk's edge.
+                // half the changes straddle a chunk edge
                 let block = match rng.below(2) {
                     0 => 512 * (1 + rng.below(2)) - rng.below(2),
                     _ => rng.below(1400),
@@ -647,9 +626,7 @@ fn a_checkpoint_restates_a_big_file_by_what_changed() {
     }
 }
 
-/// Damage to the newest batch or its head looks like a crash that tore
-/// them, so recovery falls back to the commit before. Damage to anything
-/// older is reported.
+/// damage to newest batch or head: fall back. older: reported
 #[test]
 fn a_flipped_bit_rolls_back_the_newest_commit_or_is_reported() {
     let mut rng = Rng(3);
@@ -694,8 +671,7 @@ fn a_flipped_bit_rolls_back_the_newest_commit_or_is_reported() {
     }
 }
 
-/// The layout follows from the size of the device, so the same bytes on a
-/// device of another size are not the same filesystem.
+/// layout follows device size: other size, other filesystem
 #[test]
 fn a_device_of_another_size_is_refused() {
     let mut rng = Rng(11);

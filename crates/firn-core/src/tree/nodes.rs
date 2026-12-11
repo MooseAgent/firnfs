@@ -1,6 +1,4 @@
-//! The nodes of a tree: a map from inode to node that copies in constant
-//! time. A copy shares everything with its source until one of them
-//! changes, and a change copies one path from the root.
+//! inode map, O(1) copy. change copies one root path
 
 use super::arc::{edit, own, shared};
 use super::node::Node;
@@ -15,14 +13,13 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Slots per level. Eleven levels of 64 cover every inode.
+/// eleven levels of 64 cover u64
 const FAN: usize = 64;
 
-/// Inodes under one slot of the root.
+/// inodes under one root slot
 const TOP: u64 = 0x1000_0000_0000_0000;
 
-/// One level of the map. `span` inodes lie under each slot: a level with
-/// `span` one holds nodes in `vals`, any other holds levels in `kids`.
+/// span 1: nodes in `vals`. else levels in `kids`
 pub struct Level {
     kids: Vec<Option<Arc<Level>>>,
     vals: Vec<Option<Arc<Node>>>,
@@ -50,7 +47,7 @@ spec fn find(l: Level, span: nat, key: nat) -> Option<Node>
     }
 }
 
-/// A power of 64: what `span` is at some level.
+/// power of 64
 spec fn tiered(span: nat) -> bool
     decreases span,
 {
@@ -80,8 +77,6 @@ proof fn slot_in_range(span: nat, key: nat)
     lemma_div_multiples_vanish(64, span as int);
 }
 
-/// Two keys under one level are equal when they pick the same slot and
-/// agree below it.
 proof fn key_splits(span: nat, a: nat, b: nat)
     requires
         span > 0,
@@ -121,7 +116,6 @@ fn blank(span: u64) -> (l: Level)
     Level { kids, vals }
 }
 
-/// Whether the level holds nothing. Never a false positive.
 fn hollow(l: &Level, span: u64) -> (yes: bool)
     requires
         wf(*l, span as nat),
@@ -180,7 +174,6 @@ fn seek(l: &Level, span: u64, key: u64) -> (found: Option<&Node>)
     }
 }
 
-/// Puts `val` at `key` and returns what was there.
 fn set(l: &mut Level, span: u64, key: u64, val: Option<Arc<Node>>) -> (was: Option<Arc<Node>>)
     requires
         wf(*old(l), span as nat),
@@ -222,7 +215,7 @@ fn set(l: &mut Level, span: u64, key: u64, val: Option<Arc<Node>>) -> (was: Opti
         let clearing = val.is_none();
         let was = set(edit(&mut kid), span / 64, key % span, val);
         let ghost after = kid;
-        // An emptied level goes, so that equal maps have equal shapes.
+        // emptied level goes: equal maps, equal shapes
         l.kids[at] = if clearing && hollow(kid.as_ref(), span / 64) {
             None
         } else {
@@ -264,7 +257,6 @@ fn set(l: &mut Level, span: u64, key: u64, val: Option<Arc<Node>>) -> (was: Opti
     }
 }
 
-/// What two maps hold at one key, compared by `Node::same_but_names`.
 spec fn alike(a: Option<Node>, b: Option<Node>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a.alike(&b),
@@ -273,8 +265,7 @@ spec fn alike(a: Option<Node>, b: Option<Node>) -> bool {
     }
 }
 
-/// Whether two levels hold alike nodes at the same keys. Never a false
-/// positive. Levels the two share are not walked.
+/// shared levels not walked
 fn levels_alike(a: &Level, b: &Level, span: u64) -> (yes: bool)
     requires
         wf(*a, span as nat),
@@ -362,7 +353,6 @@ fn levels_alike(a: &Level, b: &Level, span: u64) -> (yes: bool)
     true
 }
 
-/// `alike`, on a device holding `body`.
 spec fn alike_on(a: Option<Node>, b: Option<Node>, body: Seq<u8>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => crate::model::same_but_names(a.model(body), b.model(body)),
@@ -371,10 +361,7 @@ spec fn alike_on(a: Option<Node>, b: Option<Node>, body: Seq<u8>) -> bool {
     }
 }
 
-/// `levels_alike` for two levels that each came from another by a few
-/// changes, when those two others are known to be alike. Where `a` still
-/// shares with `was_a` and `b` with `was_b`, nothing is walked: the time
-/// taken follows what changed, not what the levels hold.
+/// since-fork compare: still-shared levels not walked
 fn levels_alike_since(
     a: &Level,
     was_a: &Level,
@@ -564,7 +551,6 @@ impl Nodes {
         Nodes { root: Arc::new(blank(TOP)), count: 0, map: Ghost(Map::empty()) }
     }
 
-    /// A copy that shares every level with `self`.
     pub fn fork(&self) -> (nodes: Nodes)
         ensures
             nodes == *self,
@@ -619,8 +605,6 @@ impl Nodes {
         own(was.unwrap())
     }
 
-    /// Whether the two maps have the same inodes and alike nodes at each.
-    /// Never a false positive.
     pub fn alike(&self, other: &Nodes) -> (yes: bool)
         requires
             self.inv(),
@@ -656,9 +640,7 @@ impl Nodes {
         yes
     }
 
-    /// `alike` on a device holding `body`, for two maps that each came
-    /// from another by a few changes, when those two others are alike.
-    /// Takes time in what changed.
+    /// since-fork compare: time in what changed
     pub fn alike_since(&self, was: &Nodes, other: &Nodes, other_was: &Nodes, Ghost(body): Ghost<Seq<u8>>) -> (yes:
         bool)
         requires
@@ -764,7 +746,7 @@ fn differ<'a>(
     out: &mut Vec<Change<'a>>,
 ) {
     for slot in 0..FAN {
-        // Slots of the root past the last inode are never filled.
+        // root slots past last inode never filled
         let at = base.wrapping_add((slot as u64).wrapping_mul(span));
         if span == 1 {
             let val = |l: Option<&'a Level>| l.and_then(|l| l.vals[slot].as_ref());
@@ -785,8 +767,7 @@ fn differ<'a>(
 }
 
 impl Nodes {
-    /// Inodes at which the two maps do not share a node, with the node
-    /// each has. Takes time in what differs, not in what the maps hold.
+    /// time in what differs
     pub fn diff<'a>(&'a self, other: &'a Nodes) -> Vec<Change<'a>> {
         let mut out = Vec::new();
         if !Arc::ptr_eq(&self.root, &other.root) {
@@ -799,7 +780,6 @@ impl Nodes {
         self.count
     }
 
-    /// The largest inode.
     pub fn last(&self) -> Option<Ino> {
         let (mut level, mut span, mut base) = (&*self.root, TOP, 0);
         loop {
@@ -813,7 +793,7 @@ impl Nodes {
         }
     }
 
-    /// Every node, by rising inode.
+    /// rising inode
     pub fn iter(&self) -> impl Iterator<Item = (Ino, &Node)> {
         let mut out = Vec::with_capacity(self.count);
         walk(&self.root, TOP, 0, &mut out);

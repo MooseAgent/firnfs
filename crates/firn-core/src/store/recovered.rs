@@ -1,5 +1,4 @@
-//! What recovery reads from a device: the specification every write is
-//! checked against.
+//! what recovery reads: the spec every write is checked against
 
 #[cfg(verus_keep_ghost)]
 use super::crash::*;
@@ -27,19 +26,17 @@ use vstd::prelude::*;
 
 verus! {
 
-/// The first `len` bytes of the log in `half`.
 pub open spec fn log_in(body: Seq<u8>, half: u64, len: u64) -> Seq<u8> {
     let at = Layout::of(body.len()).log_at(half);
     body.subrange(at, at + len)
 }
 
-/// The log in `half` between two lengths.
 pub open spec fn tail_in(body: Seq<u8>, half: u64, from: u64, to: u64) -> Seq<u8> {
     let at = Layout::of(body.len()).log_at(half);
     body.subrange(at + from, at + to)
 }
 
-/// The data a run of operations refers to, end to end in log order.
+/// in log order
 pub open spec fn batch_data(ops: Seq<SpecStoredOp>, body: Seq<u8>) -> Seq<u8>
     decreases ops.len(),
 {
@@ -54,10 +51,8 @@ pub open spec fn fit(ops: Seq<SpecStoredOp>, size: nat) -> bool {
     forall|i: int| 0 <= i < ops.len() ==> extent(#[trigger] ops[i]).within(size)
 }
 
-/// The history a head stands for, if the device bears it out: the log
-/// hashes to what the head says, and so does the data of the batch the
-/// head commits. The log before the batch was durable when the head was
-/// written, so its data is not hashed again.
+/// log and batch data must hash to head's digests.
+/// log before batch was durable already: not rehashed
 pub open spec fn accepted(h: Head, body: Seq<u8>) -> Option<Seq<SpecOp>> {
     if h.size == body.len() && h.flags == 0 && h.half <= 1 && h.safe <= h.len <= Layout::of(body.len()).room
         && blake3(log_in(body, h.half, h.len)) == h.log {
@@ -74,8 +69,7 @@ pub open spec fn accepted(h: Head, body: Seq<u8>) -> Option<Seq<SpecOp>> {
     }
 }
 
-/// The history recovery reads from a crashed device: that of the newer
-/// head if the device bears it out, else that of the older one.
+/// newer head if it checks out, else older
 pub open spec fn recovered(c: Crashed) -> Option<Seq<SpecOp>> {
     match (dec_head(c.head[0]), dec_head(c.head[1])) {
         (Some(x), Some(y)) => {
@@ -114,8 +108,6 @@ pub(super) proof fn batch_len(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     }
 }
 
-/// Two bodies that agree on every extent of `ops` give the same batch
-/// data and the same model operations.
 pub(super) proof fn same_extents_same_batch(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     requires
         forall|i: int| 0 <= i < ops.len() ==> extent(#[trigger] ops[i]).of(a) == extent(ops[i]).of(b),
@@ -135,8 +127,7 @@ pub(super) proof fn same_extents_same_batch(ops: Seq<SpecStoredOp>, a: Seq<u8>, 
     }
 }
 
-/// The converse: the extents have known lengths, so equal batch data
-/// splits into equal extents.
+/// converse: extent lengths known
 pub(super) proof fn same_batch_same_extents(ops: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     requires
         a.len() == b.len(),
@@ -168,7 +159,6 @@ pub(super) proof fn same_batch_same_extents(ops: Seq<SpecStoredOp>, a: Seq<u8>, 
     }
 }
 
-/// How a history that ends in the first `n` of `ops` reads.
 pub(super) proof fn reads_split(kept: Seq<SpecStoredOp>, ops: Seq<SpecStoredOp>, n: int, body: Seq<u8>)
     requires
         0 <= n <= ops.len(),
@@ -182,7 +172,6 @@ pub(super) proof fn reads_split(kept: Seq<SpecStoredOp>, ops: Seq<SpecStoredOp>,
     assert(resolve_all(ops.take(n), body) + resolve_all(ops.skip(n), body) =~= resolve_all(ops, body));
 }
 
-/// A log that ends in two runs, split where they meet.
 pub(super) proof fn log_splits(body: Seq<u8>, half: u64, safe: u64, len: u64, front: Seq<u8>, a: Seq<u8>, b: Seq<u8>)
     requires
         Layout::of(body.len()).log_at(half) + len <= body.len(),
@@ -200,7 +189,6 @@ pub(super) proof fn log_splits(body: Seq<u8>, half: u64, safe: u64, len: u64, fr
     assert(whole.subrange(safe as int, len as int) =~= b);
 }
 
-/// Histories read end to end.
 pub(super) proof fn reads_append(a: Seq<SpecStoredOp>, b: Seq<SpecStoredOp>, body: Seq<u8>)
     ensures
         resolve_all(a + b, body) == resolve_all(a, body) + resolve_all(b, body),
@@ -208,8 +196,6 @@ pub(super) proof fn reads_append(a: Seq<SpecStoredOp>, b: Seq<SpecStoredOp>, bod
     assert(resolve_all(a + b, body) =~= resolve_all(a, body) + resolve_all(b, body));
 }
 
-/// Operations found in `all` read the same from two bodies that agree on
-/// every extent of `all`.
 pub(super) proof fn same_members(all: Seq<SpecStoredOp>, part: Seq<SpecStoredOp>, a: Seq<u8>, b: Seq<u8>)
     requires
         forall|i: int| 0 <= i < part.len() ==> all.contains(#[trigger] part[i]),
@@ -225,8 +211,6 @@ pub(super) proof fn same_members(all: Seq<SpecStoredOp>, part: Seq<SpecStoredOp>
     same_extents_same_batch(part, a, b);
 }
 
-/// A run of operations inside `all` reads the same from two bodies that
-/// agree on every extent of `all`.
 pub(super) proof fn same_part(all: Seq<SpecStoredOp>, part: Seq<SpecStoredOp>, lo: int, a: Seq<u8>, b: Seq<u8>)
     requires
         0 <= lo,

@@ -1,12 +1,7 @@
-//! The device as the proofs see it.
-//!
-//! Trusted: this model is an assumption about hardware and the kernel. A
-//! device has two small head slots and a body. An unflushed write to the
-//! body may leave any bytes in the range it touched. An unflushed write to
-//! a slot may leave the old head, the new one, or bytes that do not pass
-//! for a head.
+//! device model. trusted: assumption about hardware and kernel.
+//! unflushed body write: any bytes in range.
+//! unflushed slot write: old head, new head, or unsealed junk
 
-#[cfg(verus_keep_ghost)]
 #[cfg(verus_keep_ghost)]
 use crate::hash::sealed;
 #[cfg(verus_keep_ghost)]
@@ -19,13 +14,12 @@ mod file;
 
 pub use file::FileDisk;
 
-/// A flush that has begun. Waiting for it needs no access to the device,
-/// so other work can use the device meanwhile.
+/// waiting needs no device access
 pub struct Pending {
     wait: Box<dyn FnOnce() -> Result<(), IoError>>,
 }
 
-/// Proof that a flush finished. Only `Pending::wait` makes one.
+/// only `Pending::wait` makes one
 pub struct Done {
     _made_by_wait: (),
 }
@@ -45,22 +39,20 @@ impl Pending {
 verus! {
 
 pub ghost struct DiskView {
-    /// The two head slots as read back now.
+    /// as read now
     pub head: Seq<Seq<u8>>,
-    /// The head slots as of the last flush.
+    /// as of last flush
     pub stable_head: Seq<Seq<u8>>,
-    /// Body as read back now.
+    /// as read now
     pub body: Seq<u8>,
-    /// Body as of the last sync.
+    /// as of last sync
     pub stable: Seq<u8>,
-    /// Body offsets written since the last sync.
+    /// written since last sync
     pub dirty: Set<int>,
-    /// While a flush is in progress, the body offsets written since it
-    /// began. The flush does not cover those.
+    /// written during flush in progress: not covered
     pub late: Option<Set<int>>,
 }
 
-/// What is on the device after a crash.
 pub ghost struct Crashed {
     pub head: Seq<Seq<u8>>,
     pub body: Seq<u8>,
@@ -71,10 +63,7 @@ impl DiskView {
         self.head.len() == 2 && self.stable_head.len() == 2 && self.stable.len() == self.body.len()
     }
 
-    /// What a crash may leave in slot `k`: what the last flush made
-    /// durable, or, if the slot was written since, the new head or a torn
-    /// mix. A torn slot is not sealed: its last bytes are not the digest
-    /// of the rest. That is the assumption that replaces an atomic write.
+    /// torn slot is never sealed: replaces atomic write
     pub open spec fn slot_may(self, k: int, found: Seq<u8>) -> bool {
         found == self.stable_head[k] || (self.head[k] != self.stable_head[k] && (found == self.head[k]
             || !sealed(found)))
@@ -90,7 +79,7 @@ impl DiskView {
             0 <= i < c.body.len() && !self.dirty.contains(i) ==> c.body[i] == self.stable[i]
     }
 
-    /// Nothing is in flight: a crash leaves exactly what is read back now.
+    /// nothing in flight
     pub open spec fn quiet(self) -> bool {
         &&& self.stable_head == self.head
         &&& self.dirty == Set::<int>::empty()
@@ -117,7 +106,7 @@ impl DiskView {
         DiskView { head: self.head.update(k, head), ..self }
     }
 
-    /// A flush with nothing written while it ran.
+    /// flush with nothing written meanwhile
     pub open spec fn sync(self) -> DiskView {
         DiskView { stable_head: self.head, stable: self.body, dirty: Set::empty(), late: None, ..self }
     }
@@ -126,8 +115,7 @@ impl DiskView {
         DiskView { late: Some(Set::empty()), ..self }
     }
 
-    /// The flush made durable what was written before it began. Offsets
-    /// written since then stay as they were: possibly torn.
+    /// writes since flush began stay possibly torn
     pub open spec fn flush_end(self) -> DiskView {
         let late = self.late.unwrap();
         DiskView {
@@ -147,8 +135,7 @@ impl DiskView {
         }
     }
 
-    /// `bytes` sit at `at`, on stable storage, with no write over them in
-    /// flight.
+    /// on stable storage, no write over them in flight
     pub open spec fn holds(self, at: int, bytes: Seq<u8>) -> bool {
         let end = at + bytes.len();
         &&& 0 <= at
@@ -265,12 +252,10 @@ pub struct ExDone(Done);
 
 pub assume_specification[ Pending::wait ](pending: Pending) -> Result<Done, IoError>;
 
-/// Addresses below `n`, as a predicate value.
 pub open spec fn below(n: nat) -> spec_fn(int) -> bool {
     |i: int| 0 <= i < n
 }
 
-/// A run of bytes in the body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Extent {
     pub addr: u64,
@@ -287,10 +272,7 @@ impl Extent {
     }
 }
 
-/// Every write names the crash states its caller allows, and must show
-/// that each state the write can leave is among them. Callers cannot
-/// forge `allowed`, so a write that type-checks is one whose crash states
-/// were proved acceptable.
+/// write must prove its crash states are in `allowed`
 pub trait Disk: Sized {
     spec fn model(&self) -> DiskView;
 
@@ -324,8 +306,7 @@ pub trait Disk: Sized {
             done is Ok ==> final(self).model() == old(self).model().write(off as int, data@),
     ;
 
-    /// At most one write to a slot between flushes, and none while a flush
-    /// is in progress.
+    /// one write per slot between flushes, none during
     fn write_head(&mut self, slot: u64, head: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done:
         Result<(), IoError>)
         requires
@@ -344,8 +325,7 @@ pub trait Disk: Sized {
             done is Ok ==> final(self).model() == old(self).model().sync(),
     ;
 
-    /// Starts a flush of everything written so far. Trusted: the `Done`
-    /// later given to `flush_end` comes from waiting on this `Pending`.
+    /// trusted: `Done` comes from this `Pending`
     fn flush_begin(&mut self) -> (pending: Pending)
         requires
             old(self).model().late is None,

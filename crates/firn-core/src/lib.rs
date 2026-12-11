@@ -1,8 +1,5 @@
-//! Verified core of firnfs.
-//!
-//! `model` is the specification. The rest is executable code proved against
-//! it, except the device model in `disk` and the planner in `tree`, which
-//! say why they need no proof.
+//! verified core. `model` is the spec.
+//! unproved: `disk` model, planner, blake3, name hash, Arc helpers
 
 use vstd::prelude::*;
 

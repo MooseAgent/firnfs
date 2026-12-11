@@ -16,7 +16,7 @@ pub open spec fn enc_log(ops: Seq<SpecStoredOp>) -> Seq<u8>
     }
 }
 
-/// `None` unless `b` is exactly a sequence of operations.
+/// None unless exactly a sequence of ops
 pub open spec fn dec_log(b: Seq<u8>) -> Option<Seq<SpecStoredOp>>
     decreases b.len(),
 {

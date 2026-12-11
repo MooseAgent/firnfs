@@ -1,3 +1,5 @@
+//! names a committed log
+
 use super::int::*;
 #[cfg(verus_keep_ghost)]
 use crate::hash::{blake3, dec_digest, dec_digest_inverts_enc, enc_digest, sealed};
@@ -7,36 +9,32 @@ use vstd::slice::slice_subrange;
 
 verus! {
 
-/// "firnfs", NUL, format version 4.
+/// "firnfs", NUL, version 7
 pub const MAGIC: u64 = 0x0700_7366_6e72_6966;
 
-/// Bytes before the seal.
+/// bytes before seal
 pub const NAMED_LEN: usize = 120;
 
 pub const HEAD_LEN: usize = 152;
 
-/// A head names one committed state. The device has two slots for heads;
-/// each commit writes the one that does not hold the newest.
+/// two slots. commit writes the older one
 #[derive(Clone, Copy)]
 pub struct Head {
-    /// Counts commits. The head with the larger one is newer.
+    /// larger is newer
     pub seq: u64,
-    /// Which half of the body holds the log.
+    /// log half in use
     pub half: u64,
-    /// How much of the log is committed.
+    /// committed log bytes
     pub len: u64,
-    /// The log up to here was durable, data included, before this head was
-    /// written. Past it is the batch this head commits.
+    /// log below was durable before this head
     pub safe: u64,
-    /// Size of the body the filesystem was made for. The layout follows
-    /// from it, so a body of another size is another layout.
+    /// body size at mkfs: fixes layout
     pub size: u64,
-    /// One bit per format feature a reader must know to read this
-    /// filesystem. None is defined yet.
+    /// features a reader must know. none yet
     pub flags: u64,
-    /// Digest of the committed log.
+    /// of committed log
     pub log: Digest,
-    /// Digest of the data the batch's writes refer to, in log order.
+    /// of batch's written data, log order
     pub data: Digest,
 }
 
@@ -45,8 +43,7 @@ pub open spec fn enc_named(h: Head) -> Seq<u8> {
         + enc_digest(h.log) + enc_digest(h.data)
 }
 
-/// The named fields, then their digest. A slot torn by a crash does not
-/// carry a matching digest, so it does not decode.
+/// torn slot fails digest: does not decode
 pub open spec fn enc_head(h: Head) -> Seq<u8> {
     enc_named(h) + enc_digest(blake3(enc_named(h)))
 }

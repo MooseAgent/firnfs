@@ -1,9 +1,11 @@
 # Usage
 
+How to build firnfs, make and mount a filesystem, work with volumes, run containers on it, and tune a mount.
+
 ## Build
 
-```
-cargo build --release
+```console
+$ cargo build --release
 ```
 
 The binary is `target/release/firnfs`. Running it needs `fusermount3` on `PATH`. Checking the proofs is separate and optional: see [proof.md](proof.md).
@@ -17,25 +19,32 @@ The binary is `target/release/firnfs`. Running it needs `fusermount3` on `PATH`.
 | `firnfs fork <mountpoint> <volume> [<new>]` | Makes a volume that starts as a copy of a sealed one, and prints its number |
 | `firnfs seal <mountpoint> <volume>` | Makes a volume read-only for good |
 | `firnfs drop <mountpoint> <volume>` | Removes a volume. Its forks have to go first |
+| `firnfs usage <mountpoint> <volume>` | Prints how many files and directories a volume made or changed since it was forked, and the bytes it wrote for them |
+| `firnfs stats <mountpoint>` | Prints how many requests of each kind the mount has served, and the time the server spent in them |
 | `firnfs probe <image>` | Measures the device and prints values for the tuning options |
 
 ## Volumes
 
-```
-firnfs mkfs disk.img 1G
-firnfs mount disk.img /mnt/firn
-ls /mnt/firn            # 0  1
-fusermount3 -u /mnt/firn
+```console
+$ firnfs mkfs disk.img 1G
+$ firnfs mount disk.img /mnt/firn &
+$ ls /mnt/firn
+0  1
+$ fusermount3 -u /mnt/firn
 ```
 
 `mount` runs in the foreground. It needs `fusermount3` on `PATH`. The mount point is the directory of volumes, each named by its number. `mkfs` makes volume 1, empty and owned by whoever ran it, so `/mnt/firn/1` is where files go on a filesystem that is never forked.
 
+```console
+$ firnfs seal /mnt/firn 1
+$ firnfs fork /mnt/firn 1
+2
+$ firnfs fork /mnt/firn 0
+3
+$ firnfs drop /mnt/firn 2
 ```
-firnfs seal /mnt/firn 1          # volume 1 is read-only from here on
-firnfs fork /mnt/firn 1          # prints the new volume's number, say 2
-firnfs fork /mnt/firn 0          # a new empty volume
-firnfs drop /mnt/firn 2
-```
+
+`seal` makes volume 1 read-only for good. A fork of volume 0, which is always empty, is a new empty volume.
 
 These are ioctls on the mount point, open to whoever mounted the filesystem and to root, and durable when they return. A rename from one volume to another fails with `EXDEV`.
 
@@ -66,6 +75,8 @@ ctr run --rm -t --snapshotter firnfs docker.io/library/alpine:latest demo sh
 
 Prepare is a fork, Commit is a seal, Remove is a drop, and a snapshot reaches the runtime as a bind mount of its volume's directory. A container's root is then one filesystem with nothing stacked on it, and every container is served from one mount. containerd's snapshotter suite passes.
 
+Set `/sys/module/fuse/parameters/enable_uring` to `Y` before mounting where the kernel has it. Image unpack and databases gain the most, see [performance.md](performance.md#containers).
+
 `snapshotter/containers_test.go` runs containers this way, with containerd 2.4.2 and runc: ordinary file work in Alpine, a set-uid program, several containers of one image, a bind mount over a file in the root, and systemd booted as PID 1 until it reports `running`. CI runs it with sharing on and with `--unshared`. To run it yourself, as root with containerd and runc installed:
 
 ```
@@ -75,7 +86,7 @@ go test -tags containers -c -o containers.test .
 sudo env FIRNFS=$PWD/../target/debug/firnfs ./containers.test -test.run Containers -test.v
 ```
 
-Set `FIRNFS_MOUNT_OPTIONS=--unshared` to run it without page sharing. See [limits.md](limits.md#containers) for what does not work yet.
+Set `FIRNFS_MOUNT_OPTIONS=--unshared` to run it without page sharing. `-test.run Workloads` with a release build of `firnfs` runs the measurements in [performance.md](performance.md#containers) and prints the table. See [limits.md](limits.md#containers) for what does not work yet.
 
 ## Mount options
 
@@ -83,7 +94,6 @@ Set `FIRNFS_MOUNT_OPTIONS=--unshared` to run it without page sharing. See [limit
 | --- | --- |
 | `--unshared` | Forks do not share cached pages, and opening a file costs no round trip |
 | `--relaxed` | `fsync` returns at once |
-| `--writeback-cache` | The kernel batches small writes |
 | `--io-uring` | Fail unless requests travel over io_uring |
 | `--commit-ms <n>` | Commit pending work every `n` milliseconds. Default 50 |
 | `--hash-budget <size>` | Data a commit hashes to save a second flush. Default 128K |
@@ -98,9 +108,11 @@ By default forks share the kernel's cached pages for files they have not changed
 - By default `fsync` commits before it returns.
 - With `--relaxed`, `fsync` returns at once. A crash can lose up to one commit interval of acknowledged work. Ordering still holds. This is unsafe for programs that acknowledge something to another machine after `fsync`.
 
-### Writeback cache
+### Writes held by the kernel
 
-With `--writeback-cache` the kernel batches small writes before sending them. Many small overwrites get faster. Create, unlink and `fsync` get slower, because the kernel then owns file times and sends them in requests of their own.
+A `write` returns once the kernel has the data in its cache. The kernel sends it on in batches: at `fsync`, when the file is closed, or after a few seconds. This is what ext4 does too, and `fsync` means the same as there.
+
+One thing follows for volumes. A volume is sealed as the server has it, and a write the kernel still holds for an open file is refused afterwards. Seal a volume when nothing has files open for writing in it, or run `sync -f <mountpoint>` first.
 
 ### io_uring
 

@@ -1,4 +1,4 @@
-//! Mounting through `fusermount3`, which hands back the open `/dev/fuse`.
+//! `fusermount3` mounts, hands back `/dev/fuse`
 
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -8,7 +8,6 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
-/// Receives one descriptor sent over `socket` with `SCM_RIGHTS`.
 fn receive_fd(socket: &UnixStream) -> io::Result<OwnedFd> {
     let mut byte = 0u8;
     let mut iov = libc::iovec {
@@ -16,19 +15,18 @@ fn receive_fd(socket: &UnixStream) -> io::Result<OwnedFd> {
         iov_len: 1,
     };
     let mut control = [0u64; 8];
-    // SAFETY: `msghdr` is plain data; the pointers below outlive the call.
+    // SAFETY: plain data. pointers outlive the call
     let mut message: libc::msghdr = unsafe { zeroed() };
     message.msg_iov = &mut iov;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
     message.msg_controllen = size_of::<[u64; 8]>() as _;
-    // SAFETY: `message` points at live buffers of the stated sizes.
+    // SAFETY: live buffers of stated sizes
     let got = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
     if got < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the kernel filled `message`; the header is checked before the
-    // descriptor behind it is read.
+    // SAFETY: kernel filled it. header checked before fd is read
     unsafe {
         let header = libc::CMSG_FIRSTHDR(&message);
         if header.is_null()
@@ -43,8 +41,7 @@ fn receive_fd(socket: &UnixStream) -> io::Result<OwnedFd> {
     }
 }
 
-/// Mounts at `mountpoint` and returns the connection to the kernel.
-/// `options` is a comma-separated list for `fusermount3 -o`.
+/// `options`: for `fusermount3 -o`
 pub fn mount(mountpoint: &Path, options: &str) -> io::Result<OwnedFd> {
     let (ours, theirs) = UnixStream::pair()?;
     let theirs_fd = theirs.as_raw_fd();
@@ -55,8 +52,7 @@ pub fn mount(mountpoint: &Path, options: &str) -> io::Result<OwnedFd> {
         .arg("--")
         .arg(mountpoint)
         .env("_FUSE_COMMFD", theirs_fd.to_string());
-    // SAFETY: between fork and exec only `fcntl` runs, which is
-    // async-signal-safe. It lets the helper inherit its end of the pair.
+    // SAFETY: only `fcntl` between fork and exec, async-signal-safe
     unsafe {
         helper.pre_exec(move || match libc::fcntl(theirs_fd, libc::F_SETFD, 0) {
             -1 => Err(io::Error::last_os_error()),

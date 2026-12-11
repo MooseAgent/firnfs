@@ -1,4 +1,4 @@
-//! The volumes of a device, in memory. Refines `model::Space`.
+//! refines `model::Space`
 
 #[cfg(verus_keep_ghost)]
 use super::fs::refines;
@@ -35,13 +35,11 @@ impl Volume {
 
 pub struct Volumes {
     vols: BTreeMap<Vol, Volume>,
-    /// Every volume's name, to walk them by. May hold names of volumes
-    /// that are gone.
+    /// walk order. may hold dropped names
     ids: Vec<Vol>,
 }
 
-/// Takes one `vol` out of `ids` and keeps the order of the rest, so a
-/// parent stays ahead of its forks.
+/// keeps order: parent ahead of forks
 fn forget(ids: &mut Vec<Vol>, vol: Vol)
     ensures
         forall|v: Vol| v != vol && old(ids)@.contains(v) ==> #[trigger] final(ids)@.contains(v),
@@ -71,7 +69,6 @@ fn forget(ids: &mut Vec<Vol>, vol: Vol)
 }
 
 impl Volumes {
-    /// The model volumes this stands for, given the device body.
     pub closed spec fn space(&self, body: Seq<u8>) -> Space {
         self.vols@.map_values(|v: Volume| v.model(body))
     }
@@ -83,14 +80,10 @@ impl Volumes {
         &&& sound(self.space(body))
     }
 
-    /// Every stored byte of every file of every volume lies at an address
-    /// `allowed` accepts.
     pub closed spec fn confined(&self, allowed: spec_fn(int) -> bool) -> bool {
         forall|v: Vol| #[trigger] self.vols@.contains_key(v) ==> self.vols@[v].fs.confined(allowed)
     }
 
-    /// The volumes depend only on the device bytes their files are
-    /// confined to.
     pub proof fn space_depends_on_confined(&self, allowed: spec_fn(int) -> bool, a: Seq<u8>, b: Seq<u8>)
         requires
             self.confined(allowed),
@@ -165,7 +158,7 @@ impl Volumes {
             },
     {
         match self.get(vol, Ghost(body)) {
-            Some(v) => v.fs.lookup(Ghost(body), dir, name),
+            Some(v) => v.fs.lookup(dir, name, Ghost(body)),
             None => Err(Error::NotFound),
         }
     }
@@ -184,7 +177,7 @@ impl Volumes {
             },
     {
         match self.get(vol, Ghost(body)) {
-            Some(v) => v.fs.size(Ghost(body), ino),
+            Some(v) => v.fs.size(ino, Ghost(body)),
             None => Err(Error::NotFound),
         }
     }
@@ -196,7 +189,7 @@ impl Volumes {
             yes == model::lends(self.space(body), vol, ino),
     {
         match self.get(vol, Ghost(body)) {
-            Some(v) => v.fs.set_id(Ghost(body), ino),
+            Some(v) => v.fs.set_id(ino, Ghost(body)),
             None => false,
         }
     }
@@ -464,8 +457,7 @@ impl Volumes {
         }
     }
 
-    /// Whether volume `id` is the same in both: `None` if `self` has no
-    /// such volume. `equal` holds volumes already found the same.
+    /// None if `self` lacks it. `equal`: already found same
     fn same_volume(&self, other: &Volumes, id: Vol, equal: &BTreeMap<Vol, ()>, Ghost(body): Ghost<Seq<u8>>) -> (same:
         Option<bool>)
         requires
@@ -505,13 +497,12 @@ impl Volumes {
                 assert(self.space(body)[mine.parent] == other.space(body)[mine.parent]);
                 mine.fs.equals_since(&was.fs, &theirs.fs, &their_was.fs, Ghost(body))
             },
-            None => mine.fs.equals(Ghost(body), &theirs.fs),
+            None => mine.fs.equals(&theirs.fs, Ghost(body)),
         };
         Some(same)
     }
 
-    /// Whether `other` has volume `id` as `self` has it, if `self` has it.
-    /// A volume found the same joins `equal`.
+    /// found same joins `equal`
     fn agrees(&self, other: &Volumes, id: Vol, equal: &mut BTreeMap<Vol, ()>, Ghost(body): Ghost<Seq<u8>>) -> (yes: bool)
         requires
             self.inv(body),
@@ -540,9 +531,7 @@ impl Volumes {
         }
     }
 
-    /// Whether `other` has every volume `self` has, equal to it. A fork
-    /// whose parent has already been found equal is compared by what
-    /// sets it apart from that parent.
+    /// fork of equal parent compared by its difference
     fn within(&self, other: &Volumes, Ghost(body): Ghost<Seq<u8>>) -> (yes: bool)
         requires
             self.inv(body),
@@ -585,7 +574,6 @@ impl Volumes {
         true
     }
 
-    /// Whether the two hold the same volumes. Never a false positive.
     pub fn equals(&self, other: &Volumes, Ghost(body): Ghost<Seq<u8>>) -> (eq: bool)
         requires
             self.inv(body),
@@ -605,7 +593,7 @@ impl Volumes {
 
 } // verus!
 impl Volumes {
-    /// Every volume, by rising name.
+    /// rising name
     pub fn iter(&self) -> impl Iterator<Item = (Vol, &Volume)> {
         self.vols.iter().map(|(vol, volume)| (*vol, volume))
     }

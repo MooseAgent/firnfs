@@ -1,4 +1,4 @@
-//! In-memory trees and the volumes that hold them. Refines `model`.
+//! in-memory trees. refines `model`
 
 mod arc;
 mod blocks;

@@ -1,6 +1,4 @@
-//! What holds of every set of volumes a history can build: each tree is
-//! well-formed, each volume descends from a sealed one, and a node a
-//! volume did not change is the node its owner has.
+//! invariants of every reachable Space
 
 #[cfg(verus_keep_ghost)]
 use super::{acyclic::*, edit::*, laws::*, space::*, state::*};
@@ -8,13 +6,13 @@ use vstd::prelude::*;
 
 verus! {
 
-/// `v` was forked from a sealed volume with a smaller name.
+/// forked from sealed volume, smaller name
 pub open spec fn rooted(s: Space, v: Vol) -> bool {
     let p = s[v].parent;
     p < v && s.contains_key(p) && s[p].sealed
 }
 
-/// Node `i` of `v` is `v`'s own, or is the node `v`'s parent has.
+/// own node, or parent's node unchanged
 pub open spec fn kept(s: Space, v: Vol, i: Ino) -> bool {
     let p = s[v].parent;
     s[v].tree[i].owner == v || (p != v && s.contains_key(p) && s[p].tree.contains_key(i) && s[p].tree[i]
@@ -129,7 +127,6 @@ pub proof fn apply_preserves_sound(s: Space, op: SpecOp)
     }
 }
 
-/// A sealed volume stays as it is for as long as it exists.
 pub proof fn sealed_stays(s: Space, op: SpecOp, v: Vol)
     requires
         s.contains_key(v),
@@ -139,9 +136,7 @@ pub proof fn sealed_stays(s: Space, op: SpecOp, v: Vol)
 {
 }
 
-/// A node is the node its owner has, and an owner other than the volume
-/// itself is sealed. So what two volumes inherited from one owner at one
-/// inode is one node, with the same bytes, and nothing can change it.
+/// inherited node is owner's node, owner sealed. page sharing rests here
 pub proof fn owner_has_it(s: Space, v: Vol, i: Ino)
     requires
         sound(s),

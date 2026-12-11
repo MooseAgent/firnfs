@@ -1,12 +1,9 @@
-//! Kernel structures, copied from `include/uapi/linux/fuse.h` (protocol
-//! 7.45) and `include/uapi/linux/io_uring.h`. Only what firnfs uses.
+//! from uapi fuse.h (7.45) and io_uring.h. only what firnfs uses
 
 use std::mem::size_of;
 
-/// Plain bytes: any bit pattern is a value, and there is no padding.
-///
 /// # Safety
-/// The type is `repr(C)`, holds only integers, and its fields fill it.
+/// `repr(C)`, integers only, no padding
 pub unsafe trait Pod: Copy {}
 
 macro_rules! pod {
@@ -22,7 +19,7 @@ macro_rules! pod {
 
 pub const KERNEL_VERSION: u32 = 7;
 pub const KERNEL_MINOR_VERSION: u32 = 45;
-/// Oldest protocol whose structures match the ones below.
+/// oldest protocol with these layouts
 pub const MIN_MINOR_VERSION: u32 = 36;
 pub const ROOT_ID: u64 = 1;
 pub const MIN_READ_BUFFER: usize = 8192;
@@ -58,10 +55,69 @@ pub const CREATE: u32 = 35;
 pub const INTERRUPT: u32 = 36;
 pub const IOCTL: u32 = 39;
 pub const BATCH_FORGET: u32 = 42;
+pub const FALLOCATE: u32 = 43;
+pub const READDIRPLUS: u32 = 44;
 pub const RENAME2: u32 = 45;
+
+/// no constant above: answered ENOSYS
+pub fn opcode_name(opcode: u32) -> Option<&'static str> {
+    Some(match opcode {
+        LOOKUP => "lookup",
+        FORGET => "forget",
+        GETATTR => "getattr",
+        SETATTR => "setattr",
+        READLINK => "readlink",
+        SYMLINK => "symlink",
+        MKNOD => "mknod",
+        MKDIR => "mkdir",
+        UNLINK => "unlink",
+        RMDIR => "rmdir",
+        RENAME => "rename",
+        LINK => "link",
+        OPEN => "open",
+        READ => "read",
+        WRITE => "write",
+        STATFS => "statfs",
+        RELEASE => "release",
+        FSYNC => "fsync",
+        SETXATTR => "setxattr",
+        GETXATTR => "getxattr",
+        LISTXATTR => "listxattr",
+        REMOVEXATTR => "removexattr",
+        25 => "flush",
+        INIT => "init",
+        OPENDIR => "opendir",
+        READDIR => "readdir",
+        RELEASEDIR => "releasedir",
+        FSYNCDIR => "fsyncdir",
+        31 => "getlk",
+        32 => "setlk",
+        33 => "setlkw",
+        34 => "access",
+        CREATE => "create",
+        INTERRUPT => "interrupt",
+        37 => "bmap",
+        38 => "destroy",
+        IOCTL => "ioctl",
+        40 => "poll",
+        BATCH_FORGET => "batch_forget",
+        FALLOCATE => "fallocate",
+        READDIRPLUS => "readdirplus",
+        RENAME2 => "rename2",
+        46 => "lseek",
+        47 => "copy_file_range",
+        50 => "syncfs",
+        51 => "tmpfile",
+        52 => "statx",
+        _ => return None,
+    })
+}
 
 pub const ASYNC_READ: u64 = 1 << 0;
 pub const BIG_WRITES: u64 = 1 << 5;
+pub const AUTO_INVAL_DATA: u64 = 1 << 12;
+pub const DO_READDIRPLUS: u64 = 1 << 13;
+pub const READDIRPLUS_AUTO: u64 = 1 << 14;
 pub const WRITEBACK_CACHE: u64 = 1 << 16;
 pub const MAX_PAGES: u64 = 1 << 22;
 pub const CACHE_SYMLINKS: u64 = 1 << 23;
@@ -69,6 +125,7 @@ pub const HANDLE_KILLPRIV_V2: u64 = 1 << 28;
 pub const INIT_EXT: u64 = 1 << 30;
 pub const OVER_IO_URING: u64 = 1 << 41;
 
+pub const NOTIFY_INVAL_INODE: i32 = 2;
 pub const NOTIFY_INVAL_ENTRY: i32 = 3;
 
 pub const FATTR_MODE: u32 = 1 << 0;
@@ -76,13 +133,16 @@ pub const FATTR_UID: u32 = 1 << 1;
 pub const FATTR_GID: u32 = 1 << 2;
 pub const FATTR_SIZE: u32 = 1 << 3;
 pub const FATTR_MTIME: u32 = 1 << 5;
+pub const FATTR_FH: u32 = 1 << 6;
 pub const FATTR_MTIME_NOW: u32 = 1 << 8;
 pub const FATTR_CTIME: u32 = 1 << 10;
 pub const FATTR_KILL_SUIDGID: u32 = 1 << 11;
 
+pub const WRITE_CACHE: u32 = 1 << 0;
 pub const WRITE_KILL_SUIDGID: u32 = 1 << 2;
 
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
+pub const FOPEN_CACHE_DIR: u32 = 1 << 3;
 
 pod!(InHeader (40) {
     len: u32,
@@ -186,6 +246,12 @@ pod!(CreateIn (16) {
     open_flags: u32,
 });
 
+pod!(NotifyInvalInodeOut (24) {
+    ino: u64,
+    off: i64,
+    len: i64,
+});
+
 pod!(NotifyInvalEntryOut (16) {
     parent: u64,
     namelen: u32,
@@ -193,8 +259,7 @@ pod!(NotifyInvalEntryOut (16) {
 });
 
 pod!(
-    /// Also the layout of `fuse_getxattr_out`, and of `fuse_setxattr_in`
-    /// with `padding` as its flags.
+    /// also `fuse_getxattr_out`, and `fuse_setxattr_in` with `padding` as flags
     GetxattrIn (8) {
     size: u32,
     padding: u32,
@@ -207,6 +272,14 @@ pod!(LinkIn (8) {
 pod!(OpenIn (8) {
     flags: u32,
     open_flags: u32,
+});
+
+pod!(FallocateIn (32) {
+    fh: u64,
+    offset: u64,
+    length: u64,
+    mode: u32,
+    padding: u32,
 });
 
 pod!(IoctlIn (32) {
@@ -239,8 +312,7 @@ pod!(ReleaseIn (24) {
 });
 
 pod!(
-    /// Also the layout of `fuse_write_in`, with `io_flags` as its
-    /// `write_flags`.
+    /// also `fuse_write_in`, `io_flags` as `write_flags`
     ReadIn (40) {
     fh: u64,
     offset: u64,
@@ -327,13 +399,11 @@ pod!(UringEntInOut (32) {
     reserved: u64,
 });
 
-/// What one ring entry carries besides its payload buffer.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct UringReqHeader {
-    /// `InHeader` on the way in, `OutHeader` on the way out.
+    /// `InHeader` in, `OutHeader` out
     pub in_out: [u8; 128],
-    /// The opcode's own input structure.
     pub op_in: [u8; 128],
     pub ent: UringEntInOut,
 }
@@ -391,7 +461,7 @@ pod!(UringParams (120) {
 });
 
 pod!(
-    /// A 128-byte submission entry, laid out for `IORING_OP_URING_CMD`.
+    /// for `IORING_OP_URING_CMD`
     Sqe (128) {
     opcode: u8,
     flags: u8,

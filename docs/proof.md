@@ -2,9 +2,9 @@
 
 `firn-core` is written in Rust with [Verus](https://github.com/verus-lang/verus). A Verus function carries its contract next to its body: what it requires and what it ensures. Verus checks at build time that the body meets the contract for every input, using the Z3 solver. A contract that does not hold is a build error.
 
-```
+```console
 $ cargo verus verify -p firn-core
-verification results:: 435 verified, 0 errors
+verification results:: 429 verified, 0 errors
 ```
 
 The crate contains no `assume` and no `admit`. What it does take on trust is listed under [Assumptions](#assumptions).
@@ -56,7 +56,7 @@ Together: the bytes under a set-id bit change only at the hands of a caller the 
 
 - The nodes of a tree are a persistent 64-way trie, proved against a plain map (`tree/nodes.rs`). A fork shares the whole trie and a change copies one path, so a fork copies no node.
 - A file's block map is a vector in chunks behind shared pointers, proved against a plain sequence (`tree/blocks.rs`). A copy shares every chunk and a change copies one.
-- The directory map is a hash table proved against a plain map (`tree/names.rs`).
+- The directory map is a hash table proved against a plain map (`tree/names.rs`), for any hash that is a function of the name.
 - The check a checkpoint runs, that the new log rebuilds the current state, compares a fork with its parent and skips what the two share (`levels_alike_since`). The skipping is proved sound, so the check takes time in what volumes changed.
 
 ## Assumptions
@@ -70,6 +70,7 @@ Together: the bytes under a set-id bit change only at the hands of a caller the 
   - The store learns that a flush finished from a token that only waiting on that flush produces.
 - `disk/file.rs` implements that model over a file. It has no proof.
 - BLAKE3, in two ways (`hash.rs`). The `blake3` crate computes it, with no proof. And the proof assumes that two different inputs never have the same digest. That is false as mathematics and is the standard cryptographic assumption: nobody can find such a pair.
+- The hash of a name (`digest.rs`) is the standard library's SipHash under a random key. The proof assumes only that equal names hash alike while the process runs.
 - The specifications `vstd` assumes of the Rust standard library, and three of our own for `Arc` (`tree/arc.rs`): a value reached through a shared pointer is the value put there, whether it is borrowed in place, copied out, or found to be the same allocation.
 - The kernel's handling of set-id files, read from its source and tested in `crates/firnfs/tests/mount.rs`:
   - exec reads a file's mode from the kernel's cached inode, after it has shut writers out, and reads capabilities from the server each time.

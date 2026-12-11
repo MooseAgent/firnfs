@@ -1,5 +1,4 @@
-//! Measures what the tunable options depend on, on the device that holds
-//! an image, and prints values for them.
+//! measures the device, prints tuning values
 
 use firn_core::hash::Hasher;
 use firn_core::store::HASH_BUDGET;
@@ -14,7 +13,7 @@ const BLOCK: usize = 4096;
 const SPAN: u64 = 4 << 20;
 const ROUNDS: usize = 400;
 
-/// A scratch file next to the image, removed when dropped.
+/// removed on drop
 struct Scratch {
     path: PathBuf,
     file: File,
@@ -41,7 +40,7 @@ impl Drop for Scratch {
     }
 }
 
-/// One block of memory aligned for direct I/O.
+/// aligned for direct I/O
 struct Aligned(*mut u8);
 
 impl Aligned {
@@ -51,21 +50,21 @@ impl Aligned {
     };
 
     fn new() -> Aligned {
-        // SAFETY: the layout has a nonzero size.
+        // SAFETY: nonzero size
         let at = unsafe { alloc_zeroed(Self::LAYOUT) };
         assert!(!at.is_null(), "out of memory");
         Aligned(at)
     }
 
     fn bytes(&self) -> &[u8] {
-        // SAFETY: `self.0` is a live allocation of `BLOCK` zeroed bytes.
+        // SAFETY: live allocation of `BLOCK` bytes
         unsafe { std::slice::from_raw_parts(self.0, BLOCK) }
     }
 }
 
 impl Drop for Aligned {
     fn drop(&mut self) {
-        // SAFETY: allocated in `new` with the same layout.
+        // SAFETY: same layout as `new`
         unsafe { dealloc(self.0, Self::LAYOUT) }
     }
 }
@@ -75,7 +74,7 @@ fn median(mut times: Vec<Duration>) -> Duration {
     times[times.len() / 2]
 }
 
-/// Bytes one core hashes per second, on inputs the size a batch hashes.
+/// bytes per second, one core, batch-sized inputs
 fn hash_rate() -> f64 {
     let input = vec![0x5au8; 64 << 10];
     let rounds = 2000;
@@ -97,7 +96,7 @@ pub fn run(image: &Path) -> io::Result<()> {
     scratch.file.sync_all()?;
     let (mut writes, mut flushes) = (Vec::new(), Vec::new());
     for round in 0..ROUNDS {
-        // A fixed stride that visits the blocks out of order.
+        // out-of-order stride
         let at = (round as u64 * 7919 * BLOCK as u64) % SPAN;
         let start = Instant::now();
         scratch.file.write_all_at(block.bytes(), at)?;
@@ -108,7 +107,7 @@ pub fn run(image: &Path) -> io::Result<()> {
     }
     let (write, flush) = (median(writes), median(flushes));
     let rate = hash_rate();
-    // Hashing a batch's data saves one more wave of writes and its flush.
+    // hashing saves one write wave and its flush
     let wave = (write + flush).as_secs_f64();
     let budget = ((rate * wave) as u64 / BLOCK as u64 * BLOCK as u64).min(64 << 20);
     println!(

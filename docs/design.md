@@ -14,15 +14,54 @@ Volume 0 is sealed and empty, so forking it makes an empty volume. All volumes s
 
 ## On-disk format
 
-A device has two small head slots and a body. The body has three regions:
+A device is two head slots, an operation log in two halves, and data blocks. The trees themselves are not stored: memory holds them, and a mount rebuilds them from the log. All integers are little-endian.
 
 ```
-log half 0 | log half 1 | data blocks (4096 bytes each)
+0          4096       8192
++----------+----------+--------------+--------------+----------------------+
+| head 0   | head 1   | log half 0   | log half 1   | data blocks          |
+| 4096 B   | 4096 B   |              |              | 4096 B each          |
++----------+----------+--------------+--------------+----------------------+
 ```
 
-So the format is two head slots, an operation log, and data blocks. The trees themselves are not stored: memory holds them, and a mount rebuilds them from the log.
+Each log half is 1/64 of the device, at least 1 MiB and at most a quarter. Only one half is in use at a time; a checkpoint writes the other and switches.
 
-A head names the live log half, the log's length, the BLAKE3 digest of the log, and the digest of the data its batch wrote. It also records the size of the device the filesystem was made for, since the layout follows from it, and a set of feature flags, none defined yet. A mount refuses a device of another size and a filesystem with a flag it does not know.
+A head is 152 bytes at the start of its slot. Each slot has a block to itself, so writing one cannot tear the other.
+
+```
+offset  bytes  field
+     0      8  magic   "firnfs", NUL, format version (7)
+     8      8  seq     larger is newer
+    16      8  half    log half in use
+    24      8  len     committed bytes of the log
+    32      8  safe    log below this was durable before this head
+    40      8  size    device size at mkfs
+    48      8  flags   features a reader must know (none yet)
+    56     32  log     BLAKE3 of the committed log
+    88     32  data    BLAKE3 of the data this head's batch wrote
+   120     32  seal    BLAKE3 of bytes 0 to 120
+```
+
+A torn head fails its seal and is not a head. A mount refuses a device whose size differs from `size`, since the layout follows from it, and a filesystem with a flag it does not know.
+
+The log is a sequence of records, one per operation. A record is 73 fixed bytes and two byte strings:
+
+```
+offset  bytes  field
+     0      1  tag     which operation
+     1      8  vol     volume acted on, or made by a fork
+     9      8  a       a number the tag gives meaning to, such as an inode
+    17      8  b       another, such as an offset
+    25      8  mode and device number
+    33      8  owner and group
+    41      8  mtime
+    49      8  ctime
+    57      8  length of s
+    65      8  length of t
+    73         s, then t: byte strings, such as names
+```
+
+A write's record holds where its data is, never the data.
 
 ## How a write becomes durable
 
@@ -87,7 +126,7 @@ That lookup names the directory, so it names the fork. firnfs makes the file the
 ### What sharing costs
 
 - The server has to answer `open`, which it otherwise leaves to the kernel. That is one more round trip per open and one for the close. See [performance.md](performance.md).
-- A descriptor opened before a file's first change in its fork keeps reading the shared file. A file's first change behaves like a replacement by rename, with the inode number kept. overlayfs documents the same behaviour for shared memory maps. Every later open sees the fork's file, and so does every other name of it: the kernel is told to drop them.
+- A descriptor opened before a file's first change in its fork keeps reading the shared file. A file's first change behaves like a replacement by rename, with the inode number kept. overlayfs documents the same behaviour for shared memory maps. Every later open sees the fork's file, and so does every other name of it once the kernel has dropped them, a moment later: see [limits.md](limits.md#page-sharing).
 - A change through a descriptor that was opened read-only, such as `fchmod`, fails with `ESTALE` on a file its fork has not changed. The kernel retries by path only. The same goes for a path through `/proc/self/fd` to a descriptor opened with `O_PATH`, which is how `systemd-tmpfiles` changes modes and owners: a `z` line for a file that came with the image fails. Changes to directories, and to files the fork has already changed, are not affected.
 - A file's first change gives its name a new kernel inode, and the kernel takes off whatever was mounted on the old one, as it does when a file on a network filesystem is replaced under a mount. Docker and Kubernetes mount `/etc/hosts`, `/etc/resolv.conf` and `/etc/hostname` over files in the root. A write from inside the container goes to the mounted file and leaves the one underneath alone. A write to the file underneath, from the host through the volume's directory, takes the container's mount off.
 - Two forks that lock an inherited file through read-only descriptors lock one kernel inode, and so each other. A lock taken through a descriptor opened for writing is the fork's own.
@@ -100,6 +139,34 @@ That lookup names the directory, so it names the fork. firnfs makes the file the
 FUSE passthrough to a backing file shares the backing file's cache, but the kernel ties an inode to one backing file while it is open, so a writer cannot switch it under a reader.
 
 Extent maps for passthrough (FUSE 7.47) would share at block granularity with an inode per fork, which is the better answer. So far they work on DAX devices only.
+
+## What the kernel caches
+
+Every request is a round trip to user space, so firnfs lets the kernel answer what it can, and corrects it only where it would otherwise be wrong.
+
+### Names and attributes
+
+Inside a volume the kernel is the only writer, so a name or an attribute it holds stays true, and it may keep them for an hour. Two things change behind it: a fork or a drop changes the top directory, and a file's first change in a fork changes which inode its names lead to. For those the server tells the kernel what to drop.
+
+There are two kinds of message. One drops a name. It takes the directory's lock in the kernel, which a request the server has not answered yet may hold, so it goes from a thread of its own and arrives a moment later. The other makes the kernel ask for an inode's attributes again. It takes no lock a request can hold, so the server sends it before the reply, and the caller's next call already asks.
+
+A drop uses the second kind on the volume's root. A later walk through the name checks the root's permissions first, is told the volume is gone, and looks the name up again. So volume names are cached like any other, and a dropped one stops resolving when the drop returns.
+
+### Listings
+
+The server answers the first `opendir` with `ENOSYS`. The kernel then sends neither it nor `releasedir`, keeps each listing in the directory's cached pages, and at the start of a listing compares the directory's change count and mtime with the ones it cached. Changes inside a volume go through the kernel and move the count. The top directory's mtime moves at every fork and drop, and the kernel is made to ask for it.
+
+A listing answers what a lookup of each entry would (`READDIRPLUS`) when the kernel expects lookups to follow, so a walk that looks at every entry costs a request per listing, not per entry. Each such entry holds one kernel reference, as a lookup does.
+
+### Writes and times
+
+The kernel's writeback cache is on: a `write` returns once the kernel has the page, and pages reach the server in batches. The kernel then owns a regular file's size and times and sends the times in requests of their own. A write that comes from the cache keeps the times the store has, so the store ends with the kernel's.
+
+After an unlink, a rename or a link the kernel stamps the file and sends the stamp. When a fork still shares the file with its sealed parent, the stamp arrives for the shared inode. The operation has already stamped the fork's copy, so the server answers and stores nothing. By then the kernel has also taken a link off the shared inode, which every fork sees, so the server makes it ask for the attributes again.
+
+### What this rests on
+
+The kernel behaviour above was read in the Linux 6.18 source (`fs/fuse/dir.c`, `readdir.c`, `inode.c`, `file.c`). Most of it is not a documented interface. The mount tests check each consequence: listings after changes, forks and drops, link counts in other forks after an unlink, and a dropped volume's name. CI runs them on its kernel.
 
 ## Set-id files
 
@@ -120,6 +187,22 @@ So firnfs never changes a mode in a write. The rules, all in `model/privilege.rs
 This costs one test of the mode on a marked write, and no extra requests. What it gives up is Linux's behaviour for one case: an unprivileged write to a set-id file is an error, where Linux would write and drop the bits.
 
 A setgid directory passes its group to what is created in it, and the bit to directories created in it.
+
+## Directories
+
+A directory has to answer three things: a lookup by name, a listing that can stop and resume at a 64-bit offset while the directory changes, and both at a cost a hostile tenant cannot raise for everyone else. The last matters here more than on a kernel filesystem, because one server and one lock serve every container.
+
+The table is a map from the hash of a name to the few names with that hash, kept in hash order (`tree/names.rs`). A lookup hashes and searches one small bucket. A listing walks the map in order, and the offset it hands the kernel is the hash it stopped after, so a name that stays in the directory is listed once however much is added or removed around it. Nothing is kept per open directory: opening a directory of 50,000 names took 13.8 ms when each open copied the listing, and takes 57 microseconds now. ext4 lists its indexed directories in hash order and uses the hash as the offset for the same reason, and ZFS does the same with part of the hash and a number that tells colliding names apart.
+
+The hash is SipHash under a key drawn when the server starts. With a fixed public hash such as the FNV-1a used before, names that collide can be made in bulk, which is an inference from how such hashes are built and was not tried here; a container could then fill one bucket and make every lookup in that directory a scan, with the lock held. ext4 seeds its directory hash per filesystem and ZFS salts each directory for this reason. The key is not stored: the table is rebuilt from the log at each mount, so the order of a listing differs from mount to mount.
+
+Two alternatives were weighed. A map ordered by name has no collisions to defend, and it has no 64-bit position that survives a change, so listings would need a copy per open directory or a second index by insertion number, as btrfs keeps. The standard library's hash map has no order to resume in. Both would also need an assumption about byte strings that the verifier's library does not prove, where the present table needs only that the hash is a function.
+
+Names with the same hash share an offset and go to the kernel in one reply. If a program's buffer ends between two of them the second is skipped. For that two names in one directory must share 63 bits of a keyed hash, which for a million names happens in about one directory in twenty million.
+
+## Reading
+
+A read asks the device once for each run of blocks that follow one another on it, and fills a hole with zeros in one step. Writes place a run of blocks at a time, so a file written in order reads in few requests. Measured on a cached image file this did not change the rate for stored data, 2.9 to 5.4 GiB/s before and 3.9 to 4.8 after, which is within the noise: the copies dominate there. It raised reading a hole from 1.3 to about 50 GiB/s. A read still copies twice, once from the device and once into the reply.
 
 ## Hardware assumed
 

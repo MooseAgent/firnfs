@@ -8,7 +8,7 @@ struct Xattr {
     value: Vec<u8>,
 }
 
-/// The value `name` has in a list: that of its last item, if it has one.
+/// last item wins
 spec fn value_in(items: Seq<Xattr>, name: Seq<u8>) -> Option<Seq<u8>>
     decreases items.len(),
 {
@@ -21,7 +21,7 @@ spec fn value_in(items: Seq<Xattr>, name: Seq<u8>) -> Option<Seq<u8>>
     }
 }
 
-/// The list as a map: a later item hides an earlier one of its name.
+/// later item hides earlier
 spec fn map_of(items: Seq<Xattr>) -> Map<Seq<u8>, Seq<u8>>
     decreases items.len(),
 {
@@ -92,8 +92,7 @@ proof fn valued_is_listed(items: Seq<Xattr>, name: Seq<u8>)
     }
 }
 
-/// Extended attributes of one node. Few nodes have any and none has many,
-/// so a list.
+/// few and small: a list
 pub struct Xattrs {
     items: Vec<Xattr>,
 }
@@ -164,7 +163,6 @@ impl Xattrs {
         }
     }
 
-    /// Removes `name`. Says whether it was there.
     pub fn remove(&mut self, name: &[u8]) -> (found: bool)
         ensures
             found == old(self)@.contains_key(name@),
@@ -212,7 +210,6 @@ impl Xattrs {
         assert(self.items@.last() == item);
     }
 
-    /// Whether every attribute of `self` is one of `other`, with its value.
     fn within(&self, other: &Xattrs) -> (yes: bool)
         ensures
             yes ==> forall|k: Seq<u8>| #[trigger]

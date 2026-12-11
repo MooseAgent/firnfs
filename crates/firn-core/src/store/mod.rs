@@ -1,11 +1,7 @@
-//! Durability: an image of the volumes, a log of operations that rebuilds it,
-//! and the protocols that move the device forward.
-//!
-//! The body is two log halves followed by data blocks. One half holds the
-//! live log; the head says which and how much of it is committed. Written
-//! data goes straight to free data blocks and the log records where. A
-//! commit appends to the live half. A checkpoint writes a fresh, shorter log
-//! to the other half and switches.
+//! durability. body: two log halves, then data blocks.
+//! head names the live half and its committed length.
+//! data goes to free blocks, log records where.
+//! commit appends. checkpoint writes shorter log to other half, switches
 
 mod checkpoint;
 mod commit;

@@ -42,16 +42,21 @@ jobs:
           echo Y | sudo tee "$flag"
           FIRNFS_MOUNT_OPTIONS=--io-uring cargo test -p firnfs
 
-  # The snapshotter and real containers on it, once for each way of mounting.
-  # The tests are in snapshotter/ and run the same way on any Linux host; this
-  # job only installs what they need.
+  # tests live in snapshotter/. job only installs their needs
   snapshotter:
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        mount: ["", "--unshared"]
-    name: snapshotter ${{ matrix.mount || '(shared)' }}
+        include:
+          - name: shared
+            mount: ""
+          - name: unshared
+            mount: "--unshared"
+          - name: shared, io_uring
+            mount: ""
+            uring: true
+    name: snapshotter (${{ matrix.name }})
     env:
       FIRNFS_MOUNT_OPTIONS: ${{ matrix.mount }}
     steps:
@@ -61,6 +66,17 @@ jobs:
           go-version-file: snapshotter/go.mod
           cache-dependency-path: snapshotter/go.sum
       - run: cargo build -p firnfs
+      # server takes io_uring by itself when offered
+      - name: Offer FUSE over io_uring
+        if: matrix.uring
+        run: |
+          sudo modprobe fuse
+          flag=/sys/module/fuse/parameters/enable_uring
+          if [ -e "$flag" ]; then
+            echo Y | sudo tee "$flag"
+          else
+            echo "::warning::kernel $(uname -r) has no FUSE over io_uring; this run is on /dev/fuse"
+          fi
       - name: Vet and build
         working-directory: snapshotter
         run: |
@@ -75,8 +91,7 @@ jobs:
           go test -c -o snapshotter.test .
           sudo --preserve-env=FIRNFS_MOUNT_OPTIONS env FIRNFS="$GITHUB_WORKSPACE/target/debug/firnfs" \
             ./snapshotter.test -test.root -test.v
-      # The daemon is the release the snapshotter is built against: go.mod
-      # names the version once, for both.
+      # version from go.mod: same release as the client
       - name: Install containerd
         working-directory: snapshotter
         run: |
@@ -96,3 +111,32 @@ jobs:
           go test -tags containers -c -o containers.test .
           sudo --preserve-env=FIRNFS_MOUNT_OPTIONS env FIRNFS="$GITHUB_WORKSPACE/target/debug/firnfs" \
             ./containers.test -test.run Containers -test.v
+      # table lands in job summary. runner is noisy
+      - name: Measure container workloads
+        working-directory: snapshotter
+        timeout-minutes: 20
+        run: |
+          cargo build --release -p firnfs
+          sudo --preserve-env=FIRNFS_MOUNT_OPTIONS,GITHUB_STEP_SUMMARY \
+            env FIRNFS="$GITHUB_WORKSPACE/target/release/firnfs" \
+            ./containers.test -test.run Workloads
+
+  # table lands in job summary. runner is noisy
+  workloads:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release -p firnfs
+      - name: Install what the workloads run
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ripgrep postgresql
+      - name: Measure everyday work and the cases beside ext4
+        timeout-minutes: 40
+        # bash by name: a failed script fails the pipe
+        shell: bash
+        run: |
+          sudo modprobe fuse
+          flag=/sys/module/fuse/parameters/enable_uring
+          if [ -e "$flag" ]; then echo Y | sudo tee "$flag"; fi
+          sudo env "PATH=$PATH" bench/cases.sh target/release/firnfs | tee -a "$GITHUB_STEP_SUMMARY"

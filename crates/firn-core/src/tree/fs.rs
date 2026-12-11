@@ -1,3 +1,5 @@
+//! one tree. each edit proved against model
+
 use super::file::File;
 use super::names::Names;
 #[cfg(verus_keep_ghost)]
@@ -26,8 +28,7 @@ use vstd::slice::slice_to_vec;
 
 verus! {
 
-/// `got` and `post` are what the model prescribes: the new state on
-/// success, the same error and an unchanged state on failure.
+/// Ok: post is model's. Err: same error, state unchanged
 pub open spec fn refines<S>(pre: S, post: S, got: Result<(), Error>, want: Result<S, Error>) -> bool {
     match want {
         Ok(state) => got is Ok && post == state,
@@ -53,7 +54,6 @@ fn valid_name(name: &Vec<u8>) -> (valid: bool)
 }
 
 impl Fs {
-    /// The model tree this stands for, given the device body.
     pub closed spec fn tree(&self, body: Seq<u8>) -> Tree {
         self.nodes@.map_values(|n: Node| n.model(body))
     }
@@ -62,12 +62,10 @@ impl Fs {
         self.sound() && wf(self.tree(body)) && acyclic(self.tree(body))
     }
 
-    /// Every stored byte of every file lies at an address `allowed` accepts.
     pub closed spec fn confined(&self, allowed: spec_fn(int) -> bool) -> bool {
         forall|ino: Ino| #[trigger] self.nodes@.contains_key(ino) ==> self.nodes@[ino].confined(allowed)
     }
 
-    /// The tree depends only on the device bytes its files are confined to.
     pub proof fn tree_depends_on_confined(&self, allowed: spec_fn(int) -> bool, a: Seq<u8>, b: Seq<u8>)
         requires
             self.confined(allowed),
@@ -140,7 +138,7 @@ impl Fs {
         fs
     }
 
-    fn peek(&self, Ghost(body): Ghost<Seq<u8>>, ino: Ino) -> (node: Option<&Node>)
+    fn peek(&self, ino: Ino, Ghost(body): Ghost<Seq<u8>>) -> (node: Option<&Node>)
         requires
             self.sound(),
         ensures
@@ -153,7 +151,7 @@ impl Fs {
         self.nodes.get(ino)
     }
 
-    fn take(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino) -> (node: Node)
+    fn take(&mut self, ino: Ino, Ghost(body): Ghost<Seq<u8>>) -> (node: Node)
         requires
             old(self).sound(),
             old(self).tree(body).contains_key(ino),
@@ -170,7 +168,7 @@ impl Fs {
         node
     }
 
-    fn put(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino, node: Node)
+    fn put(&mut self, ino: Ino, node: Node, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).sound(),
             node.inv(),
@@ -183,7 +181,7 @@ impl Fs {
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
     }
 
-    fn dir_at(&self, Ghost(body): Ghost<Seq<u8>>, dir: Ino) -> (names: Result<&Names, Error>)
+    fn dir_at(&self, dir: Ino, Ghost(body): Ghost<Seq<u8>>) -> (names: Result<&Names, Error>)
         requires
             self.sound(),
         ensures
@@ -192,7 +190,7 @@ impl Fs {
                 Err(e) => model::dir_at(self.tree(body), dir) == Err::<(), Error>(e),
             },
     {
-        match self.peek(Ghost(body), dir) {
+        match self.peek(dir, Ghost(body)) {
             None => Err(Error::NotFound),
             Some(node) => match &node.body {
                 Body::Dir(names) => Ok(names),
@@ -201,7 +199,7 @@ impl Fs {
         }
     }
 
-    fn linked_dir_at(&self, Ghost(body): Ghost<Seq<u8>>, dir: Ino) -> (names: Result<&Names, Error>)
+    fn linked_dir_at(&self, dir: Ino, Ghost(body): Ghost<Seq<u8>>) -> (names: Result<&Names, Error>)
         requires
             self.sound(),
         ensures
@@ -211,7 +209,7 @@ impl Fs {
                 Err(e) => model::linked_dir_at(self.tree(body), dir) == Err::<(), Error>(e),
             },
     {
-        match self.peek(Ghost(body), dir) {
+        match self.peek(dir, Ghost(body)) {
             None => Err(Error::NotFound),
             Some(node) => match &node.body {
                 Body::File(_) => Err(Error::NotDir),
@@ -224,7 +222,7 @@ impl Fs {
         }
     }
 
-    pub fn size(&self, Ghost(body): Ghost<Seq<u8>>, ino: Ino) -> (size: Result<u64, Error>)
+    pub fn size(&self, ino: Ino, Ghost(body): Ghost<Seq<u8>>) -> (size: Result<u64, Error>)
         requires
             self.inv(body),
         ensures
@@ -233,23 +231,22 @@ impl Fs {
                 Err(e) => model::file_at(self.tree(body), ino) == Err::<(), Error>(e),
             },
     {
-        self.size_of(Ghost(body), ino)
+        self.size_of(ino, Ghost(body))
     }
 
-    /// Whether `ino` is a file that lends an identity.
-    pub fn set_id(&self, Ghost(body): Ghost<Seq<u8>>, ino: Ino) -> (yes: bool)
+    pub fn set_id(&self, ino: Ino, Ghost(body): Ghost<Seq<u8>>) -> (yes: bool)
         requires
             self.inv(body),
         ensures
             yes == (self.tree(body).contains_key(ino) && set_id(self.tree(body)[ino].meta)),
     {
-        match self.peek(Ghost(body), ino) {
+        match self.peek(ino, Ghost(body)) {
             Some(node) => set_id(node.meta),
             None => false,
         }
     }
 
-    fn size_of(&self, Ghost(body): Ghost<Seq<u8>>, ino: Ino) -> (size: Result<u64, Error>)
+    fn size_of(&self, ino: Ino, Ghost(body): Ghost<Seq<u8>>) -> (size: Result<u64, Error>)
         requires
             self.sound(),
         ensures
@@ -258,7 +255,7 @@ impl Fs {
                 Err(e) => model::file_at(self.tree(body), ino) == Err::<(), Error>(e),
             },
     {
-        match self.peek(Ghost(body), ino) {
+        match self.peek(ino, Ghost(body)) {
             None => Err(Error::NotFound),
             Some(node) => match &node.body {
                 Body::Dir(_) => Err(Error::IsDir),
@@ -272,7 +269,7 @@ impl Fs {
         }
     }
 
-    fn add_link(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino, at: &Link<Vec<u8>>, time: u64, by: Vol)
+    fn add_link(&mut self, ino: Ino, at: &Link<Vec<u8>>, time: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).sound(),
             old(self).tree(body).contains_key(ino),
@@ -284,13 +281,13 @@ impl Fs {
                 model::linked(old(self).tree(body)[ino], at@, time, by),
             ),
     {
-        let mut node = self.take(Ghost(body), ino);
+        let mut node = self.take(ino, Ghost(body));
         node.add_link(copy(at), time, by, Ghost(body));
-        self.put(Ghost(body), ino, node);
+        self.put(ino, node, Ghost(body));
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
     }
 
-    fn remove_link(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino, at: &Link<Vec<u8>>, time: u64, by: Vol)
+    fn remove_link(&mut self, ino: Ino, at: &Link<Vec<u8>>, time: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).sound(),
             old(self).tree(body).contains_key(ino),
@@ -302,13 +299,13 @@ impl Fs {
                 model::unlinked(old(self).tree(body)[ino], at@, time, by),
             ),
     {
-        let mut node = self.take(Ghost(body), ino);
+        let mut node = self.take(ino, Ghost(body));
         node.remove_link(at, time, by, Ghost(body));
-        self.put(Ghost(body), ino, node);
+        self.put(ino, node, Ghost(body));
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
     }
 
-    fn insert_name(&mut self, Ghost(body): Ghost<Seq<u8>>, at: &Link<Vec<u8>>, ino: Ino, time: u64, by: Vol)
+    fn insert_name(&mut self, at: &Link<Vec<u8>>, ino: Ino, time: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).sound(),
             model::dir_at(old(self).tree(body), at.dir) is Ok,
@@ -320,13 +317,13 @@ impl Fs {
                 model::with_names(old(self).tree(body)[at.dir], old(self).tree(body)[at.dir].names().insert(at@.name, ino), time, by),
             ),
     {
-        let mut dir = self.take(Ghost(body), at.dir);
+        let mut dir = self.take(at.dir, Ghost(body));
         dir.insert_name(slice_to_vec(at.name.as_slice()), ino, time, by, Ghost(body));
-        self.put(Ghost(body), at.dir, dir);
+        self.put(at.dir, dir, Ghost(body));
         assert(self.tree(body) =~= old(self).tree(body).insert(at.dir, dir.model(body)));
     }
 
-    fn remove_name(&mut self, Ghost(body): Ghost<Seq<u8>>, at: &Link<Vec<u8>>, time: u64, by: Vol)
+    fn remove_name(&mut self, at: &Link<Vec<u8>>, time: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).sound(),
             model::dir_at(old(self).tree(body), at.dir) is Ok,
@@ -338,13 +335,13 @@ impl Fs {
                 model::with_names(old(self).tree(body)[at.dir], old(self).tree(body)[at.dir].names().remove(at@.name), time, by),
             ),
     {
-        let mut dir = self.take(Ghost(body), at.dir);
+        let mut dir = self.take(at.dir, Ghost(body));
         dir.remove_name(at.name.as_slice(), time, by, Ghost(body));
-        self.put(Ghost(body), at.dir, dir);
+        self.put(at.dir, dir, Ghost(body));
         assert(self.tree(body) =~= old(self).tree(body).insert(at.dir, dir.model(body)));
     }
 
-    fn create(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, at: &Link<Vec<u8>>, ino: Ino, dir: bool, meta: Meta) -> (done: Result<(), Error>)
+    fn create(&mut self, by: Vol, at: &Link<Vec<u8>>, ino: Ino, dir: bool, meta: Meta, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
         ensures
@@ -355,14 +352,14 @@ impl Fs {
         if !valid_name(&at.name) {
             return Err(Error::Invalid);
         }
-        let names = self.linked_dir_at(Ghost(body), at.dir)?;
+        let names = self.linked_dir_at(at.dir, Ghost(body))?;
         if names.get(at.name.as_slice()).is_some() {
             return Err(Error::Exists);
         }
-        if self.peek(Ghost(body), ino).is_some() {
+        if self.peek(ino, Ghost(body)).is_some() {
             return Err(Error::Invalid);
         }
-        self.insert_name(Ghost(body), at, ino, meta.ctime, by);
+        self.insert_name(at, ino, meta.ctime, by, Ghost(body));
         let content = if dir {
             Body::Dir(Names::new())
         } else {
@@ -377,7 +374,7 @@ impl Fs {
             assert(entries(node.links@)[0] == at@);
             assert(entries(node.links@).to_set() =~= set![at@]);
         }
-        self.put(Ghost(body), ino, node);
+        self.put(ino, node, Ghost(body));
         proof {
             assert forall|allowed: spec_fn(int) -> bool| linked.confined(allowed) implies #[trigger] self.confined(
                 allowed,
@@ -395,7 +392,7 @@ impl Fs {
         Ok(())
     }
 
-    fn unlink(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, at: &Link<Vec<u8>>, time: u64) -> (done: Result<(), Error>)
+    fn unlink(&mut self, by: Vol, at: &Link<Vec<u8>>, time: u64, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
         ensures
@@ -403,23 +400,23 @@ impl Fs {
             Self::keeps(old(self), final(self)),
             refines(old(self).tree(body), final(self).tree(body), done, model::unlink(old(self).tree(body), by, at@, time)),
     {
-        let names = self.dir_at(Ghost(body), at.dir)?;
+        let names = self.dir_at(at.dir, Ghost(body))?;
         let Some(child) = names.get(at.name.as_slice()) else {
             return Err(Error::NotFound);
         };
         assert(model::has_entry(self.tree(body), at@));
-        let Some(node) = self.peek(Ghost(body), child) else {
+        let Some(node) = self.peek(child, Ghost(body)) else {
             return Err(Error::NotFound);
         };
         if !node.has_no_names(Ghost(body)) {
             return Err(Error::NotEmpty);
         }
-        self.remove_name(Ghost(body), at, time, by);
-        self.remove_link(Ghost(body), child, at, time, by);
+        self.remove_name(at, time, by, Ghost(body));
+        self.remove_link(child, at, time, by, Ghost(body));
         Ok(())
     }
 
-    fn under(&self, Ghost(body): Ghost<Seq<u8>>, top: Ino, ino: Ino) -> (yes: bool)
+    fn under(&self, top: Ino, ino: Ino, Ghost(body): Ghost<Seq<u8>>) -> (yes: bool)
         requires
             self.inv(body),
         ensures
@@ -441,7 +438,7 @@ impl Fs {
                 assert(model::under(tree, top, at, 0));
                 return true;
             }
-            let up = match self.peek(Ghost(body), at) {
+            let up = match self.peek(at, Ghost(body)) {
                 Some(node) if node.is_dir() => node.up(Ghost(body)),
                 _ => None,
             };
@@ -458,7 +455,7 @@ impl Fs {
         }
     }
 
-    fn rename(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, from: &Link<Vec<u8>>, to: &Link<Vec<u8>>, time: u64) -> (done: Result<(), Error>)
+    fn rename(&mut self, by: Vol, from: &Link<Vec<u8>>, to: &Link<Vec<u8>>, time: u64, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
         ensures
@@ -469,24 +466,24 @@ impl Fs {
         if !valid_name(&to.name) {
             return Err(Error::Invalid);
         }
-        let Some(moved) = self.dir_at(Ghost(body), from.dir)?.get(from.name.as_slice()) else {
+        let Some(moved) = self.dir_at(from.dir, Ghost(body))?.get(from.name.as_slice()) else {
             return Err(Error::NotFound);
         };
-        let replaced = self.linked_dir_at(Ghost(body), to.dir)?.get(to.name.as_slice());
+        let replaced = self.linked_dir_at(to.dir, Ghost(body))?.get(to.name.as_slice());
         if same(from, to) || replaced == Some(moved) {
             return Ok(());
         }
         assert(model::has_entry(self.tree(body), from@));
-        let Some(node) = self.peek(Ghost(body), moved) else {
+        let Some(node) = self.peek(moved, Ghost(body)) else {
             return Err(Error::NotFound);
         };
         let moving_dir = node.is_dir();
-        if moving_dir && self.under(Ghost(body), moved, to.dir) {
+        if moving_dir && self.under(moved, to.dir, Ghost(body)) {
             return Err(Error::Invalid);
         }
         if let Some(replaced) = replaced {
             assert(model::has_entry(self.tree(body), to@));
-            let Some(node) = self.peek(Ghost(body), replaced) else {
+            let Some(node) = self.peek(replaced, Ghost(body)) else {
                 return Err(Error::NotFound);
             };
             if node.is_dir() != moving_dir {
@@ -501,12 +498,12 @@ impl Fs {
             if !node.has_no_names(Ghost(body)) {
                 return Err(Error::NotEmpty);
             }
-            self.remove_link(Ghost(body), replaced, to, time, by);
+            self.remove_link(replaced, to, time, by, Ghost(body));
         }
-        self.remove_name(Ghost(body), from, time, by);
-        self.insert_name(Ghost(body), to, moved, time, by);
-        self.remove_link(Ghost(body), moved, from, time, by);
-        self.add_link(Ghost(body), moved, to, time, by);
+        self.remove_name(from, time, by, Ghost(body));
+        self.insert_name(to, moved, time, by, Ghost(body));
+        self.remove_link(moved, from, time, by, Ghost(body));
+        self.add_link(moved, to, time, by, Ghost(body));
         proof {
             if let Ok(want) = model::rename(old(self).tree(body), by, from@, to@, time) {
                 assert(self.tree(body) =~= want);
@@ -515,7 +512,7 @@ impl Fs {
         Ok(())
     }
 
-    fn link(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, ino: Ino, at: &Link<Vec<u8>>, time: u64) -> (done: Result<(), Error>)
+    fn link(&mut self, by: Vol, ino: Ino, at: &Link<Vec<u8>>, time: u64, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
         ensures
@@ -526,11 +523,11 @@ impl Fs {
         if !valid_name(&at.name) {
             return Err(Error::Invalid);
         }
-        let names = self.linked_dir_at(Ghost(body), at.dir)?;
+        let names = self.linked_dir_at(at.dir, Ghost(body))?;
         if names.get(at.name.as_slice()).is_some() {
             return Err(Error::Exists);
         }
-        let Some(node) = self.peek(Ghost(body), ino) else {
+        let Some(node) = self.peek(ino, Ghost(body)) else {
             return Err(Error::NotFound);
         };
         if !node.linked(Ghost(body)) {
@@ -539,12 +536,12 @@ impl Fs {
         if node.is_dir() {
             return Err(Error::IsDir);
         }
-        self.insert_name(Ghost(body), at, ino, time, by);
-        self.add_link(Ghost(body), ino, at, time, by);
+        self.insert_name(at, ino, time, by, Ghost(body));
+        self.add_link(ino, at, time, by, Ghost(body));
         Ok(())
     }
 
-    fn write(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, ino: Ino, off: u64, at: Extent, mtime: u64) -> (done: Result<
+    fn write(&mut self, by: Vol, ino: Ino, off: u64, at: Extent, time: u64, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<
         (),
         Error,
     >)
@@ -558,7 +555,7 @@ impl Fs {
                 old(self).tree(body),
                 final(self).tree(body),
                 done,
-                model::write(old(self).tree(body), by, ino, off, at.of(body), mtime),
+                model::write(old(self).tree(body), by, ino, off, at.of(body), time),
             ),
             forall|allowed: spec_fn(int) -> bool|
                 old(self).confined(allowed) && (forall|i: int|
@@ -566,21 +563,21 @@ impl Fs {
                     allowed,
                 ),
     {
-        let size = self.size_of(Ghost(body), ino)?;
+        let size = self.size_of(ino, Ghost(body))?;
         if at.len > FILE_MAX || off > FILE_MAX - at.len {
             return Err(Error::TooBig);
         }
         if off % BLOCK != 0 || ((off + at.len) % BLOCK != 0 && off + at.len < size) {
             return Err(Error::Invalid);
         }
-        let mut node = self.take(Ghost(body), ino);
-        node.write(off, at, mtime, by, Ghost(body));
-        self.put(Ghost(body), ino, node);
+        let mut node = self.take(ino, Ghost(body));
+        node.write(off, at, time, by, Ghost(body));
+        self.put(ino, node, Ghost(body));
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
         Ok(())
     }
 
-    fn truncate(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, ino: Ino, len: u64, mtime: u64) -> (done: Result<(), Error>)
+    fn truncate(&mut self, by: Vol, ino: Ino, len: u64, time: u64, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
         ensures
@@ -590,24 +587,24 @@ impl Fs {
                 old(self).tree(body),
                 final(self).tree(body),
                 done,
-                model::truncate(old(self).tree(body), by, ino, len, mtime),
+                model::truncate(old(self).tree(body), by, ino, len, time),
             ),
     {
-        let size = self.size_of(Ghost(body), ino)?;
+        let size = self.size_of(ino, Ghost(body))?;
         if len > FILE_MAX {
             return Err(Error::TooBig);
         }
         if len % BLOCK != 0 && len < size {
             return Err(Error::Invalid);
         }
-        let mut node = self.take(Ghost(body), ino);
-        node.resize(len, mtime, by, Ghost(body));
-        self.put(Ghost(body), ino, node);
+        let mut node = self.take(ino, Ghost(body));
+        node.resize(len, time, by, Ghost(body));
+        self.put(ino, node, Ghost(body));
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
         Ok(())
     }
 
-    fn set_meta(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, ino: Ino, meta: Meta) -> (done: Result<(), Error>)
+    fn set_meta(&mut self, by: Vol, ino: Ino, meta: Meta, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
         ensures
@@ -615,18 +612,18 @@ impl Fs {
             Self::keeps(old(self), final(self)),
             refines(old(self).tree(body), final(self).tree(body), done, model::set_meta(old(self).tree(body), by, ino, meta)),
     {
-        if self.peek(Ghost(body), ino).is_none() {
+        if self.peek(ino, Ghost(body)).is_none() {
             return Err(Error::NotFound);
         }
-        let mut node = self.take(Ghost(body), ino);
+        let mut node = self.take(ino, Ghost(body));
         node.meta = reset(node.meta, meta);
         node.owner = by;
-        self.put(Ghost(body), ino, node);
+        self.put(ino, node, Ghost(body));
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
         Ok(())
     }
 
-    fn set_xattr(&mut self, Ghost(body): Ghost<Seq<u8>>, by: Vol, ino: Ino, name: &Vec<u8>, value: &Option<Vec<u8>>, time: u64) -> (done:
+    fn set_xattr(&mut self, by: Vol, ino: Ino, name: &Vec<u8>, value: &Option<Vec<u8>>, time: u64, Ghost(body): Ghost<Seq<u8>>) -> (done:
         Result<(), Error>)
         requires
             old(self).inv(body),
@@ -650,7 +647,7 @@ impl Fs {
                 ),
             ),
     {
-        let Some(node) = self.peek(Ghost(body), ino) else {
+        let Some(node) = self.peek(ino, Ghost(body)) else {
             return Err(Error::NotFound);
         };
         if !valid_name(name) {
@@ -661,29 +658,29 @@ impl Fs {
                 if value.len() > XATTR_MAX {
                     return Err(Error::TooBig);
                 }
-                let mut node = self.take(Ghost(body), ino);
+                let mut node = self.take(ino, Ghost(body));
                 node.xattrs.set(name.as_slice(), slice_to_vec(value.as_slice()));
                 node.meta.ctime = time;
                 node.owner = by;
-                self.put(Ghost(body), ino, node);
+                self.put(ino, node, Ghost(body));
                 assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
             },
             None => {
                 if node.xattrs.get(name.as_slice()).is_none() {
                     return Err(Error::NoXattr);
                 }
-                let mut node = self.take(Ghost(body), ino);
+                let mut node = self.take(ino, Ghost(body));
                 node.xattrs.remove(name.as_slice());
                 node.meta.ctime = time;
                 node.owner = by;
-                self.put(Ghost(body), ino, node);
+                self.put(ino, node, Ghost(body));
                 assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
             },
         }
         Ok(())
     }
 
-    fn reap(&mut self, Ghost(body): Ghost<Seq<u8>>, ino: Ino) -> (done: Result<(), Error>)
+    fn reap(&mut self, ino: Ino, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
         ensures
@@ -691,7 +688,7 @@ impl Fs {
             Self::keeps(old(self), final(self)),
             refines(old(self).tree(body), final(self).tree(body), done, model::reap(old(self).tree(body), ino)),
     {
-        let Some(node) = self.peek(Ghost(body), ino) else {
+        let Some(node) = self.peek(ino, Ghost(body)) else {
             return Err(Error::NotFound);
         };
         if ino == ROOT || node.linked(Ghost(body)) {
@@ -700,11 +697,11 @@ impl Fs {
         if !node.has_no_names(Ghost(body)) {
             return Err(Error::NotEmpty);
         }
-        self.take(Ghost(body), ino);
+        self.take(ino, Ghost(body));
         Ok(())
     }
 
-    pub fn get(&self, Ghost(body): Ghost<Seq<u8>>, ino: Ino) -> (node: Option<&Node>)
+    pub fn get(&self, ino: Ino, Ghost(body): Ghost<Seq<u8>>) -> (node: Option<&Node>)
         requires
             self.inv(body),
         ensures
@@ -713,16 +710,16 @@ impl Fs {
                 None => !self.tree(body).contains_key(ino),
             },
     {
-        self.peek(Ghost(body), ino)
+        self.peek(ino, Ghost(body))
     }
 
-    pub fn lookup(&self, Ghost(body): Ghost<Seq<u8>>, dir: Ino, name: &[u8]) -> (found: Result<Ino, Error>)
+    pub fn lookup(&self, dir: Ino, name: &[u8], Ghost(body): Ghost<Seq<u8>>) -> (found: Result<Ino, Error>)
         requires
             self.inv(body),
         ensures
             found == model::lookup(self.tree(body), Link { dir, name: name@ }),
     {
-        self.dir_at(Ghost(body), dir)?.get(name).ok_or(Error::NotFound)
+        self.dir_at(dir, Ghost(body))?.get(name).ok_or(Error::NotFound)
     }
 
     pub fn read<D: Disk>(&self, disk: &D, ino: Ino, off: u64, len: usize) -> (data: Result<Vec<u8>, ReadError>)
@@ -741,7 +738,7 @@ impl Fs {
             },
     {
         let ghost body = disk.model().body;
-        match self.peek(Ghost(body), ino) {
+        match self.peek(ino, Ghost(body)) {
             None => Err(ReadError::Fs(Error::NotFound)),
             Some(node) => match &node.body {
                 Body::Dir(_) => Err(ReadError::Fs(Error::IsDir)),
@@ -753,7 +750,7 @@ impl Fs {
         }
     }
 
-    /// A copy that shares its nodes with `self` until either changes.
+    /// shares nodes until either changes
     pub fn fork(&self) -> (fs: Fs)
         ensures
             fs == *self,
@@ -761,9 +758,8 @@ impl Fs {
         Fs { nodes: self.nodes.fork() }
     }
 
-    /// Whether two trees are equal. Never a false positive. Parts the two
-    /// share are not walked.
-    pub fn equals(&self, Ghost(body): Ghost<Seq<u8>>, other: &Fs) -> (eq: bool)
+    /// shared parts not walked
+    pub fn equals(&self, other: &Fs, Ghost(body): Ghost<Seq<u8>>) -> (eq: bool)
         requires
             self.inv(body),
             other.inv(body),
@@ -784,9 +780,7 @@ impl Fs {
         eq
     }
 
-    /// `equals`, for two trees that each came from another by a few
-    /// changes, when those two others are equal. Takes time in what
-    /// changed.
+    /// since-fork compare: time in what changed
     pub fn equals_since(&self, was: &Fs, other: &Fs, other_was: &Fs, Ghost(body): Ghost<Seq<u8>>) -> (eq: bool)
         requires
             self.inv(body),
@@ -822,7 +816,6 @@ impl Fs {
         eq
     }
 
-    /// Applies `e` as volume `by`.
     pub fn apply(&mut self, e: &StoredEdit, by: Vol, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
@@ -840,15 +833,15 @@ impl Fs {
                 old(self).confined(allowed) && edit_covered(e@, allowed) ==> #[trigger] final(self).confined(allowed),
     {
         let done = match e {
-            Edit::Create { at, ino, dir, meta } => self.create(Ghost(body), by, at, *ino, *dir, *meta),
-            Edit::Unlink { at, time } => self.unlink(Ghost(body), by, at, *time),
-            Edit::Rename { from, to, time } => self.rename(Ghost(body), by, from, to, *time),
-            Edit::Link { ino, at, time } => self.link(Ghost(body), by, *ino, at, *time),
-            Edit::Write { ino, off, data, mtime } => self.write(Ghost(body), by, *ino, *off, *data, *mtime),
-            Edit::Truncate { ino, len, mtime } => self.truncate(Ghost(body), by, *ino, *len, *mtime),
-            Edit::SetMeta { ino, meta } => self.set_meta(Ghost(body), by, *ino, *meta),
-            Edit::SetXattr { ino, name, value, time } => self.set_xattr(Ghost(body), by, *ino, name, value, *time),
-            Edit::Reap { ino } => self.reap(Ghost(body), *ino),
+            Edit::Create { at, ino, dir, meta } => self.create(by, at, *ino, *dir, *meta, Ghost(body)),
+            Edit::Unlink { at, time } => self.unlink(by, at, *time, Ghost(body)),
+            Edit::Rename { from, to, time } => self.rename(by, from, to, *time, Ghost(body)),
+            Edit::Link { ino, at, time } => self.link(by, *ino, at, *time, Ghost(body)),
+            Edit::Write { ino, off, data, time } => self.write(by, *ino, *off, *data, *time, Ghost(body)),
+            Edit::Truncate { ino, len, time } => self.truncate(by, *ino, *len, *time, Ghost(body)),
+            Edit::SetMeta { ino, meta } => self.set_meta(by, *ino, *meta, Ghost(body)),
+            Edit::SetXattr { ino, name, value, time } => self.set_xattr(by, *ino, name, value, *time, Ghost(body)),
+            Edit::Reap { ino } => self.reap(*ino, Ghost(body)),
         };
         proof {
             edit_preserves_wf(old(self).tree(body), by, resolve_edit(e@, body));

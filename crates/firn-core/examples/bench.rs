@@ -1,9 +1,5 @@
-//! Times the store on a real file, without FUSE in the way.
-//!
-//!     cargo run --release --example bench -- <scratch image path>
-//!
-//! The image is created and removed. Numbers depend on the device under
-//! the path: commits are two `fdatasync` calls each.
+//! store on a real file, no FUSE.
+//! cargo run --release --example bench -- <scratch image path>
 
 use firn_core::disk::FileDisk;
 use firn_core::model::{Edit, Ino, Link, Meta, Op, Vol, ROOT, SCRATCH};
@@ -96,6 +92,42 @@ fn main() {
         blocks * block.len() as u64 >> 20,
         "MiB",
         took,
+    );
+
+    let size = blocks * block.len() as u64;
+    let read = |store: &Store<FileDisk>, ino: Ino, step: usize| {
+        timed(|| {
+            for off in (0..size).step_by(step) {
+                assert_eq!(store.read(VOL, ino, off, step).unwrap().len(), step);
+            }
+        })
+        .1
+    };
+    report(
+        "read it back, 1 MiB at a time",
+        size >> 20,
+        "MiB",
+        read(&store, file, 1 << 20),
+    );
+    report(
+        "read it back, 4 KiB at a time",
+        size >> 20,
+        "MiB",
+        read(&store, file, 4096),
+    );
+    let hole = fresh();
+    create(&mut store, ROOT, "hole", hole, false);
+    let grow = Edit::Truncate {
+        ino: hole,
+        len: size,
+        time: 0,
+    };
+    edit(&mut store, grow).unwrap();
+    report(
+        "read a hole, 1 MiB at a time",
+        size >> 20,
+        "MiB",
+        read(&store, hole, 1 << 20),
     );
 
     let dir = fresh();

@@ -1,5 +1,3 @@
-//! Translation between the core's vocabulary and FUSE's.
-
 use firn_core::model::{Error, Ino, Meta, BLOCK};
 use firn_core::store::StoreError;
 use firn_core::tree::{Body, Node};
@@ -21,8 +19,7 @@ pub fn nanos(secs: u64, nsec: u32) -> u64 {
     secs.saturating_mul(NANOS).saturating_add(nsec as u64)
 }
 
-/// What a file can be besides a regular one. Each is a file to the core,
-/// told apart by its mode.
+/// files to the core, told apart by mode
 pub const SPECIAL: [u32; 5] = [
     libc::S_IFLNK,
     libc::S_IFIFO,
@@ -31,7 +28,6 @@ pub const SPECIAL: [u32; 5] = [
     libc::S_IFBLK,
 ];
 
-/// The `S_IFMT` bits of a node.
 pub fn file_type(node: &Node) -> u32 {
     let kind = node.meta.mode & libc::S_IFMT;
     match node.body {
@@ -41,14 +37,12 @@ pub fn file_type(node: &Node) -> u32 {
     }
 }
 
-/// What `stat` reports as the inode of the directory of volumes. No
-/// volume has an inode this large, so no directory looks like its own
-/// ancestor.
+/// above any volume's inodes: no dir looks like its ancestor
 pub const TOP_INO: u64 = 1 << 63;
 
-/// The directory of volumes: owned by whoever runs the filesystem.
-pub fn top_attr() -> Attr {
-    // SAFETY: neither call can fail.
+/// owned by whoever runs the server. `mtime`: last fork or drop
+pub fn top_attr(mtime: u64) -> Attr {
+    // SAFETY: cannot fail
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     Attr {
         ino: TOP_INO,
@@ -56,9 +50,15 @@ pub fn top_attr() -> Attr {
         nlink: 1,
         uid,
         gid,
+        mtime: split(mtime).0,
+        mtimensec: split(mtime).1,
         blksize: BLOCK as u32,
         ..Default::default()
     }
+}
+
+fn split(time: u64) -> (u64, u32) {
+    (time / NANOS, (time % NANOS) as u32)
 }
 
 pub fn attr(ino: Ino, node: &Node) -> Attr {
@@ -70,12 +70,10 @@ pub fn attr(ino: Ino, node: &Node) -> Attr {
         mtime,
         ctime,
     } = node.meta;
-    let split = |time: u64| (time / NANOS, (time % NANOS) as u32);
     let ((secs, nsec), (csecs, cnsec)) = (split(mtime), split(ctime));
     let (size, nlink) = match &node.body {
         Body::File(file) => (file.len(), node.links.len() as u32),
-        // One, as btrfs has it: nothing may infer the number of
-        // subdirectories from it.
+        // 1, as btrfs: says nothing of subdirectory count
         Body::Dir(_) => (0, 1),
     };
     Attr {

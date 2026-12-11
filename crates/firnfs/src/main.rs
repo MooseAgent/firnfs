@@ -4,6 +4,7 @@ mod engine;
 mod fuse;
 mod handles;
 mod probe;
+mod tally;
 
 use engine::{Durability, Engine, Tuning};
 use firn_core::disk::FileDisk;
@@ -20,6 +21,8 @@ usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
        firnfs fork <mountpoint> <volume> [<new volume>]
        firnfs seal <mountpoint> <volume>
        firnfs drop <mountpoint> <volume>
+       firnfs usage <mountpoint> <volume>
+       firnfs stats <mountpoint>
        firnfs probe <image>
 
 mkfs   creates <image> holding volume 1, empty, and writes every byte
@@ -32,6 +35,10 @@ fork   makes a new volume that starts as a copy of <volume>, which
        for a number, which must be free and above <volume>
 seal   makes <volume> read-only for good
 drop   removes <volume>; its forks have to go first
+usage  prints how many files and directories <volume> made or changed
+       since it was forked, and the bytes it wrote for them
+stats  prints how many requests of each kind the mount has served and
+       how long the server took over them
 probe  measures the device that holds <image> and prints values for
        the tuning options; it writes a scratch file beside the image
        and removes it
@@ -41,8 +48,6 @@ probe  measures the device that holds <image> and prints values for
                     forked
 --relaxed           fsync returns at once; a crash may lose one commit
                     interval of acknowledged work, never its ordering
---writeback-cache   let the kernel batch small writes; faster for many
-                    small overwrites, slower for create, unlink and fsync
 --io-uring          fail unless requests travel over io_uring
 
 tuning, by what the device costs:
@@ -53,10 +58,10 @@ tuning, by what the device costs:
                     128K); raise it where a flush is slow, 0 where a
                     flush is free";
 
-/// The kernel checks permissions, so the server never has to.
+/// kernel checks permissions
 const MOUNT_OPTIONS: &str = "fsname=firnfs,subtype=firnfs,default_permissions";
 
-/// The volume `mkfs` makes.
+/// made by `mkfs`
 const FIRST: Vol = 1;
 
 type Failure = Box<dyn std::error::Error>;
@@ -79,6 +84,12 @@ fn main() -> ExitCode {
         ["drop", mountpoint, vol] => {
             volume(vol).and_then(|vol| Ok(control::drop(Path::new(mountpoint), vol)?))
         }
+        ["usage", mountpoint, vol] => volume(vol).and_then(|vol| {
+            let (nodes, bytes) = control::usage(Path::new(mountpoint), vol)?;
+            println!("{nodes} {bytes}");
+            Ok(())
+        }),
+        ["stats", mountpoint] => stats(Path::new(mountpoint)),
         _ => Err(USAGE.into()),
     };
     match done {
@@ -115,10 +126,15 @@ fn fork(mountpoint: &Path, from: &str, wanted: Option<&str>) -> Result<(), Failu
     Ok(())
 }
 
+fn stats(mountpoint: &Path) -> Result<(), Failure> {
+    print!("{}", tally::table(&control::stats(mountpoint)?));
+    Ok(())
+}
+
 fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
     let disk = FileDisk::create(image, parse_size(size)?, sparse)?;
     let mut store = Store::format(disk).map_err(|e| format!("format: {e:?}"))?;
-    // The root starts owned by uid 0. Hand it to whoever made the image.
+    // root to whoever made the image
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let meta = Meta {
         mode: libc::S_IFDIR | 0o755,
@@ -153,7 +169,6 @@ fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failur
         match *option {
             "--relaxed" => durability = Durability::Relaxed,
             "--unshared" => shared = false,
-            "--writeback-cache" => transport.writeback_cache = true,
             "--io-uring" => transport.require_io_uring = true,
             "--commit-ms" => {
                 let millis = options.next().and_then(|n| n.parse().ok()).ok_or(USAGE)?;
@@ -165,10 +180,8 @@ fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failur
     }
     let engine = Engine::open(FileDisk::open(image)?, durability, shared, tuning)
         .map_err(|e| format!("recover: {e:?}"))?;
-    // Root may serve other users and let files be devices or setuid,
-    // which a container's root filesystem needs. `fusermount3` grants
-    // neither to anyone else.
-    // SAFETY: cannot fail.
+    // root mount: other users, devices, setuid, for container roots.
+    // SAFETY: cannot fail
     let privileged = unsafe { libc::geteuid() } == 0;
     let rights = if privileged {
         ",allow_other,suid,dev"

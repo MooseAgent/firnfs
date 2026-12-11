@@ -1,13 +1,11 @@
-//! What the proofs assume of `Arc`. None of it is verified.
+//! trusted Arc facts
 
 use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
 
-/// The value behind `a`, to change in place. Not verified: `Arc::make_mut`
-/// hands out the value itself when nothing else holds it and a copy of it
-/// otherwise, and a copy equals what it was copied from.
+/// trusted: make_mut gives the value or an equal copy
 #[verifier::external_body]
 pub fn edit<T: Clone>(a: &mut Arc<T>) -> (t: &mut T)
     ensures
@@ -17,8 +15,7 @@ pub fn edit<T: Clone>(a: &mut Arc<T>) -> (t: &mut T)
     Arc::make_mut(a)
 }
 
-/// The value behind `a`, moved out if nothing else holds it and copied
-/// otherwise. Not verified, for the same reason as `edit`.
+/// trusted, as `edit`
 #[verifier::external_body]
 pub fn own<T: Clone>(a: Arc<T>) -> (t: T)
     ensures
@@ -27,7 +24,7 @@ pub fn own<T: Clone>(a: Arc<T>) -> (t: T)
     Arc::unwrap_or_clone(a)
 }
 
-/// Not verified: two handles to one allocation hold one value.
+/// trusted: one allocation, one value
 #[verifier::external_body]
 pub fn shared<T>(a: &Arc<T>, b: &Arc<T>) -> (same: bool)
     ensures

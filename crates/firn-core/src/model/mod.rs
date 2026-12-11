@@ -1,5 +1,4 @@
-//! Abstract filesystem: trees, the edits that change one, the volumes a
-//! device holds, histories, and the laws they obey.
+//! the specification
 
 mod acyclic;
 mod edit;

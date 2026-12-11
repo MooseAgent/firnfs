@@ -1,9 +1,6 @@
-// A containerd snapshotter that keeps every snapshot as a firnfs volume.
-//
-// Prepare is a fork, Commit is a seal, Remove is a drop. A snapshot is
-// handed to the runtime as a bind mount of its volume's directory, so a
-// container's root is one filesystem with nothing stacked on it, and all
-// containers are served from one mount.
+// containerd snapshotter: a snapshot is a firnfs volume.
+// Prepare forks, Commit seals, Remove drops.
+// runtime gets a bind mount of the volume's directory
 package main
 
 import (
@@ -17,7 +14,6 @@ import (
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/core/snapshots/storage"
-	"github.com/containerd/continuity/fs"
 	"github.com/containerd/log"
 	"golang.org/x/sys/unix"
 )
@@ -27,8 +23,7 @@ type snapshotter struct {
 	ms   *storage.MetaStore
 }
 
-// newSnapshotter keeps its names for snapshots under root and their
-// contents in the firnfs mounted at mountpoint.
+// names under root, contents in firnfs at mountpoint
 func newSnapshotter(root, mountpoint string) (snapshots.Snapshotter, error) {
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, err
@@ -43,9 +38,8 @@ func newSnapshotter(root, mountpoint string) (snapshots.Snapshotter, error) {
 	return &snapshotter{vols: volumes{mountpoint}, ms: ms}, nil
 }
 
-// volume is where the snapshot with the given id keeps its files. Ids
-// start at one and rise, and a snapshot's id is above its parent's, as a
-// fork's volume has to be. Volume 1 is left to mkfs.
+// ids rise from one, child above parent, as fork needs.
+// volume 1 is mkfs's
 func volume(id string) (uint64, error) {
 	n, err := strconv.ParseUint(id, 10, 64)
 	if err != nil {
@@ -54,8 +48,7 @@ func volume(id string) (uint64, error) {
 	return n + 1, nil
 }
 
-// owns reports whether the snapshot has a volume of its own. A view of a
-// committed snapshot does not: it is that snapshot's volume, read-only.
+// a view of a committed snapshot uses that snapshot's volume
 func owns(s storage.Snapshot) bool {
 	return s.Kind != snapshots.KindView || len(s.ParentIDs) == 0
 }
@@ -76,28 +69,14 @@ func (o *snapshotter) Update(ctx context.Context, info snapshots.Info, fieldpath
 	return info, err
 }
 
-// measure is what the snapshot holds beyond what its ancestors did when
-// they were committed. Call inside a transaction.
-func (o *snapshotter) measure(ctx context.Context, id string, parent string) (snapshots.Usage, error) {
+// filesystem knows: no walk
+func (o *snapshotter) measure(id string) (snapshots.Usage, error) {
 	vol, err := volume(id)
 	if err != nil {
 		return snapshots.Usage{}, err
 	}
-	all, err := fs.DiskUsage(ctx, o.vols.path(vol))
-	if err != nil {
-		return snapshots.Usage{}, err
-	}
-	own := snapshots.Usage(all)
-	for parent != "" {
-		_, info, usage, err := storage.GetInfo(ctx, parent)
-		if err != nil {
-			return snapshots.Usage{}, err
-		}
-		own.Size = max(own.Size-usage.Size, 0)
-		own.Inodes = max(own.Inodes-usage.Inodes, 0)
-		parent = info.Parent
-	}
-	return own, nil
+	nodes, bytes, err := o.vols.usage(vol)
+	return snapshots.Usage{Inodes: int64(nodes), Size: int64(bytes)}, err
 }
 
 func (o *snapshotter) Usage(ctx context.Context, key string) (usage snapshots.Usage, err error) {
@@ -108,7 +87,7 @@ func (o *snapshotter) Usage(ctx context.Context, key string) (usage snapshots.Us
 		}
 		usage = stored
 		if info.Kind == snapshots.KindActive {
-			usage, err = o.measure(ctx, id, info.Parent)
+			usage, err = o.measure(id)
 		}
 		return err
 	})
@@ -145,8 +124,7 @@ func (o *snapshotter) create(ctx context.Context, kind snapshots.Kind, key, pare
 		}
 		err = o.vols.fork(from, vol)
 		if errors.Is(err, unix.EEXIST) {
-			// Left by a transaction that made the volume and then
-			// failed. No snapshot names it.
+			// left by a failed transaction: no snapshot names it
 			if err = o.vols.drop(vol); err == nil {
 				err = o.vols.fork(from, vol)
 			}
@@ -192,11 +170,11 @@ func (o *snapshotter) mounts(s storage.Snapshot) ([]mount.Mount, error) {
 
 func (o *snapshotter) Commit(ctx context.Context, name, key string, opts ...snapshots.Opt) error {
 	return o.ms.WithTransaction(ctx, true, func(ctx context.Context) error {
-		id, info, _, err := storage.GetInfo(ctx, key)
+		id, _, _, err := storage.GetInfo(ctx, key)
 		if err != nil {
 			return err
 		}
-		usage, err := o.measure(ctx, id, info.Parent)
+		usage, err := o.measure(id)
 		if err != nil {
 			return err
 		}
@@ -215,7 +193,7 @@ func (o *snapshotter) Remove(ctx context.Context, key string) error {
 	var s storage.Snapshot
 	err := o.ms.WithTransaction(ctx, true, func(ctx context.Context) (err error) {
 		if s, err = storage.GetSnapshot(ctx, key); err != nil {
-			// A committed snapshot has no mounts to get, only a name.
+			// committed snapshot: a name, no mounts
 			id, _, _, err := storage.GetInfo(ctx, key)
 			if err != nil {
 				return fmt.Errorf("failed to remove: %w", err)
@@ -235,8 +213,7 @@ func (o *snapshotter) Remove(ctx context.Context, key string) error {
 		return err
 	}
 	if err := o.vols.drop(vol); err != nil {
-		// The name is gone. The volume goes when its id comes round
-		// again.
+		// name gone. volume goes when its id comes round
 		log.G(ctx).WithError(err).Warn("snapshot removed, its volume was not")
 	}
 	return nil

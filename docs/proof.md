@@ -4,7 +4,7 @@
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 450 verified, 0 errors
+verification results:: 452 verified, 0 errors
 ```
 
 The crate contains no `assume` and no `admit`. What it does take on trust is listed under [Assumptions](#assumptions).

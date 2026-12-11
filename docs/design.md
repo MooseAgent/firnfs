@@ -26,7 +26,7 @@ A device is two head slots, an operation log in two halves, and data blocks. The
 
 Each log half is 1/64 of the device, at least 1 MiB and at most a quarter. Only one half is in use at a time; a checkpoint writes the other and switches.
 
-A head is 152 bytes at the start of its slot. Each slot has a block to itself, so writing one cannot tear the other.
+A head is 160 bytes at the start of its slot. Each slot has a block to itself, so writing one cannot tear the other.
 
 ```
 offset  bytes  field
@@ -37,9 +37,10 @@ offset  bytes  field
     32      8  safe    log below this was durable before this head
     40      8  size    device size at mkfs
     48      8  flags   features a reader must know (none yet)
-    56     32  log     BLAKE3 of the committed log
-    88     32  data    BLAKE3 of the data this head's batch wrote
-   120     32  seal    BLAKE3 of bytes 0 to 120
+    56      8  base    log length the last checkpoint left
+    64     32  log     BLAKE3 of the committed log
+    96     32  data    BLAKE3 of the data this head's batch wrote
+   128     32  seal    BLAKE3 of bytes 0 to 128
 ```
 
 A torn head fails its seal and is not a head. A mount refuses a device whose size differs from `size`, since the layout follows from it, and a filesystem with a flag it does not know.
@@ -91,9 +92,9 @@ A large write followed by `fsync` therefore takes two flushes and no hashing. A 
 
 ### Checkpoint
 
-A checkpoint keeps the log short and frees blocks. It writes a fresh log that rebuilds the current volumes into the idle log half, each volume as a fork of its parent followed by what sets it apart. It flushes that, writes a head that names it, flushes again, and then treats every block the new log does not name as free.
+A checkpoint keeps the log short and frees blocks. It writes a fresh log that rebuilds the current volumes into the idle log half, each volume as a fork of its parent followed by what sets it apart, one volume at a time. It flushes that, writes a head that names it, flushes again, and then treats every block the new log does not name as free.
 
-A checkpoint runs at mount, when the log has doubled since the last one, and when the log or the data region is full.
+A checkpoint runs when the log has doubled since the last one, and when the log or the data region is full. The head keeps the length the last checkpoint left, so the rule holds across mounts: a mount replays the log it finds and rewrites it only if it is due.
 
 ### Why this shape
 

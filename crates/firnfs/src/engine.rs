@@ -197,7 +197,8 @@ impl Engine {
             let Some(engine) = engine.upgrade() else {
                 return;
             };
-            if engine.commit().is_err() {
+            if let Err(e) = engine.commit() {
+                eprintln!("firnfs: background commit stopped: {e:?}");
                 return;
             }
         });
@@ -315,11 +316,16 @@ impl State {
         self.store.committed() > 2 * compact + SMALL_LOG
     }
 
-    /// no room: not an error, log stays
+    /// no room, or a plan that did not replay: log stays
     fn checkpoint(&mut self) -> Result<(), StoreError> {
         match self.store.checkpoint() {
             Ok(()) => {}
-            Err(StoreError::NoSpace) => self.stuck = self.store.committed(),
+            Err(e @ (StoreError::NoSpace | StoreError::BadPlan)) => {
+                if e == StoreError::BadPlan {
+                    eprintln!("firnfs: checkpoint planner bug: log not compacted, data is safe");
+                }
+                self.stuck = self.store.committed();
+            }
             Err(e) => return Err(e),
         }
         release_freed();

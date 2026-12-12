@@ -55,6 +55,7 @@ Forks share one page cache for the files they have not changed. The kernel was n
 - A change to a file in a fork copies 8 KiB of its block map, plus 8 bytes per 2 MiB of the file's length. A change to a directory copies its table of names if a fork shares it.
 - Extended attributes are held in memory and in the log whole, with the rest of the metadata.
 - A checkpoint needs about as much memory as the metadata again while it runs, and every request waits for it. It builds the new log's tree beside the live one to check them equal. Measured with 300,000 empty files in one volume, in a process that had just created them: 216 MiB at rest, 416 MiB at the peak, 0.9 s. One runs whenever the log has doubled; a mount runs one only if the log it finds is due.
+- The code that plans a checkpoint is not proved. The store checks every plan, so a wrong one changes nothing, but the log is then not compacted, and once it is full writes fail with `ENOSPC`. The server says so on standard error.
 
 ## Concurrency
 

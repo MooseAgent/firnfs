@@ -125,7 +125,7 @@ Results collected on a 2-core cloud VM running Linux 6.18, with firnfs over io_u
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 452 verified, 0 errors
+verification results:: 462 verified, 0 errors
 ```
 
 Some of what they say:

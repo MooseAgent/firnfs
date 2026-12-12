@@ -106,7 +106,7 @@ A container host runs many forks of a few sealed volumes. Three things should co
 
 ### Time and memory
 
-A volume's nodes are a 64-way trie behind shared pointers. A fork takes a reference to its parent's root. A change copies the path to one node, at most eleven levels of 64 pointers, and the node.
+A volume's nodes are a 64-way trie behind shared pointers. A fork takes a reference to its parent's root. A change copies the path to one node and the node. The trie is as deep as the volume's largest inode number needs: four levels of 64 pointers up to 16 million, eleven at most.
 
 A file's node holds its block map in chunks of 512 blocks, shared the same way, so a write copies one chunk. File blocks are never copied: a fork's file names the same extents until a write replaces some of them with new blocks.
 

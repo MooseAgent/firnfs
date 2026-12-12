@@ -1,4 +1,4 @@
-//! inode map, O(1) copy. change copies one root path
+//! inode map, O(1) copy, deep as its largest inode needs
 
 use super::arc::{edit, own, shared};
 use super::node::Node;
@@ -13,10 +13,10 @@ use vstd::prelude::*;
 
 verus! {
 
-/// eleven levels of 64 cover u64
 const FAN: usize = 64;
 
-/// inodes under one root slot
+/// tallest root's slot: eleven levels cover u64
+#[cfg(verus_keep_ghost)]
 const TOP: u64 = 0x1000_0000_0000_0000;
 
 /// span 1: nodes in `vals`. else levels in `kids`
@@ -87,12 +87,48 @@ proof fn key_splits(span: nat, a: nat, b: nat)
     lemma_fundamental_div_mod(b as int, span as int);
 }
 
+/// no power of 64 lies strictly between
+proof fn tier_above(span: nat, top: nat)
+    requires
+        tiered(span),
+        tiered(top),
+        span < top,
+    ensures
+        64 * span <= top,
+        tiered(64 * span),
+    decreases span,
+{
+    if span > 1 {
+        tier_above(span / 64, top / 64);
+    }
+    assert((64 * span) / 64 == span);
+}
+
+/// keys past a level's reach
+proof fn beyond(l: &Level, span: nat, key: nat)
+    requires
+        wf(*l, span),
+        tiered(span),
+        key >= 64 * span,
+    ensures
+        find(*l, span, key) is None,
+{
+    if span > 1 {
+        assert(key / span >= 64) by (nonlinear_arith)
+            requires
+                key >= 64 * span,
+                span > 0,
+        ;
+    }
+}
+
 fn blank(span: u64) -> (l: Level)
     requires
         tiered(span as nat),
     ensures
         wf(l, span as nat),
         forall|key: nat| find(l, span as nat, key) is None,
+        span != 1 ==> forall|i: int| 0 <= i < FAN ==> l.kids@[i] is None,
 {
     let mut kids = Vec::new();
     let mut vals = Vec::new();
@@ -520,8 +556,65 @@ fn levels_alike_since(
     true
 }
 
+/// same map, taller root: old root is its first slot
+fn raise(root: &Arc<Level>, from: u64, to: u64) -> (top: Arc<Level>)
+    requires
+        wf(**root, from as nat),
+        tiered(from as nat),
+        tiered(to as nat),
+        from <= to,
+    ensures
+        wf(*top, to as nat),
+        forall|key: nat| #[trigger] find(*top, to as nat, key) == find(**root, from as nat, key),
+{
+    let (mut top, mut span) = (root.clone(), from);
+    while span < to
+        invariant
+            tiered(span as nat),
+            tiered(to as nat),
+            tiered(from as nat),
+            span <= to,
+            wf(*top, span as nat),
+            wf(**root, from as nat),
+            forall|key: nat| #[trigger] find(*top, span as nat, key) == find(**root, from as nat, key),
+        decreases to - span,
+    {
+        proof {
+            tier_above(span as nat, to as nat);
+        }
+        let ghost under = top;
+        let mut up = blank(span * 64);
+        up.kids.set(0, Some(top));
+        proof {
+            assert forall|key: nat| #[trigger] find(up, 64 * span as nat, key) == find(*under, span as nat, key) by {
+                let wide = 64 * span as nat;
+                if key < wide {
+                    assert(key / wide == 0 && key % wide == key) by (nonlinear_arith)
+                        requires
+                            key < wide,
+                    ;
+                } else {
+                    beyond(&under, span as nat, key);
+                    if key / wide < FAN {
+                        assert(key / wide != 0) by (nonlinear_arith)
+                            requires
+                                key >= wide,
+                                wide > 0,
+                        ;
+                    }
+                }
+            }
+        }
+        top = Arc::new(up);
+        span = span * 64;
+    }
+    top
+}
+
 pub struct Nodes {
     root: Arc<Level>,
+    /// one root slot's reach. only grows
+    span: u64,
     count: usize,
     #[allow(dead_code)]
     map: Ghost<Map<Ino, Node>>,
@@ -537,9 +630,11 @@ impl View for Nodes {
 
 impl Nodes {
     pub closed spec fn inv(&self) -> bool {
-        &&& wf(*self.root, TOP as nat)
-        &&& forall|ino: Ino| #[trigger] find(*self.root, TOP as nat, ino as nat) == self.map@.get(ino)
-        &&& forall|key: nat| u64::MAX < key < 64 * TOP ==> #[trigger] find(*self.root, TOP as nat, key) is None
+        &&& tiered(self.span as nat)
+        &&& self.span <= TOP
+        &&& wf(*self.root, self.span as nat)
+        &&& forall|ino: Ino| #[trigger] find(*self.root, self.span as nat, ino as nat) == self.map@.get(ino)
+        &&& forall|key: nat| u64::MAX < key ==> #[trigger] find(*self.root, self.span as nat, key) is None
     }
 
     pub fn new() -> (nodes: Nodes)
@@ -547,15 +642,14 @@ impl Nodes {
             nodes.inv(),
             nodes@ == Map::<Ino, Node>::empty(),
     {
-        assert(tiered(TOP as nat)) by (compute_only);
-        Nodes { root: Arc::new(blank(TOP)), count: 0, map: Ghost(Map::empty()) }
+        Nodes { root: Arc::new(blank(1)), span: 1, count: 0, map: Ghost(Map::empty()) }
     }
 
     pub fn fork(&self) -> (nodes: Nodes)
         ensures
             nodes == *self,
     {
-        Nodes { root: self.root.clone(), count: self.count, map: self.map }
+        Nodes { root: self.root.clone(), span: self.span, count: self.count, map: self.map }
     }
 
     pub fn get(&self, ino: Ino) -> (node: Option<&Node>)
@@ -567,7 +661,42 @@ impl Nodes {
                 None => !self@.contains_key(ino),
             },
     {
-        seek(self.root.as_ref(), TOP, ino)
+        if ino / 64 >= self.span {
+            proof {
+                beyond(&self.root, self.span as nat, ino as nat);
+            }
+            return None;
+        }
+        seek(self.root.as_ref(), self.span, ino)
+    }
+
+    /// root tall enough for `ino`
+    fn reach(&mut self, ino: Ino)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@,
+            ino < 64 * final(self).span,
+    {
+        let mut span = self.span;
+        proof {
+            assert(tiered(TOP as nat)) by (compute_only);
+        }
+        while ino / 64 >= span
+            invariant
+                tiered(span as nat),
+                tiered(TOP as nat),
+                self.span <= span <= TOP,
+            decreases TOP - span,
+        {
+            proof {
+                tier_above(span as nat, TOP as nat);
+            }
+            span = span * 64;
+        }
+        self.root = raise(&self.root, self.span, span);
+        self.span = span;
     }
 
     pub fn put(&mut self, ino: Ino, node: Node)
@@ -577,12 +706,22 @@ impl Nodes {
             final(self).inv(),
             final(self)@ == old(self)@.insert(ino, node),
     {
-        let was = set(edit(&mut self.root), TOP, ino, Some(Arc::new(node)));
+        self.reach(ino);
+        let ghost under = self.root;
+        let was = set(edit(&mut self.root), self.span, ino, Some(Arc::new(node)));
         if was.is_none() && self.count < usize::MAX {
             self.count += 1;
         }
         proof {
             self.map@ = self.map@.insert(ino, node);
+            assert forall|key: nat| key >= 64 * self.span implies #[trigger] find(
+                *self.root,
+                self.span as nat,
+                key,
+            ) == find(*under, self.span as nat, key) by {
+                beyond(&self.root, self.span as nat, key);
+                beyond(&under, self.span as nat, key);
+            }
         }
     }
 
@@ -595,12 +734,26 @@ impl Nodes {
             final(self)@ == old(self)@.remove(ino),
             node == old(self)@[ino],
     {
-        let was = set(edit(&mut self.root), TOP, ino, None);
+        let ghost under = self.root;
+        proof {
+            if ino >= 64 * self.span {
+                beyond(&under, self.span as nat, ino as nat);
+            }
+        }
+        let was = set(edit(&mut self.root), self.span, ino, None);
         if self.count > 0 {
             self.count -= 1;
         }
         proof {
             self.map@ = self.map@.remove(ino);
+            assert forall|key: nat| key >= 64 * self.span implies #[trigger] find(
+                *self.root,
+                self.span as nat,
+                key,
+            ) == find(*under, self.span as nat, key) by {
+                beyond(&self.root, self.span as nat, key);
+                beyond(&under, self.span as nat, key);
+            }
         }
         own(was.unwrap())
     }
@@ -613,12 +766,19 @@ impl Nodes {
             yes ==> self@.dom() == other@.dom() && forall|ino: Ino|
                 self@.contains_key(ino) ==> (#[trigger] self@[ino]).alike(&other@[ino]),
     {
-        let yes = shared(&self.root, &other.root) || levels_alike(self.root.as_ref(), other.root.as_ref(), TOP);
+        let span = top(self.span, other.span);
+        let (mine, theirs) = (raise(&self.root, self.span, span), raise(&other.root, other.span, span));
+        let yes = shared(&mine, &theirs) || levels_alike(mine.as_ref(), theirs.as_ref(), span);
         proof {
             if yes {
                 assert forall|ino: Ino| alike(#[trigger] self@.get(ino), other@.get(ino)) by {
-                    let (a, b) = (find(*self.root, TOP as nat, ino as nat), find(*other.root, TOP as nat, ino as nat));
-                    if *self.root == *other.root {
+                    let (a, b) = (find(*mine, span as nat, ino as nat), find(*theirs, span as nat, ino as nat));
+                    assert(a == find(*self.root, self.span as nat, ino as nat));
+                    assert(b == find(*other.root, other.span as nat, ino as nat));
+                    if ino >= 64 * span {
+                        beyond(&mine, span as nat, ino as nat);
+                        beyond(&theirs, span as nat, ino as nat);
+                    } else if *mine == *theirs {
                         if let Some(node) = a {
                             node.alike_itself();
                         }
@@ -661,41 +821,33 @@ impl Nodes {
                     other@[ino].model(body),
                 ),
     {
+        let span = top(top(self.span, was.span), top(other.span, other_was.span));
+        let a = raise(&self.root, self.span, span);
+        let was_a = raise(&was.root, was.span, span);
+        let b = raise(&other.root, other.span, span);
+        let was_b = raise(&other_was.root, other_was.span, span);
         proof {
-            assert forall|key: nat| key < 64 * TOP implies alike_on(
-                #[trigger] find(*was.root, TOP as nat, key),
-                find(*other_was.root, TOP as nat, key),
-                body,
-            ) by {
-                if key > u64::MAX {
-                    assert(find(*was.root, TOP as nat, key) is None);
-                    assert(find(*other_was.root, TOP as nat, key) is None);
-                }
-                let ino = key as Ino;
-                assert(find(*was.root, TOP as nat, ino as nat) == was@.get(ino));
-                assert(find(*other_was.root, TOP as nat, ino as nat) == other_was@.get(ino));
-                assert(was@.contains_key(ino) == other_was@.contains_key(ino));
-                if was@.contains_key(ino) {
-                    assert(crate::model::same_but_names(was@[ino].model(body), other_was@[ino].model(body)));
+            assert forall|key: nat| alike_on(#[trigger] find(*was_a, span as nat, key), find(*was_b, span as nat, key), body) by {
+                assert(find(*was_a, span as nat, key) == find(*was.root, was.span as nat, key));
+                assert(find(*was_b, span as nat, key) == find(*other_was.root, other_was.span as nat, key));
+                if key <= u64::MAX {
+                    let ino = key as Ino;
+                    assert(find(*was.root, was.span as nat, ino as nat) == was@.get(ino));
+                    assert(find(*other_was.root, other_was.span as nat, ino as nat) == other_was@.get(ino));
+                    assert(was@.contains_key(ino) == other_was@.contains_key(ino));
                 }
             }
         }
-        let yes = levels_alike_since(
-            self.root.as_ref(),
-            was.root.as_ref(),
-            other.root.as_ref(),
-            other_was.root.as_ref(),
-            TOP,
-            Ghost(body),
-        );
+        let yes = levels_alike_since(a.as_ref(), was_a.as_ref(), b.as_ref(), was_b.as_ref(), span, Ghost(body));
         proof {
             if yes {
                 assert forall|ino: Ino| alike_on(#[trigger] self@.get(ino), other@.get(ino), body) by {
-                    assert(alike_on(
-                        find(*self.root, TOP as nat, ino as nat),
-                        find(*other.root, TOP as nat, ino as nat),
-                        body,
-                    ));
+                    assert(find(*a, span as nat, ino as nat) == find(*self.root, self.span as nat, ino as nat));
+                    assert(find(*b, span as nat, ino as nat) == find(*other.root, other.span as nat, ino as nat));
+                    if ino >= 64 * span {
+                        beyond(&a, span as nat, ino as nat);
+                        beyond(&b, span as nat, ino as nat);
+                    }
                 }
                 assert forall|ino: Ino| self@.contains_key(ino) == other@.contains_key(ino) by {
                     assert(alike_on(self@.get(ino), other@.get(ino), body));
@@ -710,6 +862,19 @@ impl Nodes {
             }
         }
         yes
+    }
+}
+
+fn top(a: u64, b: u64) -> (c: u64)
+    ensures
+        c == a || c == b,
+        a <= c,
+        b <= c,
+{
+    if a > b {
+        a
+    } else {
+        b
     }
 }
 
@@ -766,12 +931,38 @@ fn differ<'a>(
     }
 }
 
+/// unequal heights: taller's first slot covers the shorter tree
+fn uneven<'a>(a: (Option<&'a Level>, u64), b: (Option<&'a Level>, u64), out: &mut Vec<Change<'a>>) {
+    let ((a, a_span), (b, b_span)) = (a, b);
+    if a_span == b_span {
+        return differ(a, b, a_span, 0, out);
+    }
+    let span = a_span.max(b_span);
+    let below = span / FAN as u64;
+    let kid = |l: Option<&'a Level>, slot: usize| l.and_then(|l| l.kids[slot].as_deref());
+    match a_span > b_span {
+        true => uneven((kid(a, 0), below), (b, b_span), out),
+        false => uneven((a, a_span), (kid(b, 0), below), out),
+    }
+    for slot in 1..FAN {
+        let at = (slot as u64).wrapping_mul(span);
+        match a_span > b_span {
+            true => differ(kid(a, slot), None, below, at, out),
+            false => differ(None, kid(b, slot), below, at, out),
+        }
+    }
+}
+
 impl Nodes {
     /// time in what differs
     pub fn diff<'a>(&'a self, other: &'a Nodes) -> Vec<Change<'a>> {
         let mut out = Vec::new();
         if !Arc::ptr_eq(&self.root, &other.root) {
-            differ(Some(&self.root), Some(&other.root), TOP, 0, &mut out);
+            uneven(
+                (Some(&self.root), self.span),
+                (Some(&other.root), other.span),
+                &mut out,
+            );
         }
         out
     }
@@ -781,7 +972,7 @@ impl Nodes {
     }
 
     pub fn last(&self) -> Option<Ino> {
-        let (mut level, mut span, mut base) = (&*self.root, TOP, 0);
+        let (mut level, mut span, mut base) = (&*self.root, self.span, 0);
         loop {
             if span == 1 {
                 let slot = level.vals.iter().rposition(Option::is_some)?;
@@ -796,7 +987,7 @@ impl Nodes {
     /// rising inode
     pub fn iter(&self) -> impl Iterator<Item = (Ino, &Node)> {
         let mut out = Vec::with_capacity(self.count);
-        walk(&self.root, TOP, 0, &mut out);
+        walk(&self.root, self.span, 0, &mut out);
         out.into_iter()
     }
 }

@@ -27,7 +27,7 @@ use vstd::prelude::*;
 
 verus! {
 
-/// every extent on stable storage
+/// every run on stable storage
 pub(super) open spec fn held(d: DiskView, stored: Seq<SpecStoredOp>) -> bool {
     forall|i: int, r: int|
         0 <= i < stored.len() && 0 <= r < runs(stored[i]).len() ==> (#[trigger] runs(stored[i])[r]).within(d.body.len()) && (runs(stored[i])[r].len > 0
@@ -57,7 +57,7 @@ pub(super) open spec fn settled(d: DiskView, slot: u64, head: Head, base: Seq<Sp
     &&& held(d, base + last)
 }
 
-/// `next` in other slot. if it survives and checks out: `old` then `new`
+/// `next` in other slot: recovered only if it checks out
 pub(super) open spec fn proposed(
     d: DiskView,
     slot: u64,

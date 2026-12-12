@@ -1,8 +1,6 @@
 //go:build containers
 
-// container workloads on firnfs beside overlayfs, same containerd and disk.
-// prints a table. checks the work, not the numbers.
-// go test -tags containers -run Workloads .
+// workloads on firnfs beside overlayfs. checks the work, not numbers
 package main
 
 import (

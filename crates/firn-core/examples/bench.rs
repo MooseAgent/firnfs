@@ -1,5 +1,4 @@
-//! store on a real file, no FUSE.
-//! cargo run --release --example bench -- <scratch image path>
+//! store on a real file, no FUSE
 
 use firn_core::disk::FileDisk;
 use firn_core::model::{Edit, Ino, Link, Meta, Op, Vol, ROOT, SCRATCH};

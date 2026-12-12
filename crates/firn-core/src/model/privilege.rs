@@ -1,8 +1,4 @@
-//! set-id rules. server changes mode only in replies that report it.
-//! - only SetMeta changes mode, uid, gid
-//! - new owner or group clears set-id
-//! - new non-directory starts plain
-//! - plain caller cannot change a set-id file's bytes
+//! set-id rules: when mode changes, who may write
 #[cfg(verus_keep_ghost)]
 use super::edit::*;
 #[cfg(verus_keep_ghost)]

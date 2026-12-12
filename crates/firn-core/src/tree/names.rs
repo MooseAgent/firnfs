@@ -60,7 +60,7 @@ spec fn has(bucket: Seq<Entry>, name: Seq<u8>) -> bool {
     exists|i: int| 0 <= i < bucket.len() && (#[trigger] bucket[i]).name@ == name
 }
 
-/// hash buckets in an ordered map. ghost map is the view
+/// hash buckets in an ordered map
 pub struct Names {
     buckets: BTreeMap<u64, Vec<Entry>>,
     #[allow(dead_code)]
@@ -260,7 +260,7 @@ impl Names {
 
 } // verus!
 impl Names {
-    /// hash order, from hash `from` on. a hash is a stable place to resume
+    /// hash order from `from`: a stable place to resume
     pub fn from(&self, from: u64) -> impl Iterator<Item = (u64, &[u8], Ino)> {
         (self.buckets.range(from..)).flat_map(|(hash, bucket)| {
             (bucket.iter()).map(move |entry| (*hash, entry.name.as_slice(), entry.ino))

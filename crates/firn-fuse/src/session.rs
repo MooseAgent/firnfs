@@ -136,9 +136,7 @@ fn init(dev: RawFd, header: &InHeader, body: &[u8], options: Options) -> io::Res
         return Err(io::Error::other("kernel FUSE protocol is older than 7.36"));
     };
     let offered = asked.flags as u64 | (asked.flags2 as u64) << 32;
-    // writeback cache: kernel batches writes, owns file size and times.
-    // auto inval: a cached listing is checked against its directory's mtime.
-    // readdirplus auto: kernel asks for attributes when lookups followed
+    // kernel owns size and times; listings checked by mtime
     let wanted = ASYNC_READ
         | BIG_WRITES
         | AUTO_INVAL_DATA

@@ -1,5 +1,4 @@
-//! BLAKE3. trusted: the crate, and `no_collision`.
-//! crash safety rests on both
+//! BLAKE3. trusted: the crate and `no_collision`
 
 use crate::wire::{get_u64, put_u64};
 #[cfg(verus_keep_ghost)]

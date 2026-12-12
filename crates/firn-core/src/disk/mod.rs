@@ -1,6 +1,4 @@
-//! device model. trusted: assumption about hardware and kernel.
-//! unflushed body write: any bytes in range.
-//! unflushed slot write: old head, new head, or unsealed junk
+//! device model. trusted: hardware and kernel behave so
 
 #[cfg(verus_keep_ghost)]
 use crate::hash::sealed;

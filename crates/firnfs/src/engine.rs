@@ -1,5 +1,4 @@
-//! store behind one lock, plus what FUSE needs:
-//! inode and volume numbers, kernel references
+//! store behind one lock, plus inode, volume and kernel bookkeeping
 
 use crate::handles::{Handles, Key};
 use firn_core::disk::FileDisk;
@@ -16,16 +15,15 @@ use std::time::Duration;
 pub enum Durability {
     /// fsync waits for the device
     Strict,
-    /// fsync returns at once. crash loses up to one commit interval
+    /// fsync returns at once: crash loses one commit interval
     Relaxed,
 }
 
 pub struct Engine {
     state: RwLock<State>,
-    /// taken under `state`: no new kernel reference between unlink and reap
+    /// taken under `state`: no kernel reference appears before reap
     handles: Mutex<Handles>,
-    /// whole commit: one batch in flight.
-    /// `state` only for short steps between flushes
+    /// held across a commit: one batch in flight
     committing: Mutex<()>,
     durability: Durability,
     /// see `Engine::key`
@@ -36,14 +34,13 @@ pub struct State {
     store: Store<FileDisk>,
     next_ino: Ino,
     next_vol: Vol,
-    /// since mount: kernel may still cache what was under these names
+    /// since mount: kernel may still cache under these names
     dropped: BTreeSet<Vol>,
     /// log size when a checkpoint last found no room
     stuck: u64,
 }
 
-/// device-dependent. `firnfs probe` measures.
-/// add a field only if code cannot find out or absorb it
+/// device-dependent, measured by `firnfs probe`
 #[derive(Clone, Copy)]
 pub struct Tuning {
     pub commit_every: Duration,
@@ -97,7 +94,7 @@ impl Engine {
         for vol in open {
             state.reap_orphans(vol)?;
         }
-        // log replays as it is: a mount pays only when the log is due
+        // log replays as found: checkpoint only when due
         if state.due() {
             state.checkpoint()?;
         }
@@ -130,8 +127,7 @@ impl Engine {
         self.shared
     }
 
-    /// file: (owner, ino), so forks share unchanged files.
-    /// dir, or unshared: (vol, ino)
+    /// shared file: (owner, ino), one kernel inode for all forks
     pub fn key(&self, state: &State, vol: Vol, ino: Ino) -> Option<Key> {
         let node = state.node(vol, ino)?;
         let vol = match node.body {
@@ -169,8 +165,7 @@ impl Engine {
         }
     }
 
-    /// flush runs without `state`.
-    /// then compacts once log doubled: amortized constant per byte
+    /// flush waits without `state`
     pub fn commit(&self) -> Result<(), StoreError> {
         let _turn = self
             .committing
@@ -222,8 +217,7 @@ impl State {
         self.volume(vol)?.fs.nodes().get(ino)
     }
 
-    /// full device may be garbage: checkpoint once, retry.
-    /// sound: a store operation that fails changed nothing
+    /// full may be garbage: checkpoint, retry. failed attempt changed nothing
     fn retrying<T>(
         &mut self,
         mut attempt: impl FnMut(&mut Self) -> Result<T, StoreError>,

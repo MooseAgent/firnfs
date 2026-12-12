@@ -537,8 +537,7 @@ impl File {
         }
     }
 
-    /// shrinking forgets blocks past new end, and shortens the one it
-    /// ends in: no data moves
+    /// shrink shortens the last block's stored length: no data moves
     pub fn resize(&mut self, len: u64, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
@@ -741,7 +740,7 @@ impl File {
                 }
                 at += run;
             } else {
-                // hole, or past what the block stores: zeros to its end
+                // hole or short block: zeros to its end
                 let stop = if end - at < BLOCK - r {
                     end
                 } else {

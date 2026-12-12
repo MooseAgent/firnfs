@@ -14,8 +14,7 @@ use std::thread;
 /// requests per queue
 const DEPTH: usize = 4;
 
-/// short tail copied aside: reply gets whole payload buffer.
-/// longer tail is write data, reply is small
+/// tail this short is copied aside: reply gets the buffer
 const ASIDE: usize = MIN_READ_BUFFER;
 
 struct Ring {
@@ -315,8 +314,7 @@ fn possible_cpus() -> usize {
     )
 }
 
-/// kernel stays on `/dev/fuse` until all queues register.
-/// `required`: a failed queue ends the process
+/// kernel uses `/dev/fuse` until every queue registers
 pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) {
     for qid in 0..possible_cpus() as u16 {
         let server = Arc::clone(server);

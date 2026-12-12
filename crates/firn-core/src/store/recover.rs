@@ -107,7 +107,7 @@ impl<D: Disk> Store<D> {
         let layout = Layout::new(disk.capacity());
         let log = Hasher::new();
         let empty = log.digest();
-        // both slots name empty log. older: fallback for torn first commit
+        // both slots name empty log: fallback if first commit tears
         let size = disk.capacity();
         let before = Head { seq: 1, half: 0, len: 0, safe: 0, size, flags: 0, base: 0, log: empty, data: empty };
         let head = Head { seq: 2, ..before };
@@ -463,8 +463,7 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// other head not older: its batch was torn.
-    /// replaced, so later writes cannot make it pass
+    /// torn newer head replaced: later writes must not revive it
     pub fn recover_within(mut disk: D, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (store: Result<
         Store<D>,
         StoreError,

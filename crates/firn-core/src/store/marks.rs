@@ -44,8 +44,7 @@ proof fn unset_after_set(bits: Seq<bool>, at: int)
     }
 }
 
-/// marked: may hold live bytes, never handed out.
-/// only a checkpoint's fresh set drops marks
+/// marked: never handed out. only a checkpoint unmarks
 pub struct Marks {
     bits: Vec<bool>,
     free: u64,

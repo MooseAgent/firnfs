@@ -136,7 +136,7 @@ pub proof fn sealed_stays(s: Space, op: SpecOp, v: Vol)
 {
 }
 
-/// inherited node is owner's node, owner sealed. page sharing rests here
+/// inherited node is its sealed owner's. page sharing rests here
 pub proof fn owner_has_it(s: Space, v: Vol, i: Ino)
     requires
         sound(s),

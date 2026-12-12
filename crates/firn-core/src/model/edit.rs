@@ -23,7 +23,7 @@ pub enum Error {
     Privileged,
 }
 
-/// N: names. D: data, bytes in model, extent once stored
+/// N: names. D: data, bytes in model, runs once stored
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Edit<N, D> {
     Create { at: Link<N>, ino: Ino, dir: bool, meta: Meta },
@@ -187,7 +187,7 @@ pub open spec fn descends(t: Tree, top: Ino, ino: Ino) -> bool {
     exists|fuel: nat| under(t, top, ino, fuel)
 }
 
-/// no dir into own subtree. two names of one file: no-op
+/// no dir into own subtree. two names, one file: no-op
 pub open spec fn rename(t: Tree, by: Vol, from: Entry, to: Entry, time: u64) -> Result<Tree, Error> {
     if !valid_name(to.name) {
         Err(Error::Invalid)

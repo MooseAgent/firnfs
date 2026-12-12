@@ -1,7 +1,6 @@
 //go:build containers
 
-// real containers via containerd and runc. needs root and network.
-// go test -tags containers -run Containers .
+// real containers via containerd and runc. needs root, network
 package main
 
 import (
@@ -44,8 +43,7 @@ func TestContainers(t *testing.T) {
 	})
 
 	t.Run("a set-id file keeps its bytes from a plain caller", func(t *testing.T) {
-		// busybox drops set-id itself: coreutils as `id`.
-		// container must be allowed new privileges
+		// busybox drops set-id itself: coreutils as `id`
 		b := h.start(t, "setid", full, idle, oci.WithNewPrivileges)
 		b.must(0, "cp /usr/bin/coreutils /id; chmod 4777 /id")
 		if out, code := b.sh(1000, "echo x >> /id"); code == 0 {
@@ -73,8 +71,7 @@ func TestContainers(t *testing.T) {
 		bind := specs.Mount{Destination: "/etc/hosts", Type: "bind", Source: hosts, Options: []string{"rbind", "ro"}}
 		b := h.start(t, "bound", image, idle, oci.WithMounts([]specs.Mount{bind}))
 		b.must(0, "grep -q bound /etc/hosts; echo x >> /etc/passwd; echo y > /etc/new; grep -q bound /etc/hosts")
-		// host write under the mount. shared: fork gets new kernel inode,
-		// kernel drops what was mounted on the old one
+		// new kernel inode: kernel drops the mount on the old
 		if err := os.WriteFile(filepath.Join(h.root(t, "bound"), "etc/hosts"), []byte("from outside\n"), 0644); err != nil {
 			t.Fatal(err)
 		}

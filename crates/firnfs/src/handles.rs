@@ -1,6 +1,4 @@
-//! kernel node ids. dir: (vol, ino). else: (owner, ino).
-//! unchanged file: one inode, one page cache for all forks.
-//! sound by `model/lineage.rs`
+//! kernel node ids. forks share a file's inode (`model/lineage.rs`)
 
 use firn_core::model::{Ino, Vol};
 use firn_fuse::abi::ROOT_ID;
@@ -82,10 +80,7 @@ impl Handles {
         Some(key)
     }
 
-    /// change aimed at sealed owner's file: fork unknown.
-    /// ESTALE: kernel looks name up again, same thread, then retries.
-    /// lookup names the fork and adopts the file (`breaking`).
-    /// name in sealed volume: retry gets EROFS
+    /// ESTALE: kernel re-looks the name up, which names the fork
     pub fn stale(&mut self, thread: u32, key: Key) -> Errno {
         if self
             .breaks

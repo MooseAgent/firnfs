@@ -1,4 +1,4 @@
-//! keyed hash of names. trusted: a function of the bytes while the process lives
+//! keyed hash of names. trusted: deterministic within one process
 
 use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
@@ -10,13 +10,13 @@ verus! {
 
 pub uninterp spec fn digest(bytes: Seq<u8>) -> u64;
 
-/// SipHash under a per-process random key: names cannot be aimed at one bucket.
-/// top bit clear: `h + 3` is a readdir offset
+/// per-process key: names cannot aim at one bucket
 #[verifier::external_body]
 pub fn hash(bytes: &[u8]) -> (h: u64)
     ensures
         h == digest(bytes@),
 {
+    // top bit clear: `h + 3` is a readdir offset
     KEY.get_or_init(RandomState::new).hash_one(bytes) >> 1
 }
 

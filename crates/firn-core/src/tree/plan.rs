@@ -1,8 +1,4 @@
-//! checkpoint planner: each volume as fork of parent plus edits.
-//! unverified: store replays the plan and compares.
-//! bug fails a checkpoint, cannot corrupt.
-//! owners must replay too: edits touch only nodes the volume changed.
-//! so no scratch dir: nodes in transit wait under a spare name
+//! checkpoint planner. unverified: store replays its plan and compares
 
 use super::file::File;
 use super::fs::Fs;
@@ -61,7 +57,7 @@ fn restate(edits: &mut Vec<StoredEdit>, ino: Ino, old: Option<&Xattrs>, new: &Xa
 /// most runs in one record
 const RUNS: usize = 4096;
 
-/// one write per stretch of the file. a hole or a short block ends it
+/// one write per stretch. hole or short block ends it
 fn writes(ino: Ino, time: u64, blocks: impl Iterator<Item = (usize, Extent)>) -> Vec<StoredEdit> {
     let mut all: Vec<(u64, Vec<Extent>)> = Vec::new();
     let mut end = None;
@@ -107,8 +103,7 @@ fn refill(edits: &mut Vec<StoredEdit>, ino: Ino, file: &File, first: usize, size
     }
 }
 
-/// whole old blocks overwritten in place.
-/// else cut at first other difference, refill from there
+/// overwrite changed whole blocks. else cut and refill from there
 fn repoint(edits: &mut Vec<StoredEdit>, ino: Ino, old: &File, new: &File) {
     let whole = (old.len() / BLOCK) as usize;
     let mut cut = (new.len() < old.len()).then_some((new.len() / BLOCK) as usize);
@@ -209,7 +204,7 @@ impl Delta<'_> {
     }
 }
 
-/// free names before taking: unlink, park dirs, place top down, link
+/// order: unlink, park dirs, place top down, link
 fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
     let changes = was.nodes().diff(now.nodes());
     let mut d = Delta {
@@ -228,7 +223,7 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
         name: spare(ino),
     };
 
-    // file losing all links holds a spare: orphan cannot be linked
+    // orphan cannot be linked: keep a spare name meanwhile
     let mut held: HashMap<Ino, Link<Vec<u8>>> = HashMap::new();
     for &(ino, old, new) in &changes {
         let Some(old) = old.filter(|old| !old.is_dir()) else {
@@ -253,7 +248,7 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
             .extend(missing(old, new).map(|at| unstamped::unlink(copy(at))));
     }
 
-    // edits stamp times. real times go last, where a stamp left a wrong one
+    // edits stamp times: real ones go last, where wrong
     let mut settled: Vec<StoredEdit> = Vec::new();
     let mut leaving: Vec<(usize, Ino, bool)> = Vec::new();
     for &(ino, old, new) in &changes {
@@ -291,8 +286,7 @@ fn delta(was: &Fs, now: &Fs) -> Vec<StoredEdit> {
     for &(ino, old, new) in &changes {
         let Some(new) = new else { continue };
         let old = old.filter(|old| old.is_dir() == new.is_dir());
-        // new file under one name, mode as Create leaves it: Create sets
-        // its times, data keeps them if one stamp serves both
+        // lone Create already has its times. one stamp serves data
         let plain = old.is_none()
             && new.links.len() == 1
             && new.xattrs.iter().next().is_none()
@@ -379,8 +373,7 @@ pub fn sections(vols: &Volumes) -> usize {
     restated(vols).count()
 }
 
-/// `k`th volume: fork of its parent, what sets it apart, its seal.
-/// one at a time: a plan never holds more than one volume's edits
+/// `k`th volume. one at a time bounds plan memory
 #[verifier::external_body]
 pub fn section(vols: &Volumes, k: usize) -> Vec<StoredOp> {
     let Some((vol, volume)) = restated(vols).nth(k) else {

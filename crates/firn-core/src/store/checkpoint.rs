@@ -17,8 +17,8 @@ use crate::model::replay;
 use crate::model::{SpecOp, ROOT};
 use crate::stored::SpecStoredOp;
 #[cfg(verus_keep_ghost)]
-use crate::stored::{extent, resolve, resolve_all};
-use crate::tree::plan;
+use crate::stored::{resolve, resolve_all, runs};
+use crate::tree::{section, sections};
 #[cfg(verus_keep_ghost)]
 use crate::wire::dec_log_inverts_enc;
 #[cfg(verus_keep_ghost)]
@@ -55,38 +55,48 @@ impl<D: Disk> Store<D> {
             assert(self.all() =~= mine);
             self.image.space_is_replay(mine, body);
         }
-        let steps = plan(self.image.vols());
+        let count = sections(self.image.vols());
         let mut image = Image::new(self.layout, Ghost(body));
         let mut log: Vec<u8> = Vec::new();
         let ghost mut ops = Seq::<SpecStoredOp>::empty();
-        let mut n = 0;
-        while n < steps.len()
+        let mut k = 0;
+        while k < count
             invariant
-                n <= steps.len(),
                 image.inv(ops, body),
                 image.layout() == self.layout,
                 all_encodable(ops),
                 log@ == enc_log(ops),
                 log@.len() <= self.layout.room,
-            decreases steps.len() - n,
+            decreases count - k,
         {
-            let op = &steps[n];
-            match op_len(op) {
-                Some(len) if len as u64 <= self.layout.room - log.len() as u64 => {},
-                _ => return Err(StoreError::NoSpace),
-            }
-            if image.absorb(op, Ghost(ops), Ghost(body)).is_err() {
-                return Err(StoreError::BadPlan);
-            }
-            put_op(&mut log, op);
-            proof {
-                if writes(op@) {
-                    crate::wire::write_has_fixed_len(op@);
+            let steps = section(self.image.vols(), k);
+            let mut n = 0;
+            while n < steps.len()
+                invariant
+                    n <= steps.len(),
+                    image.inv(ops, body),
+                    image.layout() == self.layout,
+                    all_encodable(ops),
+                    log@ == enc_log(ops),
+                    log@.len() <= self.layout.room,
+                decreases steps.len() - n,
+            {
+                let op = &steps[n];
+                match op_len(op) {
+                    Some(len) if len as u64 <= self.layout.room - log.len() as u64 => {},
+                    _ => return Err(StoreError::NoSpace),
                 }
-                assert(ops.push(op@).drop_last() =~= ops);
-                ops = ops.push(op@);
+                if image.absorb(op, Ghost(ops), Ghost(body)).is_err() {
+                    return Err(StoreError::BadPlan);
+                }
+                put_op(&mut log, op);
+                proof {
+                    assert(ops.push(op@).drop_last() =~= ops);
+                    ops = ops.push(op@);
+                }
+                n += 1;
             }
-            n += 1;
+            k += 1;
         }
         if !self.image.same_space(&image, Ghost(mine), Ghost(ops), Ghost(body)) {
             return Err(StoreError::BadPlan);
@@ -296,6 +306,7 @@ impl<D: Disk> Store<D> {
             half: other,
             len,
             safe: len,
+            base: len,
             log: log.digest(),
             data: Hasher::new().digest(),
             ..self.head
@@ -316,11 +327,11 @@ impl<D: Disk> Store<D> {
             assert(batch_data(none, body) =~= Seq::<u8>::empty());
             assert(ops + none =~= ops);
             quiet.quiet_bytes_are_held(at, len as int);
-            assert forall|i: int| 0 <= i < ops.len() && extent(#[trigger] ops[i]).len > 0 implies quiet.holds(
-                extent(ops[i]).addr as int,
-                extent(ops[i]).of(body),
+            assert forall|i: int, r: int| 0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() && (#[trigger] runs(ops[i])[r]).len > 0 implies quiet.holds(
+                runs(ops[i])[r].addr as int,
+                runs(ops[i])[r].of(body),
             ) by {
-                quiet.quiet_bytes_are_held(extent(ops[i]).addr as int, extent(ops[i]).len as int);
+                quiet.quiet_bytes_are_held(runs(ops[i])[r].addr as int, runs(ops[i])[r].len as int);
             }
             assert(settled(moved, self.slot, self.head, self.base@, self.last@));
             assert(proposed(moved, self.slot, self.head, next, ops, none));

@@ -6,11 +6,11 @@ use crate::disk::below;
 use crate::disk::{Disk, Extent};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
-    apply, file_at, init, lends, lookup, read, replay, tree_of, Link, Space, SpecOp, BLOCK,
+    apply, file_at, init, lends, lookup, open_at, read, replay, tree_of, Link, Space, SpecOp,
 };
-use crate::model::{Error, Ino, Vol};
+use crate::model::{Error, Ino, Vol, BLOCK};
 #[cfg(verus_keep_ghost)]
-use crate::stored::{covered, extent, resolve, resolve_all, resolve_depends_on_covered};
+use crate::stored::{covered, resolve, resolve_all, resolve_depends_on_covered, runs};
 use crate::stored::{SpecStoredOp, StoredOp};
 use crate::tree::{ReadError, Volumes};
 use vstd::prelude::*;
@@ -52,8 +52,8 @@ impl Image {
         &&& self.vols.inv(body)
         &&& self.vols.confined(self.marks.allowed())
         &&& replay(resolve_all(ops, body)) == Some(self.vols.space(body))
-        &&& forall|i: int|
-            0 <= i < ops.len() ==> extent(#[trigger] ops[i]).within(body.len()) && covered(
+        &&& forall|i: int, r: int|
+            0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() ==> (#[trigger] runs(ops[i])[r]).within(body.len()) && covered(
                 ops[i],
                 self.marks.allowed(),
             )
@@ -68,8 +68,8 @@ impl Image {
             forall|a: int| self.marked(a) ==> #[trigger] self.layout().in_data(a),
             self.layout().data_at + self.layout().blocks * BLOCK <= body.len(),
             forall|a: int| #[trigger] self.allowed()(a) == self.marked(a),
-            forall|i: int|
-                0 <= i < ops.len() ==> extent(#[trigger] ops[i]).within(body.len()) && covered(
+            forall|i: int, r: int|
+                0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() ==> (#[trigger] runs(ops[i])[r]).within(body.len()) && covered(
                     ops[i],
                     self.allowed(),
                 ),
@@ -111,6 +111,19 @@ impl Image {
         image
     }
 
+    /// run of data blocks: a Write naming it fails only as the model says
+    pub open spec fn placed(&self, at: Extent) -> bool {
+        at.len > 0 && self.layout().in_data(at.addr as int) && self.layout().in_data(at.addr + at.len - 1)
+    }
+
+    /// run was free in `old`
+    pub open spec fn took(&self, old: &Image, run: Extent) -> bool {
+        forall|a: int|
+            #![trigger self.marked(a)]
+            #![trigger old.marked(a)]
+            run.holds(a) ==> !old.marked(a) && self.marked(a)
+    }
+
     /// taken blocks are marked
     pub fn take(&mut self, want: u64, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (run:
         Option<Extent>)
@@ -122,7 +135,10 @@ impl Image {
             final(self).extends(old(self)),
             final(self).same_vols(old(self)),
             final(self).space(body) == old(self).space(body),
-            run matches Some(run) ==> 0 < run.len <= want * BLOCK && run.len % BLOCK == 0 && run.within(body.len()),
+            run matches Some(run) ==> 0 < run.len <= want * BLOCK && run.len % BLOCK == 0 && run.within(body.len())
+                && final(self).layout().in_data(run.addr as int) && final(self).layout().in_data(
+                run.addr + run.len - 1,
+            ),
             forall|a: int|
                 #![trigger final(self).marked(a)]
                 #![trigger old(self).marked(a)]
@@ -160,10 +176,9 @@ impl Image {
     {
         self.vols.confined_weakens(old.marks.allowed(), self.marks.allowed());
         assert forall|i: int| 0 <= i < ops.len() implies covered(#[trigger] ops[i], self.marks.allowed()) by {
-            assert forall|a: int|
-                extent(ops[i]).addr <= a < extent(ops[i]).addr + extent(ops[i]).len implies #[trigger] self.marks.allowed()(
-                a,
-            ) by {
+            assert forall|r: int, a: int|
+                #![trigger runs(ops[i])[r], self.marks.allowed()(a)]
+                0 <= r < runs(ops[i]).len() && runs(ops[i])[r].holds(a) implies self.marks.allowed()(a) by {
                 assert(old.marks.allowed()(a));
             }
         }
@@ -190,24 +205,60 @@ impl Image {
                 },
             },
     {
-        let at = data_of(op);
-        if at.len == 0 && at.addr != 0 {
-            return Err(StoreError::Corrupt);
-        }
-        let marked = self.marks.mark(at);
-        proof {
-            self.widened(old(self), ops, body);
-        }
-        if !marked {
-            return Err(StoreError::Corrupt);
-        }
-        proof {
-            if at.len > 0 {
-                assert(self.marks.marked(at.addr + at.len - 1));
-                self.marks.marked_is_in_data(at.addr + at.len - 1);
+        let named = runs_of(op);
+        let mut k: usize = 0;
+        while k < named.len()
+            invariant
+                k <= named@.len(),
+                named@ == runs(op@),
+                self.inv(ops, body),
+                self.extends(old(self)),
+                self.vols == old(self).vols,
+                forall|r: int| 0 <= r < k ==> (#[trigger] named@[r]).within(body.len()),
+                forall|r: int| 0 <= r < k && r < named@.len() - 1 ==> (#[trigger] named@[r]).len % BLOCK == 0,
+                forall|r: int, a: int|
+                    #![trigger named@[r], self.marks.allowed()(a)]
+                    0 <= r < k && named@[r].holds(a) ==> self.marks.allowed()(a),
+            decreases named@.len() - k,
+        {
+            let at = named[k];
+            let ghost before = *self;
+            if (at.len == 0 && at.addr != 0) || (k + 1 < named.len() && at.len % BLOCK != 0) {
+                return Err(StoreError::Corrupt);
             }
+            let marked = self.marks.mark(at);
+            proof {
+                self.widened(&before, ops, body);
+                assert forall|a: int| old(self).marked(a) implies #[trigger] self.marked(a) by {
+                    assert(before.marked(a));
+                }
+            }
+            if !marked {
+                return Err(StoreError::Corrupt);
+            }
+            proof {
+                if at.len > 0 {
+                    assert(self.marks.marked(at.addr + at.len - 1));
+                    self.marks.marked_is_in_data(at.addr + at.len - 1);
+                }
+                assert forall|r: int, a: int|
+                    #![trigger named@[r], self.marks.allowed()(a)]
+                    0 <= r < k + 1 && named@[r].holds(a) implies self.marks.allowed()(a) by {
+                    if r < k {
+                        assert(before.marks.allowed()(a));
+                    } else {
+                        assert(self.marks.marked(a));
+                    }
+                }
+            }
+            k += 1;
         }
-        if let Err(e) = self.vols.apply(op, Ghost(body)) {
+        let ghost marked = *self;
+        let done = self.vols.apply(op, Ghost(body));
+        assert forall|a: int| old(self).marked(a) implies #[trigger] self.marked(a) by {
+            assert(marked.marked(a));
+        }
+        if let Err(e) = done {
             return Err(StoreError::Fs(e));
         }
         proof {
@@ -321,6 +372,16 @@ impl Image {
         self.vols.size(vol, ino, Ghost(body))
     }
 
+    pub fn open(&self, vol: Vol, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (open:
+        Result<(), Error>)
+        requires
+            self.inv(ops, body),
+        ensures
+            open == open_at(self.space(body), vol),
+    {
+        self.vols.open(vol, Ghost(body))
+    }
+
     pub fn lends(&self, vol: Vol, ino: Ino, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (yes:
         bool)
         requires
@@ -344,13 +405,17 @@ impl Image {
     }
 }
 
-fn data_of(op: &StoredOp) -> (at: Extent)
+fn runs_of(op: &StoredOp) -> (named: &[Extent])
     ensures
-        at == extent(op@),
+        named@ == runs(op@),
 {
     match op {
-        crate::model::Op::Edit { edit: crate::model::Edit::Write { data, .. }, .. } => *data,
-        _ => Extent { addr: 0, len: 0 },
+        crate::model::Op::Edit { edit: crate::model::Edit::Write { data, .. }, .. } => data.as_slice(),
+        _ => {
+            let none: &[Extent] = &[];
+            assert(none@ =~= Seq::<Extent>::empty());
+            none
+        },
     }
 }
 

@@ -17,7 +17,7 @@ use crate::model::read;
 #[cfg(verus_keep_ghost)]
 use crate::stored::SpecStoredOp;
 #[cfg(verus_keep_ghost)]
-use crate::stored::{covered, extent, resolve_all};
+use crate::stored::{covered, resolve_all, runs};
 #[cfg(verus_keep_ghost)]
 use crate::wire::dec_inverts_enc_op;
 #[cfg(verus_keep_ghost)]
@@ -37,8 +37,8 @@ impl<D: Disk> Store<D> {
             w.head == d.head,
             w.stable_head == d.stable_head,
             self.image.inv(self.all(), w.body),
-            forall|i: int|
-                0 <= i < self.all().len() ==> extent(#[trigger] self.all()[i]).of(w.body) == extent(self.all()[i]).of(
+            forall|i: int, r: int|
+                0 <= i < self.all().len() && 0 <= r < runs(self.all()[i]).len() ==> (#[trigger] runs(self.all()[i])[r]).of(w.body) == runs(self.all()[i])[r].of(
                     d.body,
                 ),
             log_in(w.body, self.head.half, self.reach()) == log_in(d.body, self.head.half, self.reach()),
@@ -82,8 +82,8 @@ impl<D: Disk> Store<D> {
             w.body.len() == d.body.len(),
             w.head == d.head,
             w.stable_head == d.stable_head,
-            forall|i: int|
-                0 <= i < self.all().len() ==> extent(#[trigger] self.all()[i]).of(w.body) == extent(self.all()[i]).of(
+            forall|i: int, r: int|
+                0 <= i < self.all().len() && 0 <= r < runs(self.all()[i]).len() ==> (#[trigger] runs(self.all()[i])[r]).of(w.body) == runs(self.all()[i])[r].of(
                     d.body,
                 ),
             log_in(w.body, self.head.half, self.reach()) == log_in(d.body, self.head.half, self.reach()),
@@ -115,8 +115,8 @@ impl<D: Disk> Store<D> {
             w.body.len() == d.body.len(),
             w.head == d.head,
             w.stable_head == d.stable_head,
-            forall|i: int|
-                0 <= i < self.all().len() ==> extent(#[trigger] self.all()[i]).of(w.body) == extent(self.all()[i]).of(
+            forall|i: int, r: int|
+                0 <= i < self.all().len() && 0 <= r < runs(self.all()[i]).len() ==> (#[trigger] runs(self.all()[i])[r]).of(w.body) == runs(self.all()[i])[r].of(
                     d.body,
                 ),
             log_in(w.body, self.head.half, self.reach()) == log_in(d.body, self.head.half, self.reach()),
@@ -189,17 +189,17 @@ impl<D: Disk> Store<D> {
             at + data.len() <= d.body.len(),
             forall|a: int| at <= a < at + data.len() ==> !image.marked(a),
         ensures
-            forall|i: int|
-                0 <= i < ops.len() ==> extent(#[trigger] ops[i]).of(d.write(at, data).body) == extent(ops[i]).of(
+            forall|i: int, r: int|
+                0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() ==> (#[trigger] runs(ops[i])[r]).of(d.write(at, data).body) == runs(ops[i])[r].of(
                     d.body,
                 ),
     {
         let w = d.write(at, data);
         image.space_is_replay(ops, d.body);
-        assert forall|i: int| 0 <= i < ops.len() implies extent(#[trigger] ops[i]).of(w.body) == extent(ops[i]).of(
+        assert forall|i: int, r: int| 0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() implies (#[trigger] runs(ops[i])[r]).of(w.body) == runs(ops[i])[r].of(
             d.body,
         ) by {
-            let e = extent(ops[i]);
+            let e = runs(ops[i])[r];
             assert forall|a: int| e.addr <= a < e.addr + e.len implies w.body[a] == d.body[a] by {
                 assert(image.allowed()(a));
             }
@@ -383,10 +383,10 @@ impl<D: Disk> Store<D> {
         let run = set_int_range(at, at + data.len());
         range_set_properties::<int>(at, at + data.len());
         image.space_is_replay(all, body);
-        assert forall|i: int| 0 <= i < part.len() implies late.union(run).disjoint(
-            set_int_range(extent(#[trigger] part[i]).addr as int, extent(part[i]).addr + extent(part[i]).len),
+        assert forall|i: int, r: int| 0 <= i < part.len() && 0 <= r < runs(part[i]).len() implies late.union(run).disjoint(
+            set_int_range((#[trigger] runs(part[i])[r]).addr as int, runs(part[i])[r].addr + runs(part[i])[r].len),
         ) by {
-            let e = extent(part[i]);
+            let e = runs(part[i])[r];
             let j = choose|j: int| 0 <= j < all.len() && all[j] == part[i];
             range_set_properties::<int>(e.addr as int, e.addr + e.len);
             assert(covered(all[j], image.allowed()));
@@ -404,11 +404,11 @@ impl<D: Disk> Store<D> {
             held(d.sync(), ops),
     {
         image.space_is_replay(ops, d.body);
-        assert forall|i: int| 0 <= i < ops.len() && extent(#[trigger] ops[i]).len > 0 implies d.sync().holds(
-            extent(ops[i]).addr as int,
-            extent(ops[i]).of(d.body),
+        assert forall|i: int, r: int| 0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() && (#[trigger] runs(ops[i])[r]).len > 0 implies d.sync().holds(
+            runs(ops[i])[r].addr as int,
+            runs(ops[i])[r].of(d.body),
         ) by {
-            d.synced_bytes_are_held(extent(ops[i]).addr as int, extent(ops[i]).len as int);
+            d.synced_bytes_are_held(runs(ops[i])[r].addr as int, runs(ops[i])[r].len as int);
         }
     }
 }

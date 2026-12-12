@@ -5,7 +5,7 @@ use crate::handles::{Handles, Key};
 use firn_core::disk::FileDisk;
 use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, ROOT};
 use firn_core::store::{Store, StoreError};
-use firn_core::stored::StoredEdit;
+use firn_core::stored::{StoredEdit, StoredOp};
 use firn_core::tree::{Body, File, Node, Volume};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -38,8 +38,8 @@ pub struct State {
     next_vol: Vol,
     /// since mount: kernel may still cache what was under these names
     dropped: BTreeSet<Vol>,
-    /// log size after last checkpoint
-    compact: u64,
+    /// log size when a checkpoint last found no room
+    stuck: u64,
 }
 
 /// device-dependent. `firnfs probe` measures.
@@ -88,7 +88,7 @@ impl Engine {
             next_ino,
             next_vol,
             dropped: BTreeSet::new(),
-            compact: 0,
+            stuck: 0,
         };
         let open: Vec<Vol> = (state.store.vols().iter())
             .filter(|(_, volume)| !volume.sealed)
@@ -97,7 +97,11 @@ impl Engine {
         for vol in open {
             state.reap_orphans(vol)?;
         }
-        state.checkpoint()?;
+        // log replays as it is: a mount pays only when the log is due
+        if state.due() {
+            state.checkpoint()?;
+        }
+        release_freed();
         let engine = Arc::new(Engine {
             state: RwLock::new(state),
             handles: Mutex::default(),
@@ -177,7 +181,7 @@ impl Engine {
             let Some(ticket) = self.lock().store.seal()? else {
                 break;
             };
-            let partial = ticket.partial;
+            let partial = ticket.partial();
             let flushed = ticket.wait();
             self.lock().store.settle(flushed)?;
             if !partial {
@@ -185,7 +189,7 @@ impl Engine {
             }
         }
         let mut state = self.lock();
-        if state.store.committed() > 2 * state.compact + SMALL_LOG {
+        if state.due() {
             state.checkpoint()?;
         }
         Ok(())
@@ -218,7 +222,8 @@ impl State {
         self.volume(vol)?.fs.nodes().get(ino)
     }
 
-    /// full device may be garbage: checkpoint once, retry
+    /// full device may be garbage: checkpoint once, retry.
+    /// sound: a store operation that fails changed nothing
     fn retrying<T>(
         &mut self,
         mut attempt: impl FnMut(&mut Self) -> Result<T, StoreError>,
@@ -232,7 +237,7 @@ impl State {
         }
     }
 
-    fn mutate(&mut self, op: Op<Vec<u8>, firn_core::disk::Extent>) -> Result<(), StoreError> {
+    fn mutate(&mut self, op: StoredOp) -> Result<(), StoreError> {
         self.retrying(|state| state.store.mutate(&op))
     }
 
@@ -244,7 +249,6 @@ impl State {
         self.store.read(vol, ino, off, len)
     }
 
-    /// retry repeats the applied part: harmless
     pub fn write(
         &mut self,
         vol: Vol,
@@ -268,7 +272,7 @@ impl State {
         time: u64,
         fsetid: bool,
     ) -> Result<(), StoreError> {
-        self.retrying(|state| state.store.ptruncate(vol, ino, len, time, fsetid))
+        self.retrying(|state| state.store.truncate(vol, ino, len, time, fsetid))
     }
 
     pub fn fork(&mut self, from: Vol, wanted: Option<Vol>) -> Result<Vol, StoreError> {
@@ -311,13 +315,19 @@ impl State {
         Some((nodes, blocks))
     }
 
+    /// log doubled since it was last compact
+    fn due(&self) -> bool {
+        let compact = self.store.compacted().max(self.stuck);
+        self.store.committed() > 2 * compact + SMALL_LOG
+    }
+
     /// no room: not an error, log stays
     fn checkpoint(&mut self) -> Result<(), StoreError> {
         match self.store.checkpoint() {
-            Ok(()) | Err(StoreError::NoSpace) => {}
+            Ok(()) => {}
+            Err(StoreError::NoSpace) => self.stuck = self.store.committed(),
             Err(e) => return Err(e),
         }
-        self.compact = self.store.committed();
         release_freed();
         self.store.commit()
     }

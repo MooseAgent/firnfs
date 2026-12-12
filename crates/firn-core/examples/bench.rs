@@ -35,7 +35,7 @@ fn create(store: &mut Store<FileDisk>, dir: Ino, name: &str, ino: Ino, is_dir: b
 
 fn edit(
     store: &mut Store<FileDisk>,
-    edit: Edit<Vec<u8>, firn_core::disk::Extent>,
+    edit: firn_core::stored::StoredEdit,
 ) -> Result<(), StoreError> {
     store.mutate(&Op::Edit { vol: VOL, edit })
 }
@@ -75,12 +75,8 @@ fn main() {
     let blocks = 2048u64;
     let ((), took) = timed(|| {
         for n in 0..blocks {
-            let (off, mut done) = (n * block.len() as u64, 0);
-            while done < block.len() {
-                done += store
-                    .write_run(VOL, file, off + done as u64, &block[done..], 0)
-                    .unwrap();
-            }
+            let off = n * block.len() as u64;
+            store.pwrite(VOL, file, off, &block, 0, true).unwrap();
             if n % 64 == 63 {
                 store.commit().unwrap();
             }
@@ -145,7 +141,7 @@ fn main() {
     let ((), took) = timed(|| {
         for n in 0..files {
             store
-                .write_run(VOL, first + n, 0, &block[..4096], 0)
+                .pwrite(VOL, first + n, 0, &block[..4096], 0, true)
                 .unwrap();
         }
         store.commit().unwrap();

@@ -20,7 +20,7 @@ use crate::model::BLOCK;
 use crate::model::{init, read};
 use crate::model::{Edit, Op};
 #[cfg(verus_keep_ghost)]
-use crate::stored::{extent, resolve_all};
+use crate::stored::{joined, resolve_all, runs};
 use crate::stored::{SpecStoredOp, StoredOp};
 #[cfg(verus_keep_ghost)]
 use crate::wire::dec_log_concat;
@@ -109,7 +109,7 @@ impl<D: Disk> Store<D> {
         let empty = log.digest();
         // both slots name empty log. older: fallback for torn first commit
         let size = disk.capacity();
-        let before = Head { seq: 1, half: 0, len: 0, safe: 0, size, flags: 0, log: empty, data: empty };
+        let before = Head { seq: 1, half: 0, len: 0, safe: 0, size, flags: 0, base: 0, log: empty, data: empty };
         let head = Head { seq: 2, ..before };
         proof {
             dec_head_inverts_enc(before);
@@ -137,6 +137,7 @@ impl<D: Disk> Store<D> {
             next_log: Hasher::new(),
             waiting: false,
             serial: 0,
+            id: fresh_id(),
             held: Vec::new(),
             wait: Vec::new(),
             pend: Vec::new(),
@@ -246,24 +247,49 @@ impl<D: Disk> Store<D> {
                 assert(new.take(k + 1).drop_last() =~= new.take(k as int));
                 assert(new.take(k + 1).last() == new[k as int]);
             }
-            if let Op::Edit { edit: Edit::Write { data: at, .. }, .. } = &batch[k] {
-                assert(extent(new[k as int]) == *at);
-                if at.addr > cap || at.len > cap - at.addr {
-                    assert(!extent(new[k as int]).within(body.len()));
-                    return Ok(None);
+            let ghost front = batch_data(new.take(k as int), body);
+            if let Op::Edit { edit: Edit::Write { data: named, .. }, .. } = &batch[k] {
+                let mut r: usize = 0;
+                assert(named@.take(0) =~= Seq::<crate::disk::Extent>::empty());
+                assert(front + Seq::<u8>::empty() =~= front);
+                while r < named.len()
+                    invariant
+                        r <= named@.len(),
+                        named@ == runs(new[k as int]),
+                        cap == body.len(),
+                        body == disk.model().body,
+                        accepted(*h, body) is Some ==> fit(new, body.len()),
+                        k < new.len(),
+                        data.fed() == front + joined(named@.take(r as int), body),
+                        forall|j: int| 0 <= j < r ==> (#[trigger] named@[j]).within(body.len()),
+                    decreases named@.len() - r,
+                {
+                    let at = named[r];
+                    if at.addr > cap || at.len > cap - at.addr {
+                        assert(!runs(new[k as int])[r as int].within(body.len()));
+                        return Ok(None);
+                    }
+                    let Ok(chunk) = disk.read(at.addr, at.len as usize) else {
+                        return Err(StoreError::Io);
+                    };
+                    data.feed(chunk.as_slice());
+                    proof {
+                        let had = joined(named@.take(r as int), body);
+                        assert(named@.take(r + 1).drop_last() =~= named@.take(r as int));
+                        assert((front + had) + at.of(body) =~= front + (had + at.of(body)));
+                    }
+                    r += 1;
                 }
-                let Ok(chunk) = disk.read(at.addr, at.len as usize) else {
-                    return Err(StoreError::Io);
-                };
-                data.feed(chunk.as_slice());
+                assert(named@.take(r as int) =~= named@);
             } else {
-                assert(extent(new[k as int]).of(body) =~= Seq::<u8>::empty());
-                assert(data.fed() + Seq::<u8>::empty() =~= data.fed());
+                assert(runs(new[k as int]) =~= Seq::<crate::disk::Extent>::empty());
+                assert(front + Seq::<u8>::empty() =~= front);
             }
             proof {
-                assert forall|i: int| 0 <= i < new.take(k + 1).len() implies extent(
-                    #[trigger] new.take(k + 1)[i],
-                ).within(body.len()) by {
+                assert forall|i: int, r: int|
+                    0 <= i < new.take(k + 1).len() && 0 <= r < runs(new.take(k + 1)[i]).len() implies (#[trigger] runs(
+                    new.take(k + 1)[i],
+                )[r]).within(body.len()) by {
                     if i < k {
                         assert(new.take(k as int)[i] == new[i]);
                     }
@@ -473,11 +499,11 @@ impl<D: Disk> Store<D> {
         proof {
             image.space_is_replay(kept, body);
             quiet.quiet_bytes_are_held(layout.log_at(head.half), head.len as int);
-            assert forall|i: int| 0 <= i < kept.len() && extent(#[trigger] kept[i]).len > 0 implies quiet.holds(
-                extent(kept[i]).addr as int,
-                extent(kept[i]).of(body),
+            assert forall|i: int, r: int| 0 <= i < kept.len() && 0 <= r < runs(kept[i]).len() && (#[trigger] runs(kept[i])[r]).len > 0 implies quiet.holds(
+                runs(kept[i])[r].addr as int,
+                runs(kept[i])[r].of(body),
             ) by {
-                quiet.quiet_bytes_are_held(extent(kept[i]).addr as int, extent(kept[i]).len as int);
+                quiet.quiet_bytes_are_held(runs(kept[i])[r].addr as int, runs(kept[i])[r].len as int);
             }
             assert(log_in(body, head.half, head.len) =~= log_in(body, head.half, head.safe) + tail_in(
                 body,
@@ -503,6 +529,7 @@ impl<D: Disk> Store<D> {
             next_log: Hasher::new(),
             waiting: false,
             serial: 0,
+            id: fresh_id(),
             held: Vec::new(),
             wait: Vec::new(),
             pend: Vec::new(),

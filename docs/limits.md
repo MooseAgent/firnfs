@@ -42,7 +42,7 @@ Forks share one page cache for the files they have not changed. The kernel was n
 
 - Opening a file costs a round trip to the server.
 - When a fork first changes a file that has several names, its other names in that fork follow a moment later. Until the kernel has dropped them they show the file as the fork inherited it, content and link count. The window is the time one message takes to reach the kernel; the tests wait for it. See [roadmap.md](roadmap.md#before-it-holds-data-you-care-about).
-- When a fork removes, renames or links a name of a file it shares, the change time the kernel shows for that file moves in the other forks as well, until the kernel drops the inode. The stored time and every other attribute stay as they were.
+- When a fork removes, renames or links a name of a file it shares, the change time the kernel shows for that file moves in the other forks as well, until the kernel drops the inode. Its link count reads one lower there for a moment, until the kernel has asked again. The stored attributes stay as they were.
 - A descriptor opened before a file's first change in its fork keeps reading the file the fork inherited.
 - A change through a read-only descriptor to a file the fork has not changed yet fails with `ESTALE`. The same change by path works. `systemd-tmpfiles` changes modes this way, so its `z` and `Z` lines fail on files that came with the image, with "Stale file handle". systemd itself boots and reports `running`.
 - A first change to a file made from outside a mount namespace takes off a mount that namespace has on the file. For a container that means a write from the host to a file such as `/etc/hosts` in the container's volume. We have not seen containerd or runc do this to a running container.
@@ -54,6 +54,7 @@ Forks share one page cache for the files they have not changed. The kernel was n
 - A block map holds one entry per block, 4 MiB for a 1 GiB file, however few runs the file is in on the device.
 - A change to a file in a fork copies 8 KiB of its block map, plus 8 bytes per 2 MiB of the file's length. A change to a directory copies its table of names if a fork shares it.
 - Extended attributes are held in memory and in the log whole, with the rest of the metadata.
+- A checkpoint needs about as much memory as the metadata again while it runs, and every request waits for it. It builds the new log's tree beside the live one to check them equal. Measured with 300,000 empty files in one volume, in a process that had just created them: 216 MiB at rest, 416 MiB at the peak, 0.9 s. One runs whenever the log has doubled; a mount runs one only if the log it finds is due.
 
 ## Concurrency
 
@@ -65,7 +66,7 @@ Forks share one page cache for the files they have not changed. The kernel was n
 - A checkpoint rewrites the metadata log: every volume as what sets it apart from its parent. Mount replays it. Both grow with what volumes changed, not with the number of forks or the amount of data.
 - Each log half is 1/64 of the device, at least 1 MiB. What every volume changed has to fit in one half.
 - Space freed by an overwrite, a truncate, an unlink or a drop comes back at the next checkpoint. A full device triggers one.
-- A write that fills the device part-way fails with `ENOSPC` and can leave its first part applied.
+- A write that does not fit fails with `ENOSPC` and changes nothing. A truncation needs no free block.
 - A write that does not cover whole blocks reads the edge blocks first.
 - A filesystem cannot be resized.
 - A volume's usage counts what it changed since it was forked: a file counts by the blocks the volume wrote, and a file it only renamed or chmodded counts as a node with no bytes. There are no quotas.

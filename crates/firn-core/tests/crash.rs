@@ -3,7 +3,7 @@
 //! recovery must give a state the run could legally leave
 //! proofs cover this. test covers the erased build
 
-use firn_core::disk::{Crashed, Disk, Done, IoError, Pending};
+use firn_core::disk::{Crashed, Disk, IoError, Pending};
 use firn_core::model::{Edit, Ino, Link, Meta, Op, Vol, BLOCK, ROOT, SCRATCH};
 use firn_core::store::{Store, StoreError};
 use firn_core::tree::Body;
@@ -173,7 +173,7 @@ impl Disk for SimDisk {
     }
 
     #[verifier::external_body]
-    fn flush_end(&mut self, _done: Done) {
+    fn flush_end(&mut self) {
         let sim = &mut *self.0.borrow_mut();
         let late = sim.late.take().expect("a flush was begun");
         for at in (0..late.len()).filter(|at| !late[*at]) {
@@ -354,7 +354,7 @@ fn edit(
             let data: Vec<u8> = (0..size.max(1)).map(|_| rng.next() as u8).collect();
             return store.pwrite(vol, a, off, &data, meta.mtime, rng.below(2) == 0);
         }
-        7 => return store.ptruncate(vol, a, size, meta.mtime, rng.below(2) == 0),
+        7 => return store.truncate(vol, a, size, meta.mtime, rng.below(2) == 0),
         8 => Edit::SetMeta { ino: a, meta },
         _ => Edit::Reap { ino: a },
     };
@@ -382,7 +382,7 @@ fn pipeline(
         let Some(ticket) = store.seal().map_err(io)? else {
             break;
         };
-        let partial = ticket.partial;
+        let partial = ticket.partial();
         (0..rng.below(4))
             .try_for_each(|_| step(rng, store, fresh))
             .map_err(io)?;
@@ -456,6 +456,15 @@ fn recovery_after_a_crash_at_any_device_call_is_a_committed_tree() {
 
 /// process death keeps unsynced writes: mount reads a head
 /// power loss may still undo, then checkpoints into its half
+/// only the device may fail a checkpoint here
+fn dies(done: Result<(), StoreError>) -> bool {
+    match done {
+        Ok(()) => false,
+        Err(StoreError::Io) => true,
+        Err(e) => panic!("checkpoint: {e:?}"),
+    }
+}
+
 #[test]
 fn a_power_loss_after_a_killed_checkpoint_and_a_remount_is_a_committed_tree() {
     for seed in 1..=20 {
@@ -470,14 +479,14 @@ fn a_power_loss_after_a_killed_checkpoint_and_a_remount_is_a_committed_tree() {
             store.commit().unwrap();
             let tree = dump(&store);
             disk.set_budget(killed);
-            let died = store.checkpoint().is_err();
+            let died = dies(store.checkpoint());
             drop(store);
             disk.set_budget(usize::MAX);
             for crash_at in 0.. {
                 let remounted = SimDisk(Rc::new(RefCell::new(disk.0.borrow().clone())));
                 let mut store = Store::recover(remounted.clone()).expect("remount");
                 remounted.set_budget(crash_at);
-                let failed = store.checkpoint().is_err();
+                let failed = dies(store.checkpoint());
                 drop(store);
                 let recovered = Store::recover(remounted.crash(&mut rng)).unwrap_or_else(|e| {
                     panic!("seed {seed}, killed {killed}, crash {crash_at}: {e:?}")
@@ -543,7 +552,186 @@ fn checkpoint_rebuilds_every_volume() {
     }
 }
 
+/// same serial, another store: its flush says nothing about this one's
+#[test]
+fn a_ticket_settles_only_its_own_store() {
+    let mut stores: Vec<Store<SimDisk>> = (0..2)
+        .map(|_| Store::format(SimDisk::new(8 << 20)).unwrap())
+        .collect();
+    let fork = Op::Fork {
+        from: SCRATCH,
+        to: 1,
+    };
+    let mut tickets = Vec::new();
+    for store in &mut stores {
+        store.mutate(&fork).unwrap();
+        tickets.push(store.seal().unwrap().expect("a flush to wait for"));
+    }
+    let (theirs, own) = (tickets.remove(0), tickets.remove(0));
+    let store = &mut stores[1];
+    let before = store.committed();
+    store.settle(theirs.wait()).unwrap();
+    assert_eq!(
+        store.committed(),
+        before,
+        "another store's flush settled this one"
+    );
+    store.settle(own.wait()).unwrap();
+    assert!(store.committed() > before);
+}
+
+/// full device: a write that does not fit and a cut inside a block.
+/// neither may leave a part behind for a retry to build on
+#[test]
+fn a_failed_operation_changes_nothing() {
+    let disk = SimDisk::new(8 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let meta = Meta {
+        mode: 0o100644,
+        rdev: 0,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+        ctime: 0,
+    };
+    let (vol, kept, fill) = (1, 2, 3);
+    let fork = Op::Fork {
+        from: SCRATCH,
+        to: vol,
+    };
+    store.mutate(&fork).unwrap();
+    for (ino, name) in [(kept, "kept"), (fill, "fill")] {
+        let at = Link {
+            dir: ROOT,
+            name: name.as_bytes().to_vec(),
+        };
+        let edit = Edit::Create {
+            at,
+            ino,
+            dir: false,
+            meta,
+        };
+        store.mutate(&Op::Edit { vol, edit }).unwrap();
+    }
+    let bytes: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+    store.pwrite(vol, kept, 0, &bytes, 0, true).unwrap();
+    let chunk = vec![0xaa; 64 << 10];
+    while store.free_blocks() > 3 {
+        let off = store.size(vol, fill).unwrap();
+        let fits = chunk
+            .len()
+            .min((store.free_blocks() - 3) as usize * BLOCK as usize);
+        store
+            .pwrite(vol, fill, off, &chunk[..fits], 0, true)
+            .unwrap();
+    }
+    store.commit().unwrap();
+
+    // three blocks free, five asked: the first three must not stay
+    let before = dump(&store);
+    let off = store.size(vol, fill).unwrap();
+    let refused = store.pwrite(vol, fill, off, &chunk[..5 * BLOCK as usize], 0, true);
+    assert!(matches!(refused, Err(StoreError::NoSpace)));
+    assert_eq!(dump(&store), before);
+    store.checkpoint().unwrap();
+    assert_eq!(
+        store.free_blocks(),
+        3,
+        "blocks staged for the refused write stayed taken"
+    );
+    store
+        .pwrite(vol, fill, off, &chunk[..3 * BLOCK as usize], 0, true)
+        .unwrap();
+    assert_eq!(store.free_blocks(), 0);
+
+    for len in [6000u64, 4097, 100] {
+        store.truncate(vol, kept, len, 0, true).unwrap();
+        store.checkpoint().unwrap();
+        assert_eq!(
+            store.read(vol, kept, 0, usize::MAX).unwrap(),
+            bytes[..len as usize]
+        );
+    }
+    store.truncate(vol, kept, 5000, 0, true).unwrap();
+    store.commit().unwrap();
+    let recovered = Store::recover(disk.crash(&mut Rng(3))).unwrap();
+    let grown = recovered.read(vol, kept, 0, usize::MAX).unwrap();
+    assert_eq!(grown[..100], bytes[..100]);
+    assert!(grown.len() == 5000 && grown[100..].iter().all(|byte| *byte == 0));
+
+    // sealed: refused before any block is taken
+    store.mutate(&Op::Seal { vol }).unwrap();
+    let free = store.free_blocks();
+    let sealed = store.pwrite(vol, kept, 0, &bytes, 0, true);
+    assert!(matches!(sealed, Err(StoreError::Fs(_))));
+    assert_eq!(store.free_blocks(), free);
+}
+
 /// multi-chunk file overwritten, cut, grown across checkpoints
+/// planner is not verified: a plan it gets wrong fails the checkpoint
+#[test]
+fn a_write_into_scattered_blocks_is_one_record() {
+    let mut rng = Rng(11);
+    let disk = SimDisk::new(8 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let meta = Meta {
+        mode: 0o100644,
+        rdev: 0,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+        ctime: 0,
+    };
+    let (vol, odd, even, big) = (1, 2, 3, 4);
+    let fork = Op::Fork {
+        from: SCRATCH,
+        to: vol,
+    };
+    store.mutate(&fork).unwrap();
+    for (ino, name) in [(odd, "odd"), (even, "even"), (big, "big")] {
+        let at = Link {
+            dir: ROOT,
+            name: name.as_bytes().to_vec(),
+        };
+        let edit = Edit::Create {
+            at,
+            ino,
+            dir: false,
+            meta,
+        };
+        store.mutate(&Op::Edit { vol, edit }).unwrap();
+    }
+    let block = vec![0x55; BLOCK as usize];
+    while store.free_blocks() >= 2 {
+        for ino in [odd, even] {
+            let off = store.size(vol, ino).unwrap();
+            store.pwrite(vol, ino, off, &block, 0, true).unwrap();
+        }
+    }
+    store.truncate(vol, even, 0, 0, true).unwrap();
+    store.checkpoint().unwrap();
+
+    // every other block is free: seventeen runs, the last short
+    let log = store.committed();
+    let data: Vec<u8> = (0..16 * BLOCK as u32 + 100)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    store.pwrite(vol, big, 0, &data, 0, true).unwrap();
+    store.commit().unwrap();
+    assert_eq!(store.committed() - log, 73 + 16 * 17);
+
+    // a short block, a hole, then more: three stretches to restate
+    store.truncate(vol, big, 6000, 0, true).unwrap();
+    let tail = &data[..2 * BLOCK as usize + 7];
+    store.pwrite(vol, big, 3 * BLOCK, tail, 0, true).unwrap();
+    store.commit().unwrap();
+    let before = dump(&store);
+    store.checkpoint().unwrap();
+    assert_eq!(dump(&store), before);
+    let recovered = Store::recover(disk.crash(&mut rng)).unwrap();
+    assert_eq!(dump(&recovered), before);
+}
+
 #[test]
 fn a_checkpoint_restates_a_big_file_by_what_changed() {
     for seed in 1..=4 {
@@ -604,7 +792,7 @@ fn a_checkpoint_restates_a_big_file_by_what_changed() {
                 };
                 let off = block * BLOCK + ragged;
                 let done = match rng.below(4) {
-                    0 => store.ptruncate(vol, file, off, 0, true),
+                    0 => store.truncate(vol, file, off, 0, true),
                     _ => {
                         let len = 1 + rng.below(3 * BLOCK);
                         store.pwrite(vol, file, off, &bytes(&mut rng, len), 0, true)

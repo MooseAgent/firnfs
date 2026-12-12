@@ -26,20 +26,21 @@ A device is two head slots, an operation log in two halves, and data blocks. The
 
 Each log half is 1/64 of the device, at least 1 MiB and at most a quarter. Only one half is in use at a time; a checkpoint writes the other and switches.
 
-A head is 152 bytes at the start of its slot. Each slot has a block to itself, so writing one cannot tear the other.
+A head is 160 bytes at the start of its slot. Each slot has a block to itself, so writing one cannot tear the other.
 
 ```
 offset  bytes  field
-     0      8  magic   "firnfs", NUL, format version (7)
+     0      8  magic   "firnfs", NUL, format version (8)
      8      8  seq     larger is newer
     16      8  half    log half in use
     24      8  len     committed bytes of the log
     32      8  safe    log below this was durable before this head
     40      8  size    device size at mkfs
     48      8  flags   features a reader must know (none yet)
-    56     32  log     BLAKE3 of the committed log
-    88     32  data    BLAKE3 of the data this head's batch wrote
-   120     32  seal    BLAKE3 of bytes 0 to 120
+    56      8  base    log length the last checkpoint left
+    64     32  log     BLAKE3 of the committed log
+    96     32  data    BLAKE3 of the data this head's batch wrote
+   128     32  seal    BLAKE3 of bytes 0 to 128
 ```
 
 A torn head fails its seal and is not a head. A mount refuses a device whose size differs from `size`, since the layout follows from it, and a filesystem with a flag it does not know.
@@ -61,13 +62,13 @@ offset  bytes  field
     73         s, then t: byte strings, such as names
 ```
 
-A write's record holds where its data is, never the data.
+A write's record holds where its data is, never the data: `s` is a list of runs on the device, 16 bytes each (address, length), laid end to end from the write's offset. Every run but the last is a whole number of blocks. A write into scattered free blocks is still one record, 73 bytes and 16 per run.
 
 ## How a write becomes durable
 
 ### Write
 
-A write first puts its bytes into free blocks, then updates the in-memory block map and queues a small record that names the extent. The record carries no data.
+A write first puts its bytes into free blocks, then updates the in-memory block map and queues one small record that names the runs. The record carries no data.
 
 Nothing is overwritten in place. Overwriting a block allocates a new one. Blocks are freed only at a checkpoint, so every block the durable history refers to stays intact until the head has moved past that history.
 
@@ -91,9 +92,9 @@ A large write followed by `fsync` therefore takes two flushes and no hashing. A 
 
 ### Checkpoint
 
-A checkpoint keeps the log short and frees blocks. It writes a fresh log that rebuilds the current volumes into the idle log half, each volume as a fork of its parent followed by what sets it apart. It flushes that, writes a head that names it, flushes again, and then treats every block the new log does not name as free.
+A checkpoint keeps the log short and frees blocks. It writes a fresh log that rebuilds the current volumes into the idle log half, each volume as a fork of its parent followed by what sets it apart, one volume at a time. It flushes that, writes a head that names it, flushes again, and then treats every block the new log does not name as free.
 
-A checkpoint runs at mount, when the log has doubled since the last one, and when the log or the data region is full.
+A checkpoint runs when the log has doubled since the last one, and when the log or the data region is full. The head keeps the length the last checkpoint left, so the rule holds across mounts: a mount replays the log it finds and rewrites it only if it is due.
 
 ### Why this shape
 
@@ -148,7 +149,7 @@ Every request is a round trip to user space, so firnfs lets the kernel answer wh
 
 Inside a volume the kernel is the only writer, so a name or an attribute it holds stays true, and it may keep them for an hour. Two things change behind it: a fork or a drop changes the top directory, and a file's first change in a fork changes which inode its names lead to. For those the server tells the kernel what to drop.
 
-There are two kinds of message. One drops a name. It takes the directory's lock in the kernel, which a request the server has not answered yet may hold, so it goes from a thread of its own and arrives a moment later. The other makes the kernel ask for an inode's attributes again. It takes no lock a request can hold, so the server sends it before the reply, and the caller's next call already asks.
+There are two kinds of message, and the kernel may make the sender of either wait. One drops a name. It takes the directory's lock, which a request the server has not answered yet may hold. The other makes the kernel ask for an inode's attributes again. It waits for an inode that is being evicted, and evicting a file can wait for a flush, which is a request. So a request handler sends neither for a file: both go from a thread of their own and arrive a moment later. A directory is the exception. Evicting one waits for no request, so the server sends a directory's attribute message itself, before the reply and outside its lock, and the caller's next call already asks.
 
 A drop uses the second kind on the volume's root. A later walk through the name checks the root's permissions first, is told the volume is gone, and looks the name up again. So volume names are cached like any other, and a dropped one stops resolving when the drop returns.
 
@@ -162,7 +163,7 @@ A listing answers what a lookup of each entry would (`READDIRPLUS`) when the ker
 
 The kernel's writeback cache is on: a `write` returns once the kernel has the page, and pages reach the server in batches. The kernel then owns a regular file's size and times and sends the times in requests of their own. A write that comes from the cache keeps the times the store has, so the store ends with the kernel's.
 
-After an unlink, a rename or a link the kernel stamps the file and sends the stamp. When a fork still shares the file with its sealed parent, the stamp arrives for the shared inode. The operation has already stamped the fork's copy, so the server answers and stores nothing. By then the kernel has also taken a link off the shared inode, which every fork sees, so the server makes it ask for the attributes again.
+After an unlink, a rename or a link the kernel stamps the file and sends the stamp. When a fork still shares the file with its sealed parent, the stamp arrives for the shared inode. The operation has already stamped the fork's copy, so the server answers and stores nothing. By then the kernel has also taken a link off the shared inode, which every fork sees, so the server has it ask for the attributes again, a moment later.
 
 ### What this rests on
 
@@ -245,7 +246,7 @@ Every edit carries its time. A node's `ctime` is the time of the last edit that 
 
 Operations change the space: an edit in a volume that is not sealed, `Fork`, `Seal`, `Drop`. A fork's number has to be above its parent's, so every line of descent runs down to volume 0. `Drop` refuses a volume that still has forks, so an inherited node always has its owner to be read from.
 
-`Write` starts on a block edge and ends on one or at the end of the file. `Truncate` shrinks only to a block edge. These rules are in the model so that a stored file is always a list of whole blocks.
+`Write` starts on a block edge and ends on one or at the end of the file, so that a stored file is a list of blocks and a write never needs the data it replaces. `Truncate` cuts at any byte: each block entry has its own length, and bytes past it read as zero.
 
 `Rename` refuses to move a directory into itself or anything below it, and leaves two names of one file alone.
 

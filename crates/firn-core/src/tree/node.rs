@@ -5,6 +5,8 @@ use crate::disk::Extent;
 #[cfg(verus_keep_ghost)]
 use crate::model::{self, block_aligned, with_data, with_names, Entry, BLOCK, FILE_MAX};
 use crate::model::{Ino, Link, Meta, Vol};
+#[cfg(verus_keep_ghost)]
+use crate::stored::{joined, shaped, total};
 use vstd::prelude::*;
 use vstd::slice::slice_to_vec;
 
@@ -378,25 +380,27 @@ impl Node {
         self.owner = by;
     }
 
-    pub fn write(&mut self, off: u64, at: Extent, time: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
+    pub fn write(&mut self, off: u64, runs: &[Extent], time: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
             old(self).body is File,
-            at.within(body.len()),
+            forall|r: int| 0 <= r < runs@.len() ==> (#[trigger] runs@[r]).within(body.len()),
+            shaped(runs@),
             body.len() <= u64::MAX,
-            off + at.len <= FILE_MAX,
-            block_aligned(old(self).model(body).data().len(), off as nat, at.len as nat),
+            off + total(runs@) <= FILE_MAX,
+            block_aligned(old(self).model(body).data().len(), off as nat, total(runs@)),
         ensures
             final(self).inv(),
             final(self).model(body) == with_data(
                 old(self).model(body),
-                model::spliced(old(self).model(body).data(), off as nat, at.of(body)),
+                model::spliced(old(self).model(body).data(), off as nat, joined(runs@, body)),
                 time,
                 by,
             ),
             forall|allowed: spec_fn(int) -> bool|
-                old(self).confined(allowed) && (forall|i: int|
-                    at.addr <= i < at.addr + at.len ==> #[trigger] allowed(i)) ==> #[trigger] final(self).confined(
+                old(self).confined(allowed) && (forall|r: int, a: int|
+                    #![trigger runs@[r], allowed(a)]
+                    0 <= r < runs@.len() && runs@[r].holds(a) ==> allowed(a)) ==> #[trigger] final(self).confined(
                     allowed,
                 ),
     {
@@ -405,7 +409,7 @@ impl Node {
                 proof {
                     file.size_is_len(body);
                 }
-                file.write(off, at, Ghost(body))
+                file.write(off, runs, Ghost(body))
             },
             Body::Dir(_) => {},
         }
@@ -419,7 +423,6 @@ impl Node {
             old(self).inv(),
             old(self).body is File,
             len <= FILE_MAX,
-            len % BLOCK == 0 || len >= old(self).model(body).data().len(),
         ensures
             final(self).inv(),
             final(self).model(body) == with_data(

@@ -19,11 +19,6 @@ pub struct Pending {
     wait: Box<dyn FnOnce() -> Result<(), IoError>>,
 }
 
-/// only `Pending::wait` makes one
-pub struct Done {
-    _made_by_wait: (),
-}
-
 impl Pending {
     pub fn new(wait: impl FnOnce() -> Result<(), IoError> + 'static) -> Pending {
         Pending {
@@ -31,8 +26,8 @@ impl Pending {
         }
     }
 
-    pub fn wait(self) -> Result<Done, IoError> {
-        (self.wait)().map(|()| Done { _made_by_wait: () })
+    pub fn wait(self) -> Result<(), IoError> {
+        (self.wait)()
     }
 }
 
@@ -245,12 +240,7 @@ pub struct IoError;
 #[allow(dead_code)]
 pub struct ExPending(Pending);
 
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[allow(dead_code)]
-pub struct ExDone(Done);
-
-pub assume_specification[ Pending::wait ](pending: Pending) -> Result<Done, IoError>;
+pub assume_specification[ Pending::wait ](pending: Pending) -> Result<(), IoError>;
 
 pub open spec fn below(n: nat) -> spec_fn(int) -> bool {
     |i: int| 0 <= i < n
@@ -269,6 +259,16 @@ impl Extent {
 
     pub open spec fn within(self, size: nat) -> bool {
         self.addr + self.len <= size
+    }
+
+    pub open spec fn holds(self, a: int) -> bool {
+        self.addr <= a < self.addr + self.len
+    }
+
+    /// `now` differs from `was` inside only
+    pub open spec fn frames(self, was: Seq<u8>, now: Seq<u8>) -> bool {
+        &&& now.len() == was.len()
+        &&& forall|a: int| 0 <= a < was.len() && !self.holds(a) ==> #[trigger] now[a] == was[a]
     }
 }
 
@@ -325,7 +325,7 @@ pub trait Disk: Sized {
             done is Ok ==> final(self).model() == old(self).model().sync(),
     ;
 
-    /// trusted: `Done` comes from this `Pending`
+    /// trusted: `pending` returns Ok only once the flush is done
     fn flush_begin(&mut self) -> (pending: Pending)
         requires
             old(self).model().late is None,
@@ -333,7 +333,8 @@ pub trait Disk: Sized {
             final(self).model() == old(self).model().flush_begin(),
     ;
 
-    fn flush_end(&mut self, done: Done)
+    /// caller saw the flush's `Pending` return Ok
+    fn flush_end(&mut self)
         requires
             old(self).model().late is Some,
         ensures

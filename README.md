@@ -18,7 +18,7 @@ ls: cannot access '/mnt/firn/1/project/notes': No such file or directory
 
 ## Status
 
-Experimental. firnfs passes its tests and the workloads below, and nobody has run it in production. The on-disk format is at version 7 and will change again; an older image is refused, not converted. Read [docs/limits.md](docs/limits.md) before you rely on it.
+Experimental. firnfs passes its tests and the workloads below, and nobody has run it in production. The on-disk format is at version 8 and will change again; an older image is refused, not converted. Read [docs/limits.md](docs/limits.md) before you rely on it.
 
 ## Features
 
@@ -125,7 +125,7 @@ Results collected on a 2-core cloud VM running Linux 6.18, with firnfs over io_u
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 429 verified, 0 errors
+verification results:: 452 verified, 0 errors
 ```
 
 Some of what they say:

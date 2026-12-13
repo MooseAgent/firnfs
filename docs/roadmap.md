@@ -9,11 +9,8 @@ A host that keeps many trees that are mostly the same: an image and its containe
 Three things decide whether it is worth choosing over what exists.
 
 - You can put data you care about on it. That is a claim about trust, and proofs of the core are one part of it. The rest is the unproved code around the core, bad media, and tests written by other people.
+- It is as fast as the machine and the kernel allow. Today's numbers are where the code is, not where the design ends. Each row firnfs loses has a cause that is written down in [performance.md](performance.md#where-the-time-goes), and the target for a row is what its cause leaves when removed, not a ratio we have got used to.
 - A host can carry as much as it would on overlayfs. Today all metadata is in memory, one lock serves every volume, and a checkpoint stops them all.
-
-- It is fast enough. firnfs is ahead where copies are involved and level at starting containers. It is two to seven times behind at trees of small files, because each request is a round trip to user space: see [performance.md](performance.md#summary).
-
-The third decides who should use it today: work that forks often and writes into large files, such as a sandbox per task or a database per test, more than work that unpacks and removes trees all day. The first decides whether anyone should. The sections below are in that order, and the last gap is mostly a matter of fewer requests per operation.
 
 ## What can still change
 
@@ -21,11 +18,20 @@ The format is not fixed, and less of it needs fixing than it seems. A checkpoint
 
 ## Trust
 
-1. Metadata written as state, not as a plan of edits. A checkpoint today asks an unproved planner for edits that rebuild every volume, replays them into a second tree and compares. A wrong plan is caught and changes nothing, but the log is then never compacted and a full log stops writes. It is also why a checkpoint needs the metadata twice in memory and takes time in all of it. A node records the last volume that changed it, so a volume is its parent plus the nodes it owns and the inodes it removed. Encoding that needs no plan and no replay. In steps:
-   1. State the crash theorem over states. It speaks of operation histories now, and every invariant of the store is phrased as a replay.
-   2. A proved codec for one volume as its difference from its parent. The checkpoint writes it from the live tree. The planner and its failure mode go.
-   3. A sealed volume's encoding is written once, into data blocks. The log keeps a table of volumes and the edits since. A checkpoint then costs what open volumes changed.
-   4. The encoding as blocks that name their children by address and digest. A mount reads the root and loads the rest when asked, and metadata no longer has to fit in memory.
+1. Metadata written as state, on an invariant that does not mention data bytes. Two things are wrong with a checkpoint today and they have one root.
+
+   It asks an unproved planner for edits that rebuild every volume, replays them into a second tree and compares. A wrong plan is caught and changes nothing, but the log is then never compacted and a full log stops writes. It also holds the lock for all of it: with 300,000 files that is 0.7 to 0.9 s, of which planning is 83 ms, encoding 26, hashing 5 and the replay about 270.
+
+   The root is how the store states its invariant: the tree, read through the bytes now on the device, equals the replay of the log read through the same bytes. Nothing built outside one call under the lock can be trusted after it, because the bytes may have moved, and it is unproved code that carries the result from one call to the next. We tried three designs against this (a checkpoint built in the background, a sealed volume's tree carried into the next checkpoint, a tree decoded from its own encoding) and each stops at the same place.
+
+   In steps:
+   1. State the tree against a model whose files are maps of blocks, with no device in it. Bytes enter once, at the top, where the store's view is that model read through the device. Replay, comparison and the image's invariant become facts about structure.
+   2. A checkpoint built outside the lock. The store hands out a copy of its tree, which costs a reference, and takes back the new log with the edits made meanwhile replayed onto it. The job is tied to the store by the digest of the log it started from, which the proof can use: it already assumes nobody finds two logs with one digest. The pause becomes what changed during the build.
+   3. A sealed volume carried over. It never changes, so its part of the log and its tree go into the next checkpoint as they are. A checkpoint then costs what open volumes hold.
+   4. A proved codec for one volume as its difference from its parent: a node records the last volume that changed it, so that is the nodes it owns and the inodes it removed. The planner and its failure go.
+   5. A sealed volume's encoding written once, into data blocks, as blocks that name their children by address and digest. A mount reads the root and loads the rest when asked, and metadata no longer has to fit in memory.
+
+   None of this slows a request: a request appends to the log as it does now. Checkpoints, mounts and memory are what change.
 2. Digests of file data, checked on read. They are per block, so they belong to the layout: 32 bytes per 4 KiB, stored with the block map. Without them a flipped bit in a data block is returned as data.
 3. A second copy of the metadata, or a reasoned decision against one. Metadata is small beside data, and losing it loses everything.
 4. A model for the two unproved pieces that decide which bytes a reader sees: the table of kernel node ids, and the copy on first write through a fork. Then attributes, listings and inode allocation.
@@ -36,7 +42,7 @@ The format is not fixed, and less of it needs fixing than it seems. A checkpoint
 
 ## Scale
 
-1. Steps 3 and 4 above. They remove the checkpoint pause, the mount-time replay and the memory bound together.
+1. Steps 2 to 5 above. They remove the checkpoint pause, the mount-time replay and the memory bound, in that order.
 2. A lock per volume, and a commit that one tenant's `fsync` does not make every tenant pay for.
 3. Block maps as runs, so a file laid out in one piece costs one entry in memory, not 16 bytes per block. Directory tables that share structure the way the node map does, so the first change to a large directory in a fork copies a path.
 4. Quotas. A volume's usage is a comparison with its parent today; a limit needs a running count.
@@ -47,25 +53,41 @@ The format is not fixed, and less of it needs fixing than it seems. A checkpoint
 
 1. A snapshot of a volume in use. Today only a sealed volume forks, and sealing takes the volume away from whoever is writing to it. A sandbox that wants to save its state and go on needs the volume to stay writable under its name while a sealed copy appears beside it. The model orders volumes by number, parent below child, and this turns that around, so it starts in the model.
 2. What a volume changed, as a list of paths. The comparison exists and is fast; `usage` only counts. A reviewer of an agent's work, or a build cache, wants the names.
-3. A volume sent as its difference from its parent, and received on another host. It is the encoding of step 2 under Trust with a digest on it. Image distribution and backup follow.
+3. A volume sent as its difference from its parent, and received on another host. It is the codec of step 4 under Trust with a digest on it. Image distribution and backup follow.
 4. Wider workloads on the snapshotter: image builds, many replicas of one image with memory measured, Docker and Kubernetes, rootless containers.
-5. Passthrough extent maps, once the kernel has them for block devices: reads would bypass the server and forks would share cached pages block by block.
 
 ## Performance
 
+The measure is what an operation has to cost, worked out from its parts, against what it costs. [performance.md](performance.md#what-an-operation-is-made-of) has the parts: a request takes 3 to 4 microseconds to cross when caller and server share a core, the server takes 0.5 to 5 to answer, and the kernel decides how many requests an operation is.
+
+| Operation | Today | Same requests, server at 1 µs each | With the kernel changes below | ext4 |
+| --- | --- | --- | --- | --- |
+| Create, write 4 KiB, close | 31 µs, 6 waited for | about 29 | about 14, 3 waited for | 9 |
+| Create empty, close | 16 µs, 3 | about 14 | about 9, 2 | 4 to 5 |
+| Unlink | 30 µs, 3 | about 18 | about 8, 1 | 4 to 6 |
+| Open, read, close, cached | 7 µs, 1 | 7 | 2, none | 2 |
+| Open, append, close | 21 µs, 4 | about 21 | about 9, 1 | 4 |
+
+The third and fourth columns are arithmetic on the measured parts, not measurements. The fourth assumes changes 2, 3, 4 and 6 below. Unlink is the row where the server itself has the most to give: half of its 30 µs is ours.
+
+### In the kernel
+
+Most of the distance to ext4 on small files is requests the protocol sends and firnfs cannot decline. Each of these is a change to `fs/fuse` that has to be written, tested on a patched kernel and sent upstream; none is started.
+
+1. Wake the caller on the core where the reply is written. Today the scheduler may move it, and firnfs works around that with thread weights: see [performance.md](performance.md#the-round-trip).
+2. When a directory's entries change, drop its times and size, not its owner and mode. This removes the request for a directory's attributes after every create, unlink and rename in it.
+3. Let a server say that it tracks capabilities, and then keep the fact that a file has none across replies that carry attributes.
+4. Send a file's times with the write that changed them, and not at all for a file with no names left.
+5. Create without a lookup first.
+6. No open and no release for a file the server has marked as needing neither, so page sharing does not cost a round trip per open.
+7. Extent maps: the server tells the kernel where a file's blocks are and the kernel reads and writes them itself. Reads and writes of file data then never reach the server, and forks share cached pages block by block. Work on this exists for block devices; its state is not checked here.
+
 ### Fewer and cheaper requests
 
-In the order the [container measurements](performance.md#containers) suggest:
-
-1. A commit in one device write: the commit record at the end of the log write, chained by digest to the one before, in place of a separate head write. It is most of what an `fsync` costs the server. It changes what a head means, so it goes with step 1 under Trust.
-2. Opens that need no answer under page sharing. Today each one is a round trip so that a first write can be turned back by name.
-3. `copy_file_range` as shared blocks, so a copy of a large file inside a volume costs what a fork does and takes no space.
-4. The requests the kernel sends on its own account: its stamp after every unlink, and the capability attribute it asks for before a write and after every change of owner. Nothing in the protocol turns them off today.
-
-### In the server
-
-1. One copy per read. The device read fills a buffer that is then copied into the reply.
-2. Node changes in place. An edit takes a node out of the map and puts it back; that was the simple way to prove.
+1. A commit in one device write: the commit record at the end of the log write, chained by digest to the one before, in place of a separate head write. It changes what a head means, so it goes with step 1 under Trust.
+2. `copy_file_range` as shared blocks, so a copy of a large file inside a volume costs what a fork does and takes no space.
+3. The server's time per request. Unlink takes it 7 µs and the forget that follows 6, on nodes that are cold in the cache; a create takes 2. An edit takes a node out of the map and puts it back, a directory's table is a tree of small allocations, and the kernel's stamp after an unlink is stored for a file about to be reaped.
+4. One copy per read. The device read fills a buffer that is then copied into the reply.
 
 ### In the store
 
@@ -74,6 +96,10 @@ Each follows from [the hardware assumed](design.md#hardware-assumed):
 1. Data writes outside the lock. A write leases free blocks under the lock, fills them without it, and records the operation under it.
 2. Direct, asynchronous device I/O on a raw block device: data in chunks of 128 KiB, the log padded to 4 KiB, and a commit submitted as one wave.
 3. Allocation per core, placement hints that keep the log and data apart on the device, and discard of freed blocks.
+
+### Without io_uring
+
+The kernel has io_uring for FUSE off by default, and over `/dev/fuse` an empty create takes about 100 µs here where io_uring takes 16: the kernel hands a request to whichever server thread has waited longest, on whatever core that is. Nothing the server controls was found to change this. The mount should say so when it falls back.
 
 ## Housekeeping
 

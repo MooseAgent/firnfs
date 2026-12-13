@@ -193,6 +193,8 @@ A hard link entry is a second name for what its target path names, a symlink inc
 
 Two things differ from containerd's applier. A hard link entry leaves the file's owner, mode and times alone. POSIX ACL attributes are skipped, as a mount refuses to store them.
 
+`snapshotter/layers_test.go` unpacks four images both ways, as streams and by containerd's own unpacker through the mount, and compares every entry: type, mode, owner, modification time, link count, link target, device number, content digest and extended attributes. Alpine, UBI 9 init with its 11,165 entries, `python:3.13-slim` and `postgres:17` come out the same. CI runs it.
+
 The gain is in [performance.md](performance.md#containers).
 
 ## Set-id files

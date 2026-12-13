@@ -189,7 +189,9 @@ Applying a stream changes a volume without the kernel hearing of it, which break
 
 The writer opens the file with `O_DIRECT`, because cached pages reach the server in any order and a stream has one. `fsync` ends the stream: it fails unless the tar ended between entries, and the volume answers requests again either way. The kernel sends no request at `close` on this mount, so a writer that dies leaves the volume busy until it is dropped or a new stream starts at offset 0. A stream that fails leaves what it had applied.
 
-Two things differ from containerd's applier. A hard link entry adds a name and leaves the file's owner, mode and times alone. POSIX ACL attributes are skipped, as a mount refuses to store them.
+A hard link entry is a second name for what its target path names, a symlink included, as containerd has it. Attributes in the `user.` space are kept on files and directories only, which is the kernel's rule.
+
+Two things differ from containerd's applier. A hard link entry leaves the file's owner, mode and times alone. POSIX ACL attributes are skipped, as a mount refuses to store them.
 
 The gain is in [performance.md](performance.md#containers).
 

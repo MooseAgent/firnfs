@@ -1301,6 +1301,7 @@ fn a_tar_stream_becomes_a_layer() {
         tar_entry("new/suid", b'0', 0o4755, "", &[7; 5000]),
         tar_entry("./new/hard", b'1', 0o644, "new/file", b""),
         tar_entry("new/sym", b'2', 0o777, "file", b""),
+        tar_entry("new/sym2", b'1', 0o777, "new/sym", b""),
         tar_entry("new/dev", b'3', 0o600, "", b""),
         tar_entry("pax", b'x', 0o644, "", pax),
         tar_entry("new/tagged", b'0', 0o644, "", b""),
@@ -1349,6 +1350,9 @@ fn a_tar_stream_becomes_a_layer() {
         Path::new("file")
     );
     assert_eq!(meta("new/sym").mtime(), 1000);
+    // a second name for the symlink, not for what it points at
+    assert!(meta("new/sym2").is_symlink() && meta("new/sym").nlink() == 2);
+    assert_eq!(meta("new/file").nlink(), 2);
     assert_eq!(meta("new/dev").rdev(), libc::makedev(1, 3));
     assert_eq!(meta("new/dev").mode() & libc::S_IFMT, libc::S_IFCHR);
     assert_eq!(xattr(&at.join("new/tagged"), "user.k").unwrap(), b"v");
@@ -1424,4 +1428,46 @@ fn a_volume_taking_a_stream_answers_nothing_else() {
     assert!(!bench.top().join("99.tar").exists());
     let listed = fs::read_dir(bench.top()).unwrap().count();
     assert_eq!(listed, 3, "an intake showed in the listing");
+}
+
+/// GNU tar writes the stream, so reader and tar writer are checked against each other.
+/// seeds 11, 12 and 17 found hard links to symlinks linking the target
+#[test]
+fn a_tar_of_a_random_tree_applies_as_the_tree() {
+    let Some(mut bench) = Bench::new("tarred") else {
+        return;
+    };
+    bench.mount();
+    for seed in [7, 11, 12, 17, 23] {
+        let tree = bench.reference().join(seed.to_string());
+        fs::create_dir(&tree).unwrap();
+        let mut rng = Rng(seed);
+        for _ in 0..2000 {
+            step(&mut rng, &tree);
+        }
+        let packed = Command::new("tar")
+            .args([
+                "--format=pax",
+                "--xattrs",
+                "--xattrs-include=user.*",
+                "-cf",
+                "-",
+                "-C",
+            ])
+            .arg(&tree)
+            .arg(".")
+            .output();
+        let Some(packed) = (packed.ok().map(|tar| tar.stdout)).filter(|tar| !tar.is_empty()) else {
+            eprintln!("skipped: no tar");
+            return;
+        };
+        let vol = bench.fork(0);
+        assert!(apply(&bench, vol, &packed), "seed {seed}");
+        let expected = snapshot(&tree);
+        assert!(
+            expected.len() > 20,
+            "seed {seed}: the tree is too small to say much"
+        );
+        assert_eq!(snapshot(&bench.vol(vol)), expected, "seed {seed}");
+    }
 }

@@ -254,7 +254,11 @@ impl Work {
         self.placed.insert((dir, base.to_vec()));
         let kind = match entry.kind {
             Kind::Link => {
-                let target = self.walk(state, &clean(&entry.link), false)?;
+                // the name itself, as link(2): a symlink gets a second name, not its target
+                let named = clean(&entry.link);
+                let (last, above) = named.split_last().ok_or(libc::EPERM)?;
+                let within = self.walk(state, above, false)?;
+                let target = self.lookup(state, within, last)?.ok_or(libc::ENOENT)?;
                 let (at, time) = (link(dir, base), now());
                 let add = Edit::Link {
                     ino: target,
@@ -300,9 +304,14 @@ impl Work {
             }
             (state.write(self.vol, ino, 0, &entry.link, meta.mtime, true)).map_err(errno)?;
         }
+        let plain = matches!(entry.kind, Kind::File | Kind::Dir);
         for (name, value) in entry.xattrs {
             // as a mount: ACLs would be stored, not enforced
             if name.starts_with(b"system.posix_acl_") {
+                continue;
+            }
+            // as the kernel: user attributes on files and directories only
+            if name.starts_with(b"user.") && !plain {
                 continue;
             }
             let set = Edit::SetXattr {

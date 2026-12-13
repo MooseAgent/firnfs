@@ -62,7 +62,7 @@ Nearly all of the 0.25 s is PostgreSQL starting and stopping. It does not grow w
 | firnfs, `/dev/fuse` | 5.8 to 6.4, 7.1 to 11.0 | 7.7 to 8.7, 12.9 to 13.0 |
 | firnfs, io_uring | 4.7 to 4.9, 7.1 to 7.6 | 5.0 to 5.5, 9.3 to 10.3 |
 
-One run of the current code over io_uring: ext4 3.8 and 6.4 alone, 4.0 and 8.6 beside; firnfs 3.9 and 6.2 alone, 4.3 and 21.9 beside. The last figure is one run's 99th percentile of 200.
+Three runs of the code before the last change to it: beside the busy sandbox ext4's median was 3.6 to 4.0 and its 99th percentile 7.1 to 8.6, and firnfs's median 3.7 to 4.3 and its 99th percentile 5.6, 21.9 and 27.1. The outliers were checkpoints. The busy sandbox writes and removes 1,600 files in a loop, the log doubled every second loop, and every request on the mount waits for a checkpoint. In a smaller copy of the case, 400 samples saw six checkpoints of 7 ms each and a worst sample of 11 to 14 ms. A checkpoint now waits for the log to grow further ([design.md](design.md#checkpoint)): the same 400 samples see none, with a 99th percentile of 4.6 to 6.9 ms and a worst sample of 5.6 to 8.5. Over 45 loops there were 21 checkpoints and 156 ms of pauses before and one of 9 ms after, and the next mount took 57 ms where it had taken 21. The pause itself is as long as it was, and grows with the files on the device: [roadmap.md](roadmap.md#trust) has what removes it.
 
 This is two sandboxes on two cores. It says the one lock is not what a neighbour feels at this size. It says nothing about hundreds of sandboxes on many cores, which has not been run.
 

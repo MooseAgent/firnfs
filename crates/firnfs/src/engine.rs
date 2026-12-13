@@ -77,8 +77,10 @@ fn spin<G>(mut attempt: impl FnMut() -> TryLockResult<G>) -> Option<LockResult<G
     }
 }
 
-/// not worth compacting below this
-const SMALL_LOG: u64 = 1 << 20;
+/// log a checkpoint may leave uncompacted, as bounds on a quarter of
+/// a log half. every request waits for a checkpoint, and a mount only
+/// replays what one left: about 12 ms per MiB
+const SLACK: (u64, u64) = (1 << 20, 32 << 20);
 
 impl Engine {
     pub fn open(
@@ -350,10 +352,11 @@ impl State {
         Some((nodes, blocks))
     }
 
-    /// log doubled since it was last compact
+    /// log doubled since it was last compact, and then some
     fn due(&self) -> bool {
         let compact = self.store.compacted().max(self.stuck);
-        self.store.committed() > 2 * compact + SMALL_LOG
+        let slack = (self.store.log_room() / 4).clamp(SLACK.0, SLACK.1);
+        self.store.committed() > 2 * compact + slack
     }
 
     /// no room, or a plan that did not replay: log stays

@@ -96,7 +96,7 @@ A large write followed by `fsync` therefore takes two flushes and no hashing. A 
 
 A checkpoint keeps the log short and frees blocks. It writes a fresh log that rebuilds the current volumes into the idle log half, each volume as a fork of its parent followed by what sets it apart, one volume at a time. It flushes that, writes a head that names it, flushes again, and then treats every block the new log does not name as free.
 
-A checkpoint runs when the log has doubled since the last one, and when the log or the data region is full. The head keeps the length the last checkpoint left, so the rule holds across mounts: a mount replays the log it finds and rewrites it only if it is due.
+A checkpoint runs when the log has grown to twice what the last one left and a quarter of a log half more, the quarter held between 1 MiB and 32 MiB, and when the log or the data region is full. Every request waits for a checkpoint, and a longer log costs nothing until the next mount, which replays it at about 12 ms per MiB. So the rule lets the log run. The head keeps the length the last checkpoint left, so the rule holds across mounts: a mount replays the log it finds and rewrites it only if it is due.
 
 ### Why this shape
 

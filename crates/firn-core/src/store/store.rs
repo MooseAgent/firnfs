@@ -663,6 +663,11 @@ impl<D: Disk> Store<D> {
         self.head.base
     }
 
+    /// bytes one log half holds
+    pub fn log_room(&self) -> u64 {
+        self.layout.room
+    }
+
     /// see `HASH_BUDGET`
     pub fn set_hash_budget(&mut self, bytes: u64)
         requires

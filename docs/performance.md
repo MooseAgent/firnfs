@@ -306,6 +306,8 @@ Requests that only read share the lock. Two parallel cold reads of 768 MiB files
 
 A write that ends inside a block used to reach the image file as it was. The host then has to read that block before changing part of it, unless the block is in its page cache, and an image larger than memory mostly is not. On a 4 GiB image written once, applying 11,029 small files spent 1.43 s in writes, 50 µs of each a device read. The store now follows such a write with zeros to the end of its block, in the same device write ([design.md](design.md#write)), and the same work spends 0.23 s. A file whose length is a multiple of 4 KiB never paid this, so the tables of 4 KiB files did not move.
 
+What a write costs the server is mostly that call into the host. Writing a 28 KiB file takes the server 11 to 12 µs, and a 4 KiB file 3. A `pwrite` of 16 KiB over pages the host already caches takes 1.1 µs here, so the rest, about 1 µs per 4 KiB, is the host putting new pages into its cache. Of 15 stack samples taken inside request handling during that work, 9 were in the write to the image file. That is a small sample, and it agrees with the arithmetic. Direct I/O would not pay it, and would not keep a second copy of every file in memory.
+
 Closing the gap needs fewer requests per operation, direct I/O to the device so data is not copied through the page cache twice, and an engine that does not serialize every request behind one lock. [roadmap.md](roadmap.md#performance) has the order.
 
 ## Reproducing

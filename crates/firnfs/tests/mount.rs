@@ -1311,6 +1311,12 @@ fn a_tar_stream_becomes_a_layer() {
         tar_entry("opaque/fresh", b'0', 0o644, "", b""),
         tar_entry("swap", b'0', 0o644, "", b"now a file"),
         tar_entry("deep/made/by/../f", b'0', 0o644, "", b""),
+        // neither a path nor a symlink leads out of the volume
+        tar_entry("../../outside", b'0', 0o644, "", b"in"),
+        tar_entry("up", b'2', 0o777, "../../..", b""),
+        tar_entry("up/over", b'0', 0o644, "", b"in"),
+        tar_entry("abs", b'2', 0o777, "/keep", b""),
+        tar_entry("abs/rooted", b'0', 0o644, "", b"in"),
         vec![0; 1024],
     ]
     .concat();
@@ -1356,6 +1362,10 @@ fn a_tar_stream_becomes_a_layer() {
     assert_eq!(fs::read(at.join("swap")).unwrap(), b"now a file");
     assert!(lower.join("swap/inner/x").exists());
     assert!(meta("deep/made/f").is_file() && meta("deep").uid() == 0);
+    for inside in ["outside", "over", "keep/rooted"] {
+        assert_eq!(fs::read(at.join(inside)).unwrap(), b"in", "{inside}");
+    }
+    assert!(!bench.top().join("outside").exists() && !bench.root.join("outside").exists());
 
     // survives a remount as any other change
     bench.unmount();

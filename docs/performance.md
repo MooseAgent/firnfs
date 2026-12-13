@@ -15,7 +15,9 @@ It is level with ext4 and overlayfs at starting containers, at reading and writi
 
 It is level with ext4 at builds, at a database on a plain mount, and at cached reads and status checks over io_uring. See [Work people pay for](#work-people-pay-for).
 
-It is behind at trees of small files, because each request is a round trip to user space. One small-file operation over io_uring takes three to six times as long as on ext4: see [Small files](#small-files). The rows further down for unpacking, copying and removing trees, for containers and for PostgreSQL were measured before the change described there and have not been run again; they had those at three to four times ext4's time over io_uring and about seven on `/dev/fuse`, an image unpack at 1.7 to 2.5 times overlayfs, and PostgreSQL in a container at 55% to 75% of overlayfs. None of these is a limit of the design. [Where the time goes](#where-the-time-goes) says what each one is made of and what would remove it.
+It is level with overlayfs at unpacking an image, 0.66 to 0.68 s against 0.75 to 0.79 for `python:3.13-slim`, because a layer reaches its volume as one stream and not file by file: see [Containers](#containers).
+
+It is behind at trees of small files written through the mount, because each request is a round trip to user space and the kernel decides how many there are. One small-file operation over io_uring takes three to six times as long as on ext4: see [Small files](#small-files). In a container a `cp -a` of 1,600 files takes two to five times overlayfs's time, and PostgreSQL write transactions run at 60% to 90% of its rate. The ext4 and overlayfs tables further down for unpacking, copying and removing trees were measured before the changes described under [The round trip](#the-round-trip) and have not been run again. None of these is a limit of the design. [Where the time goes](#where-the-time-goes) says what each one is made of and what would remove it.
 
 ## Work people pay for
 
@@ -125,30 +127,40 @@ overlayfs copies a file to the top layer before the first write to it, and looks
 
 ## Containers
 
-The same work in containers on firnfs and on overlayfs, under one containerd 2.4.2 with runc, on an 8 GiB image file with every block written once. One run per firnfs column at the current commit; the overlayfs column is the range of those two runs. CI runs this on every push and puts the table in the job's summary.
+The same work in containers on firnfs and on overlayfs, under one containerd 2.4.2 with runc, on an 8 GiB image file with every block written once. The io_uring and overlayfs columns are the range of three runs at one commit, the `/dev/fuse` column is one run. CI runs this on every push and puts the table in the job's summary.
 
 | Workload | firnfs, `/dev/fuse` | firnfs, io_uring | overlayfs on ext4 |
 | --- | --- | --- | --- |
-| Unpack `python:3.13-slim` | 3.95 s | 2.89 s | 1.20 to 1.57 s |
-| Unpack `postgres:17` | 6.64 s | 5.05 s | 2.90 to 2.97 s |
-| Create, start and remove a container | 101 ms | 110 ms | 111 ms |
-| Start Python with seven imports, cached | 122 ms | 147 ms | 97 to 108 ms |
-| `cp -a` of Python's standard library, then `sync` | 0.72 s | 0.65 s | 0.08 to 0.09 s |
-| `find / -xdev`, cached | 0.03 s | 0.03 s | 0.01 s |
-| Read every file under `/usr` | 0.27 s | 0.28 s | 0.09 to 0.10 s |
-| `rm -rf` of the copy | 0.15 s | 0.07 s | 0.57 to 0.64 s |
-| `initdb` | 0.92 s | 0.88 s | 0.66 to 0.67 s |
-| `pgbench -i -s 20`, which loads 2 million rows | 2.87 s | 3.06 s | 2.06 to 2.07 s |
-| `pgbench -c 4`, write transactions | 3,049 /s | 4,118 /s | 5,505 to 5,530 /s |
-| `pgbench -S -c 4`, read transactions | 39,259 /s | 36,053 /s | 61,590 to 63,612 /s |
-| Commit the loaded database as a layer | 0.01 s | 0.01 s | under 0.01 s |
-| Start PostgreSQL in a container on that layer | 116 ms | 113 ms | 110 ms |
-| First update and checkpoint in that container | 126 ms | 102 ms | 346 to 350 ms |
-| `pgbench -c 4` in that container | 2,526 /s | 3,605 /s | 5,289 to 5,321 /s |
+| Unpack `python:3.13-slim` | 0.74 s | 0.66 to 0.68 s | 0.75 to 0.79 s |
+| Unpack `postgres:17` | 2.25 s | 1.95 to 1.99 s | 2.03 to 2.05 s |
+| Create, start and remove a container | 82 ms | 78 to 86 ms | 80 to 117 ms |
+| Start Python with seven imports, first run | 468 ms | 388 to 424 ms | 351 to 404 ms |
+| The same, cached | 102 ms | 78 to 95 ms | 67 to 79 ms |
+| `cp -a` of Python's standard library, then `sync` | 0.72 s | 0.14 to 0.31 s | 0.06 to 0.07 s |
+| `find / -xdev`, cached | 0.03 s | 0.01 s | 0.01 to 0.02 s |
+| Read every file under `/usr` | 0.36 s | 0.13 to 0.14 s | 0.07 to 0.09 s |
+| `rm -rf` of the copy | 0.20 s | 0.03 to 0.08 s | 0.14 to 0.17 s |
+| Start Python in four containers at once, each | 291 ms | 242 to 270 ms | 204 to 230 ms |
+| `initdb` | 0.95 s | 0.46 to 0.67 s | 0.42 to 0.46 s |
+| `pgbench -i -s 20`, which loads 2 million rows | 2.73 s | 2.19 to 2.55 s | 1.49 to 1.79 s |
+| `pgbench -c 4`, write transactions | 3,618 /s | 4,796 to 5,896 /s | 6,315 to 8,140 /s |
+| `pgbench -S -c 4`, read transactions | 42,558 /s | 48,129 to 62,203 /s | 44,329 to 91,808 /s |
+| Commit the loaded database as a layer | under 0.01 s | under 0.01 s | 0.01 s or less |
+| Start PostgreSQL in a container on that layer | 114 ms | 108 to 110 ms | 108 to 109 ms |
+| First update and checkpoint in that container | 86 ms | 53 to 58 ms | 296 to 627 ms |
+| `pgbench -c 4` in that container | 3,000 /s | 4,437 to 5,407 /s | 6,628 to 7,510 /s |
 
-Three to five runs before the writeback cache was always on had read transactions at 14,600 to 20,900 per second on `/dev/fuse` and 29,300 to 33,100 over io_uring, and the load at 4.4 to 5.3 s and 3.5 to 3.8 s. Unpacking did not get faster: `python:3.13-slim` over io_uring took 1.6 to 2.3 s in those runs and 2.9 s in this one. In this run the server spent 170 microseconds in each write of the unpack, against 8 in the same work on a quiet mount, which we have not explained.
+firnfs is ahead where a container first writes to a large file of its image and at removing a tree, and level at unpacking images and starting containers. It is behind where a program makes many small requests through the mount, and at database commits. The read-transaction row varies by a factor of two on overlayfs alone, so it says little.
 
-firnfs is ahead where a container first writes to a large file of its image, and level at starting containers. It is behind at everything that is many small requests.
+### Unpacking a layer
+
+containerd unpacks a layer by creating each file through the mount. On firnfs that was about eleven requests per entry: 60,000 for the 5,658 entries of `python:3.13-slim`, of which 27,000 set attributes. It took 1.20 to 1.25 s over io_uring, where the same commit's overlayfs took 0.77 to 0.83.
+
+Now the snapshotter's own plugin writes the layer's tar to the volume, and the server applies it ([design.md](design.md#layers-as-streams)). The same image is 119 write requests and 16 others, the server spends 65 to 90 ms on them, and the unpack takes 0.66 to 0.68 s. Setting `FIRNFS_LAYERS=files` for the container test runs the old way for comparison.
+
+What is left is not the filesystem's. For the largest layer of that image, 81 MiB of tar, reading the blob from containerd, decompressing and hashing took 453 ms and writing took 65. Go's gzip reader runs at about 180 MiB/s here. The plugin reads, hashes and writes on three threads, which took the image from 0.78 to 0.85 s down to the figure above. containerd uses `igzip` or `unpigz` for this when one is installed, and so does the plugin; neither was installed here.
+
+Two runs of older commits, before any of this, had the unpack at 1.6 to 2.9 s, with the server spending 170 µs in each write where a quiet mount spent 8. That was the host reading a block from the device before a write that ended inside it, which the next section's last paragraph describes.
 
 ## Small files
 
@@ -236,7 +248,9 @@ Staying on one core is not automatic. A kernel trace of the create row (`fuse` a
 
 That held only for callers in the root control group. A task in a control group of its own, which is every process in a container, is alone on its group's queue, is never left queued, and moved on every request: the empty create took 57 µs from inside a control group against 15 outside. What fixes both is the idle scheduling class. A core running only idle-class threads counts as idle to the scheduler, so the caller is woken there and preempts the thread at once. Queue threads now run in that class, and a watchdog moves one to the normal class while other tasks keep it from its core: [design.md](design.md#where-a-caller-wakes) has the rule. With that the empty create takes 14 µs from inside a control group. With a busy loop pinned to every core it takes 45, most of it the tenths of a second in which a thread starves before the watchdog acts and again each time it tries yielding.
 
-In containers, on this VM, one run each before and after: `cp -a` of Python's standard library went from 0.60 s to 0.23 (overlayfs 0.06), reading every file under `/usr` from 0.19 s to 0.08 (0.06), `rm -rf` from 0.11 s to 0.03 (0.14 to 0.18), `initdb` from 0.70 s to 0.40 (0.40), a cached Python start from 108 ms to 72 (66), and `pgbench` write transactions from 5,180 to 6,260 a second (7,950 to 8,330). Unpacking an image did not change: 1.5 s against 0.73. The container table further up is older than all of this.
+In containers, on this VM, one run each before and after: `cp -a` of Python's standard library went from 0.60 s to 0.23 (overlayfs 0.06), reading every file under `/usr` from 0.19 s to 0.08 (0.06), `rm -rf` from 0.11 s to 0.03 (0.14 to 0.18), `initdb` from 0.70 s to 0.40 (0.40), a cached Python start from 108 ms to 72 (66), and `pgbench` write transactions from 5,180 to 6,260 a second (7,950 to 8,330). Unpacking an image did not change with this.
+
+A thread in the idle class gets its core only when nothing else wants it. Over a request that copies a megabyte that can be a long wait, and the caller waits with it. So a request that carries 64 KiB or more is served in the normal class, and the thread yields again before it replies.
 
 This is our reading of the scheduler from its behaviour and its source in general, not from a trace of its decisions. The trace shows the moves and what they cost; it does not show why the scheduler chose them. On bare metal the interrupt is cheaper and an idle core in a deep sleep state takes longer to wake, so the size of the gain there is not known.
 
@@ -259,9 +273,9 @@ None of these can be turned off from the server. A kernel without the first thre
 
 `firnfs stats` counts the requests a mount served, and the container test records them for each row.
 
-- Unpacking an image sends about 17 requests per file. containerd sets owner, mode and times in separate calls, and the kernel asks for the capability attribute again after each one. Our reading of the kernel is that a reply with attributes makes it forget that the file has none; that was not checked against this kernel's source.
+- Unpacking an image file by file sends about eleven requests per entry: a lookup, the create, the directory's attributes, the capability attribute twice, the write, the times at close, and owner, mode and times as containerd sets them, with one more for the times later. A layer applied as a stream sends one request per megabyte.
 - A database commit is a write and an `fsync`. One run sent 51,700 writes and 31,600 `fsync` for about 41,000 transactions, and little else.
-- With page sharing every open and close is a round trip, and so is every `ioctl` on a file, which Python sends for files it opens. A cached Python start sends 160 opens, 160 closes and 120 ioctls.
+- With page sharing every open and close is a round trip, and so is every `ioctl` on a file, which Python sends for files it opens. A cached Python start sends 160 opens, 160 closes, 120 ioctls and 160 requests for attributes. The last are one per open. Under the writeback cache the kernel drops a file's block count at every `close` (`fuse_flush`), and Python's `fstat` after the next open asks for it. That is our reading of the source; the count matches and no trace was taken.
 - A cached directory listing costs nothing, and a cached `git status` of 1,700 files sends 155 requests.
 - After an unlink, and before a change of owner, mode or times, the kernel sends the file's times in a request of its own. Unpacking sends four to six `setattr` per file, about three of them the program's own calls.
 - The first write to a file after its attributes were fetched costs one more round trip: the kernel asks whether the file has capabilities to drop, and remembers the answer.
@@ -289,6 +303,8 @@ A sequential write costs about 1.2 seconds of CPU per GiB in copies, against 0.2
 Every request that changes something takes one lock, for 2 to 5 microseconds. Two processes creating files in two directories of one volume made 13,700 files a second each, where one alone made 29,600: a thread that found the lock taken went to sleep and was woken across cores. Threads now spin for up to 50 microseconds first, and the two make 18,700 each; two unlinking went from 48,800 each to 63,000, level with one alone. That is as far as one lock goes. Two writers still share it, and so do two volumes.
 
 Requests that only read share the lock. Two parallel cold reads of 768 MiB files ran at 920 to 970 MiB/s in total, against 670 to 690 MiB/s when every request took the lock alone.
+
+A write that ends inside a block used to reach the image file as it was. The host then has to read that block before changing part of it, unless the block is in its page cache, and an image larger than memory mostly is not. On a 4 GiB image written once, applying 11,029 small files spent 1.43 s in writes, 50 µs of each a device read. The store now follows such a write with zeros to the end of its block, in the same device write ([design.md](design.md#write)), and the same work spends 0.23 s. A file whose length is a multiple of 4 KiB never paid this, so the tables of 4 KiB files did not move.
 
 Closing the gap needs fewer requests per operation, direct I/O to the device so data is not copied through the page cache twice, and an engine that does not serialize every request behind one lock. [roadmap.md](roadmap.md#performance) has the order.
 

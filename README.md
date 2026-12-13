@@ -101,10 +101,11 @@ Beside overlayfs on ext4, same machine:
 | First 4 KiB write to a 4 GiB file from the layer below | 0.3 ms | 7.2 s |
 | Look up a missing name, 30 layers | 184,000 /s | 15,000 /s |
 | Look up a missing name, 1 layer | 164,000 /s | 262,000 /s |
-| Create, start and remove a container | 110 ms | 111 ms |
-| First update in a container on a loaded PostgreSQL database | 102 ms | 350 ms |
-| `pgbench`, write transactions on the container's root | 4,118 /s | 5,505 /s |
-| Unpack `postgres:17` | 5.05 s | 2.97 s |
+| Create, start and remove a container | 78 to 86 ms | 80 to 117 ms |
+| First update in a container on a loaded PostgreSQL database | 53 to 58 ms | 296 to 627 ms |
+| Unpack `postgres:17` | 1.95 to 1.99 s | 2.03 to 2.05 s |
+| `pgbench`, write transactions on the container's root | 4,796 to 5,896 /s | 6,315 to 8,140 /s |
+| `cp -a` of 1,600 files in a container | 0.14 to 0.31 s | 0.06 to 0.07 s |
 
 Beside what people do without it, on ext4:
 
@@ -121,7 +122,7 @@ Beside ext4 on the same disk:
 | --- | --- | --- |
 | Write 1 GiB, then `fsync` | 910 to 1,510 MiB/s | 1,060 to 2,070 MiB/s |
 | Append 512 bytes, then `fsync` | 8,700 to 9,300 /s | 5,500 to 11,700 /s |
-| Create a 4 KiB file | 12,600 to 13,900 /s | 96,000 to 107,000 /s |
+| Create a 4 KiB file | 31,000 to 33,000 /s | 111,000 to 114,000 /s |
 
 firnfs does not copy files and does not get slower with depth. Reading and writing data is close to ext4. Work that is many small requests is slower, because each request is a round trip to user space.
 
@@ -129,11 +130,11 @@ Results collected on a 2-core cloud VM running Linux 6.18, with firnfs over io_u
 
 ## What is proved
 
-`firn-core` holds the trees, writes the log, and recovers after a crash. It is about 12,600 lines of Rust in which the code and statements about the code sit side by side. [Verus](https://github.com/verus-lang/verus) checks the statements when it builds the code:
+`firn-core` holds the trees, writes the log, and recovers after a crash. It is about 13,500 lines of Rust in which the code and statements about the code sit side by side. [Verus](https://github.com/verus-lang/verus) checks the statements when it builds the code:
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 462 verified, 0 errors
+verification results:: 464 verified, 0 errors
 ```
 
 Some of what they say:
@@ -146,7 +147,7 @@ Some of what they say:
 - A caller who may not keep a set-uid bit cannot change that file's bytes.
 - A write never touches a block that any file, in any volume, still refers to.
 
-The proofs are stated against a model of about 1,700 lines in `crates/firn-core/src/model`, which is the part to read to judge them. They assume the device behaves as `disk/mod.rs` describes and that nobody can find two inputs with the same BLAKE3 digest. They do not cover the FUSE layer, about 3,200 lines that are tested and not verified. [docs/proof.md](docs/proof.md) has the full list.
+The proofs are stated against a model of about 1,700 lines in `crates/firn-core/src/model`, which is the part to read to judge them. They assume the device behaves as `disk/mod.rs` describes and that nobody can find two inputs with the same BLAKE3 digest. They do not cover the FUSE layer and the reader of layer streams, about 4,800 lines that are tested and not verified. [docs/proof.md](docs/proof.md) has the full list.
 
 The tests also crash a simulated device at random points and check what recovery returns, and run thousands of random operations against firnfs and a plain directory side by side.
 

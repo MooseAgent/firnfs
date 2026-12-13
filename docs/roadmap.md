@@ -54,7 +54,9 @@ The format is not fixed, and less of it needs fixing than it seems. A checkpoint
 1. A snapshot of a volume in use. Today only a sealed volume forks, and sealing takes the volume away from whoever is writing to it. A sandbox that wants to save its state and go on needs the volume to stay writable under its name while a sealed copy appears beside it. The model orders volumes by number, parent below child, and this turns that around, so it starts in the model.
 2. What a volume changed, as a list of paths. The comparison exists and is fast; `usage` only counts. A reviewer of an agent's work, or a build cache, wants the names.
 3. A volume sent as its difference from its parent, and received on another host. It is the codec of step 4 under Trust with a digest on it. Image distribution and backup follow.
-4. Wider workloads on the snapshotter: image builds, many replicas of one image with memory measured, Docker and Kubernetes, rootless containers.
+4. A volume read out as a stream. A layer goes in as one tar stream today ([design.md](design.md#layers-as-streams)); committing a container as a layer, and a build that exports one, still walk the mount file by file. The same file that takes a tar can give one, of the volume or of its difference from its parent.
+5. A stream into a volume that is in use. Today the kernel must hold nothing of the volume. With a message to the kernel for every changed name a live sandbox could take an archive the same way.
+6. Wider workloads on the snapshotter: image builds, many replicas of one image with memory measured, Docker and Kubernetes, rootless containers.
 
 ## Performance
 
@@ -81,10 +83,12 @@ Most of the distance to ext4 on small files is requests the protocol sends and f
 5. Create without a lookup first.
 6. No open and no release for a file the server has marked as needing neither, so page sharing does not cost a round trip per open.
 7. Extent maps: the server tells the kernel where a file's blocks are and the kernel reads and writes them itself. Reads and writes of file data then never reach the server, and forks share cached pages block by block. Work on this exists for block devices; its state is not checked here.
+8. Keep a file's block count across a close that wrote nothing. Under the writeback cache every `close` drops it (`fuse_flush`), so the next `stat` of that file is a request. A cached Python start sends 160 requests for attributes, one per file it opens, and this is our reading of why.
+9. Let a server say it has no ioctls for files. Python asks every file it opens whether it is a terminal, which is a round trip here and a constant on a kernel filesystem.
 
 ### Fewer and cheaper requests
 
-1. A commit in one device write: the commit record at the end of the log write, chained by digest to the one before, in place of a separate head write. It changes what a head means, so it goes with step 1 under Trust.
+1. A commit in one device write. Today a commit of a small write puts three things in three places, the data, the log's tail and a head, and flushes. Here one region written and flushed takes 44 to 53 µs and three take 61 to 80, and the server's `fsync` takes about 110. The commit record can go at the end of the log write, chained by digest to the one before, in place of the head, and a small write's data can go into the log beside its record and move to a block of its own at the next checkpoint. A database commit is then one sequential write and a flush, which is what it is on ext4. It changes what a head means and rewrites the crash proofs, about 2,000 lines, so it goes with step 1 under Trust.
 2. `copy_file_range` as shared blocks, so a copy of a large file inside a volume costs what a fork does and takes no space.
 3. The server's time per request, 2 to 3 µs for a create or an unlink and 3 to 5 for a small write. An edit takes a node out of the map and puts it back, and a directory's table is a tree of small allocations.
 4. One copy per read. The device read fills a buffer that is then copied into the reply.
@@ -94,7 +98,7 @@ Most of the distance to ext4 on small files is requests the protocol sends and f
 Each follows from [the hardware assumed](design.md#hardware-assumed):
 
 1. Data writes outside the lock. A write leases free blocks under the lock, fills them without it, and records the operation under it. The record has to know that the blocks hold what was written, across calls, which is the same obstacle as step 1 under Trust and comes after it.
-2. Direct, asynchronous device I/O on a raw block device: data in chunks of 128 KiB, the log padded to 4 KiB, and a commit submitted as one wave.
+2. Direct, asynchronous device I/O on a raw block device: data in chunks of 128 KiB, the log padded to 4 KiB as data already is, and a commit submitted as one wave.
 3. Allocation per core, placement hints that keep the log and data apart on the device, and discard of freed blocks.
 
 ### Without io_uring

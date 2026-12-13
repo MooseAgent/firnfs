@@ -4,7 +4,7 @@
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 462 verified, 0 errors
+verification results:: 464 verified, 0 errors
 ```
 
 The crate contains no `assume` and no `admit`. What it does take on trust is listed under [Assumptions](#assumptions).
@@ -67,6 +67,7 @@ Together: the bytes under a set-id bit change only at the hands of a caller the 
 - The model in `model/` says what a filesystem should do. It is the definition of correct, so it has to be read.
 - The device behaves as `disk/mod.rs` says:
   - An unflushed write to the body may leave any bytes in its range.
+  - A write followed by zeros to the end of its block (`write_padded`) is one write of the data and the zeros.
   - A flush makes durable everything written before it began. Bytes written while it runs are not covered by it.
   - An unflushed write to a head slot leaves the old head, the new one, or bytes whose trailing digest does not match them.
   - A disk's flush reports success only when the flush is done. The store takes that report only through a ticket that names the store and the flush it was cut for.

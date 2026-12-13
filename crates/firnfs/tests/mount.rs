@@ -1303,7 +1303,7 @@ fn a_tar_stream_becomes_a_layer() {
         tar_entry("new/sym", b'2', 0o777, "file", b""),
         tar_entry("new/dev", b'3', 0o600, "", b""),
         tar_entry("pax", b'x', 0o644, "", pax),
-        tar_entry("new/tagged", b'0', 0o600, "", b""),
+        tar_entry("new/tagged", b'0', 0o644, "", b""),
         tar_entry("lnk/through", b'0', 0o644, "", b"via symlink"),
         tar_entry(".wh.gone", b'0', 0o644, "", b""),
         tar_entry("opaque/early", b'0', 0o644, "", b""),

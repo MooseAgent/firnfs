@@ -7,9 +7,12 @@ use firn_core::store::{Store, StoreError};
 use firn_core::stored::{StoredEdit, StoredOp};
 use firn_core::tree::{Body, File, Node, Volume};
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, LockResult, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+    TryLockResult,
+};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Durability {
@@ -52,6 +55,22 @@ impl Default for Tuning {
         Tuning {
             commit_every: Duration::from_millis(50),
             hash_budget: firn_core::store::HASH_BUDGET,
+        }
+    }
+}
+
+/// a holder is done in microseconds, a sleeper wakes across cores
+const SPIN: Duration = Duration::from_micros(50);
+
+/// None: still held after `SPIN`
+fn spin<G>(mut attempt: impl FnMut() -> TryLockResult<G>) -> Option<LockResult<G>> {
+    let start = Instant::now();
+    loop {
+        match attempt() {
+            Ok(guard) => return Some(Ok(guard)),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(Err(poisoned)),
+            Err(TryLockError::WouldBlock) if start.elapsed() < SPIN => std::hint::spin_loop(),
+            Err(TryLockError::WouldBlock) => return None,
         }
     }
 }
@@ -111,16 +130,14 @@ impl Engine {
     }
 
     pub fn lock(&self) -> RwLockWriteGuard<'_, State> {
-        self.state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let held = spin(|| self.state.try_write()).unwrap_or_else(|| self.state.write());
+        held.unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// shared: readers run in parallel
     pub fn view(&self) -> RwLockReadGuard<'_, State> {
-        self.state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let held = spin(|| self.state.try_read()).unwrap_or_else(|| self.state.read());
+        held.unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn shared(&self) -> bool {

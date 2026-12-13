@@ -282,6 +282,8 @@ The kernel lets a FUSE mount hold dirty pages for 1% of memory and makes writers
 
 A sequential write costs about 1.2 seconds of CPU per GiB in copies, against 0.25 for a plain file, and the device takes the same gigabyte in 0.24 seconds. The server's part is 0.24 to 0.29 s per GiB, a copy into the image file's page cache. So the copies, not the device or the commit, are what is left there. A read of 1 GiB that is not cached runs at 1,570 to 2,020 MiB/s, of which the server spends 0.22 s.
 
+Every request that changes something takes one lock, for 2 to 5 microseconds. Two processes creating files in two directories of one volume made 13,700 files a second each, where one alone made 29,600: a thread that found the lock taken went to sleep and was woken across cores. Threads now spin for up to 50 microseconds first, and the two make 18,700 each; two unlinking went from 48,800 each to 63,000, level with one alone. That is as far as one lock goes. Two writers still share it, and so do two volumes.
+
 Requests that only read share the lock. Two parallel cold reads of 768 MiB files ran at 920 to 970 MiB/s in total, against 670 to 690 MiB/s when every request took the lock alone.
 
 Closing the gap needs fewer requests per operation, direct I/O to the device so data is not copied through the page cache twice, and an engine that does not serialize every request behind one lock. [roadmap.md](roadmap.md#performance) has the order.

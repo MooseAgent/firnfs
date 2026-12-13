@@ -68,12 +68,13 @@ pub fn mount(mountpoint: &Path, options: &str) -> io::Result<OwnedFd> {
     if !helper.wait()?.success() {
         return Err(io::Error::other("fusermount3 failed"));
     }
-    unthrottle(&at);
+    widen(&at);
     dev
 }
 
-/// kernel caps a FUSE mount's dirty pages at 1% of memory
-fn unthrottle(at: &Path) {
+/// kernel's defaults for a FUSE mount: dirty pages capped at 1% of
+/// memory, and reads ahead in pieces of 128 KiB, a request each
+fn widen(at: &Path) {
     let Ok(mounts) = fs::read_to_string("/proc/self/mountinfo") else {
         return;
     };
@@ -83,7 +84,9 @@ fn unthrottle(at: &Path) {
         .find(|fields| fields.get(4).is_some_and(|point| Path::new(point) == at))
         .and_then(|fields| fields.get(2).map(|device| device.to_string()));
     if let Some(device) = device {
-        // not root: the cap stays
+        // not root: both stay
         let _ = fs::write(format!("/sys/class/bdi/{device}/max_ratio"), "100");
+        let ahead = (crate::MAX_IO / 1024).to_string();
+        let _ = fs::write(format!("/sys/class/bdi/{device}/read_ahead_kb"), ahead);
     }
 }

@@ -2,7 +2,7 @@ use crate::attr::{attr, errno, file_type, nanos, now, top_attr, PERM_MASK, SPECI
 use crate::control;
 use crate::engine::{link, Engine, State};
 use crate::handles::Key;
-use crate::tally::Tally;
+use crate::tally::{Tally, CHECKPOINTS};
 use firn_core::model::{Edit, Error, Ino, Meta, Vol, BLOCK, NAME_MAX, ROOT, XATTR_MAX};
 use firn_core::store::StoreError;
 use firn_core::tree::{Body, Xattrs};
@@ -647,7 +647,11 @@ impl Mount {
                 let (nodes, blocks) = used.ok_or(libc::ENOENT)?;
                 vec![nodes, blocks * BLOCK]
             }
-            control::STATS => self.tally.counts().as_flattened().to_vec(),
+            control::STATS => {
+                let mut counts = self.tally.counts();
+                counts[CHECKPOINTS] = self.engine.view().paused();
+                counts.as_flattened().to_vec()
+            }
             _ => return Err(libc::ENOTTY),
         };
         if matches!(cmd, control::FORK | control::SEAL | control::DROP) {

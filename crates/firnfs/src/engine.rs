@@ -41,6 +41,8 @@ pub struct State {
     dropped: BTreeSet<Vol>,
     /// log size when a checkpoint last found no room
     stuck: u64,
+    /// checkpoints, and nanoseconds every request waited for them
+    paused: [u64; 2],
 }
 
 /// device-dependent, measured by `firnfs probe`
@@ -105,6 +107,7 @@ impl Engine {
             next_vol,
             dropped: BTreeSet::new(),
             stuck: 0,
+            paused: [0; 2],
         };
         let open: Vec<Vol> = (state.store.vols().iter())
             .filter(|(_, volume)| !volume.sealed)
@@ -243,6 +246,10 @@ impl State {
         &self.store
     }
 
+    pub fn paused(&self) -> [u64; 2] {
+        self.paused
+    }
+
     pub fn volume(&self, vol: Vol) -> Option<&Volume> {
         self.store.vols().volume(vol)
     }
@@ -351,6 +358,14 @@ impl State {
 
     /// no room, or a plan that did not replay: log stays
     fn checkpoint(&mut self) -> Result<(), StoreError> {
+        let start = Instant::now();
+        let done = self.compact();
+        self.paused[0] += 1;
+        self.paused[1] += start.elapsed().as_nanos() as u64;
+        done
+    }
+
+    fn compact(&mut self) -> Result<(), StoreError> {
         match self.store.checkpoint() {
             Ok(()) => {}
             Err(e @ (StoreError::NoSpace | StoreError::BadPlan)) => {

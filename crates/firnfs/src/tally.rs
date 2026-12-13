@@ -10,6 +10,9 @@ use std::time::Duration;
 /// higher opcodes share last slot
 pub const OPCODES: usize = 64;
 
+/// no request has opcode 0: the slot counts checkpoints
+pub const CHECKPOINTS: usize = 0;
+
 /// count, nanoseconds
 pub type Counts = [[u64; 2]; OPCODES];
 
@@ -47,6 +50,7 @@ pub fn table(counts: &Counts) -> String {
     );
     for (opcode, [count, nanos]) in seen {
         let name = match opcode_name(opcode as u32) {
+            _ if opcode == CHECKPOINTS => "checkpoint".to_string(),
             Some(name) => name.to_string(),
             None => format!("opcode {opcode}"),
         };

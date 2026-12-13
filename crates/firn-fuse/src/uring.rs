@@ -13,8 +13,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// requests per queue
-const DEPTH: usize = 4;
+/// threads per queue, a ring and one request each. a thread that
+/// sleeps on the device holds no request another could serve
+const LANES: usize = 4;
+
+/// requests a thread holds
+const DEPTH: usize = 1;
 
 /// tail this short is copied aside: reply gets the buffer
 const ASIDE: usize = MIN_READ_BUFFER;
@@ -484,10 +488,10 @@ fn possible_cpus() -> usize {
 /// set once a request came by a queue
 pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) -> Arc<AtomicBool> {
     let carries = Arc::new(AtomicBool::new(false));
-    let posts: Vec<Arc<Post>> = (0..possible_cpus()).map(|_| Arc::default()).collect();
-    for (qid, post) in posts.iter().enumerate() {
+    let posts: Vec<Arc<Post>> = (0..LANES * possible_cpus()).map(|_| Arc::default()).collect();
+    for (lane, post) in posts.iter().enumerate() {
         let (server, carries, post) = (Arc::clone(server), Arc::clone(&carries), Arc::clone(post));
-        let qid = qid as u16;
+        let qid = (lane / LANES) as u16;
         thread::spawn(move || {
             let done = work(dev, qid, &*server, &carries, &post);
             post.gone.store(true, Ordering::Relaxed);

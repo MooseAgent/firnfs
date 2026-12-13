@@ -6,7 +6,8 @@ use crate::uring;
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -209,16 +210,39 @@ fn buffer() -> Vec<u8> {
     vec![0u8; size_of::<InHeader>() + size_of::<ReadIn>() + MAX_IO]
 }
 
-fn read_and_answer<S: Serve>(dev: RawFd, server: &S) -> io::Result<()> {
+/// forgets wait this long for company
+const LINGER: Duration = Duration::from_millis(1);
+
+/// under queues `/dev/fuse` brings only forgets: read lazily
+struct Leftovers {
+    carries: Option<Arc<AtomicBool>>,
+    turn: Mutex<()>,
+}
+
+fn read_and_answer<S: Serve>(dev: RawFd, server: &S, rest: &Leftovers) -> io::Result<()> {
     let (mut request, mut reply) = (buffer(), vec![0u8; MAX_IO]);
-    while let Some(got) = receive(dev, &mut request)? {
+    loop {
+        let queued = rest
+            .carries
+            .as_ref()
+            .is_some_and(|carries| carries.load(Ordering::Relaxed));
+        // one reader, pausing between reads: forgets batch
+        let turn = queued.then(|| {
+            rest.turn
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+        let Some(got) = receive(dev, &mut request)? else {
+            return Ok(());
+        };
         let (header, body) = header(&request[..got])?;
-        let (fixed, rest) = body.split_at(fixed_len(header.opcode).min(body.len()));
-        if let Some((error, len)) = answer(server, &header, fixed, rest, &mut reply) {
+        let (fixed, tail) = body.split_at(fixed_len(header.opcode).min(body.len()));
+        if let Some((error, len)) = answer(server, &header, fixed, tail, &mut reply) {
             send(dev, header.unique, error, &reply[..len])?;
+        } else if turn.is_some() {
+            thread::sleep(LINGER);
         }
     }
-    Ok(())
 }
 
 pub fn serve<S: Serve>(dev: OwnedFd, server: Arc<S>, options: Options) -> io::Result<()> {
@@ -233,14 +257,17 @@ pub fn serve<S: Serve>(dev: OwnedFd, server: Arc<S>, options: Options) -> io::Re
     if first.opcode != INIT {
         return Err(io::Error::other("the kernel did not start with INIT"));
     }
-    if init(dev, &first, body, options)? {
-        uring::spawn(dev, &server, options.require_io_uring);
-    }
+    let carries = init(dev, &first, body, options)?
+        .then(|| uring::spawn(dev, &server, options.require_io_uring));
+    let rest = Leftovers {
+        carries,
+        turn: Mutex::default(),
+    };
     drop(request);
     // what io_uring does not carry still comes here
     thread::scope(|readers| {
         let readers: Vec<_> = (0..READERS)
-            .map(|_| readers.spawn(|| read_and_answer(dev, &*server)))
+            .map(|_| readers.spawn(|| read_and_answer(dev, &*server, &rest)))
             .collect();
         (readers.into_iter())
             .map(|reader| reader.join().expect("reader panicked"))

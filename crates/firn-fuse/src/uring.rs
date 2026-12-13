@@ -7,7 +7,7 @@ use std::io;
 use std::mem::size_of;
 use std::os::fd::RawFd;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -264,7 +264,7 @@ fn outweigh() {
 }
 
 /// returns when connection is gone: count, and error if any
-fn work<S: Serve>(dev: RawFd, qid: u16, server: &S) -> (u64, io::Result<()>) {
+fn work<S: Serve>(dev: RawFd, qid: u16, server: &S, carries: &AtomicBool) -> (u64, io::Result<()>) {
     let mut served = 0;
     let mut run = || -> io::Result<()> {
         pin(qid as usize);
@@ -296,6 +296,7 @@ fn work<S: Serve>(dev: RawFd, qid: u16, server: &S) -> (u64, io::Result<()>) {
                 }
                 let entry = &mut entries[cqe.user_data as usize];
                 entry.answer(server, &mut aside);
+                carries.store(true, Ordering::Relaxed);
                 served += 1;
                 let commit = command(entry.header.ent.commit_id);
                 ring.push(
@@ -326,11 +327,13 @@ fn possible_cpus() -> usize {
     )
 }
 
-/// kernel uses `/dev/fuse` until every queue registers
-pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) {
+/// kernel uses `/dev/fuse` until every queue registers.
+/// set once a request came by a queue
+pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) -> Arc<AtomicBool> {
+    let carries = Arc::new(AtomicBool::new(false));
     for qid in 0..possible_cpus() as u16 {
-        let server = Arc::clone(server);
-        thread::spawn(move || match work(dev, qid, &*server) {
+        let (server, carries) = (Arc::clone(server), Arc::clone(&carries));
+        thread::spawn(move || match work(dev, qid, &*server, &carries) {
             (_, Ok(())) => {}
             (0, Err(e)) if !required => eprintln!("firnfs: io_uring queue {qid} not used: {e}"),
             (_, Err(e)) => {
@@ -340,4 +343,5 @@ pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) {
             }
         });
     }
+    carries
 }

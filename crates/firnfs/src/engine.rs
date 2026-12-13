@@ -144,10 +144,26 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn forget(&self, id: u64, count: u64) {
+    /// lookups the kernel dropped, as (id, count)
+    pub fn forget(&self, dropped: impl Iterator<Item = (u64, u64)>) {
+        let orphans: Vec<(Vol, Ino)> = {
+            let state = self.view();
+            let mut handles = self.handles();
+            dropped
+                .filter_map(|(id, count)| handles.forget(id, count))
+                .filter_map(|key| match key {
+                    Key::Node { vol, ino } if state.orphan(vol, ino) => Some((vol, ino)),
+                    _ => None,
+                })
+                .collect()
+        };
+        if orphans.is_empty() {
+            return;
+        }
+        // one write lock for the batch. unlocked meanwhile: checked again
         let mut state = self.lock();
-        if let Some(Key::Node { vol, ino }) = self.handles().forget(id, count) {
-            state.reap_if_orphan(vol, ino);
+        for (vol, ino) in orphans {
+            self.reap_if_unreferenced(&mut state, vol, ino);
         }
     }
 
@@ -338,12 +354,12 @@ impl State {
         ino
     }
 
+    fn orphan(&self, vol: Vol, ino: Ino) -> bool {
+        ino != ROOT && (self.node(vol, ino)).is_some_and(|node| node.links.is_empty())
+    }
+
     fn reap_if_orphan(&mut self, vol: Vol, ino: Ino) {
-        if ino != ROOT
-            && self
-                .node(vol, ino)
-                .is_some_and(|node| node.links.is_empty())
-        {
+        if self.orphan(vol, ino) {
             // failure: next mount reaps
             let _ = self.edit(vol, Edit::Reap { ino });
         }

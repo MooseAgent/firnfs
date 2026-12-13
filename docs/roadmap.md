@@ -64,11 +64,11 @@ The measure is what an operation has to cost, worked out from its parts, against
 | --- | --- | --- | --- | --- |
 | Create, write 4 KiB, close | 31 µs, 6 waited for | about 29 | about 14, 3 waited for | 9 |
 | Create empty, close | 16 µs, 3 | about 14 | about 9, 2 | 4 to 5 |
-| Unlink | 30 µs, 3 | about 18 | about 8, 1 | 4 to 6 |
+| Unlink | 14 to 15 µs, 3 | about 13 | about 6, 1 | 4 to 6 |
 | Open, read, close, cached | 7 µs, 1 | 7 | 2, none | 2 |
 | Open, append, close | 21 µs, 4 | about 21 | about 9, 1 | 4 |
 
-The third and fourth columns are arithmetic on the measured parts, not measurements. The fourth assumes changes 2, 3, 4 and 6 below. Unlink is the row where the server itself has the most to give: half of its 30 µs is ours.
+The third and fourth columns are arithmetic on the measured parts, not measurements. The fourth assumes changes 2, 3, 4 and 6 below.
 
 ### In the kernel
 
@@ -86,7 +86,7 @@ Most of the distance to ext4 on small files is requests the protocol sends and f
 
 1. A commit in one device write: the commit record at the end of the log write, chained by digest to the one before, in place of a separate head write. It changes what a head means, so it goes with step 1 under Trust.
 2. `copy_file_range` as shared blocks, so a copy of a large file inside a volume costs what a fork does and takes no space.
-3. The server's time per request. Unlink takes it 7 µs and the forget that follows 6, on nodes that are cold in the cache; a create takes 2. An edit takes a node out of the map and puts it back, a directory's table is a tree of small allocations, and the kernel's stamp after an unlink is stored for a file about to be reaped.
+3. The server's time per request, 2 to 3 µs for a create or an unlink and 3 to 5 for a small write. An edit takes a node out of the map and puts it back, and a directory's table is a tree of small allocations.
 4. One copy per read. The device read fills a buffer that is then copied into the reply.
 
 ### In the store

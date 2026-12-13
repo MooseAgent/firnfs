@@ -163,9 +163,9 @@ One operation at a time on 20,000 files of 4 KiB in one directory, over io_uring
 | Open, read, close, cached | 7 µs | 2 µs | open, release |
 | Owner, mode and times by path | 17 µs | 3 µs | three for the changes, one capability attribute |
 | Open, append 512 bytes, close | 21 µs | 4 µs | open, capability attribute, write, times, release |
-| Unlink | 29 to 34 µs | 4 to 6 µs | attributes of the directory, unlink, times, forget |
+| Unlink | 14 to 15 µs | 4 to 6 µs | attributes of the directory, unlink, times, and a forget later |
 
-Before the queue threads were given more weight than their callers, the same script had the first row at 63 to 87 µs, the third at 97 to 113, the owner row at 47 to 54, the append at 47 to 51 and the empty create at 36. The rows that send one or two requests did not change. [The round trip](#the-round-trip) has the reason.
+Before the queue threads were given more weight than their callers, the same script had the first row at 63 to 87 µs, the third at 97 to 113, the owner row at 47 to 54, the append at 47 to 51 and the empty create at 36. The rows that send one or two requests did not change. [The round trip](#the-round-trip) has the reason. Unlink took 29 to 34 µs until forgets were batched: see [Forgets](#forgets).
 
 ## Against ext4
 
@@ -236,6 +236,10 @@ Staying on one core is not automatic. A kernel trace of the create row (`fuse` a
 
 This is our reading of the scheduler from its behaviour and its source in general, not from a trace of its decisions. The trace shows the moves and what they cost; it does not show why the scheduler chose them. On bare metal the interrupt is cheaper and an idle core in a deep sleep state takes longer to wake, so the size of the gain there is not known.
 
+### Forgets
+
+When the kernel drops an inode it tells the server, in a message that expects no answer. Under io_uring these still arrive on `/dev/fuse`, where a server thread blocked in `read` is woken for each one, on whatever core it last ran. A trace of the unlink row showed that thread taking the engine's lock on one core while the caller's next request waited for the lock on the other, with an interrupt between cores each way: about 15 of the row's 30 µs. Now one thread reads `/dev/fuse` once the queues carry requests, and it pauses a millisecond after each forget, so the kernel batches the rest and wakes nobody. A batch takes the lock for reading, and for writing once, if it holds files to reap.
+
 ### What an operation is made of
 
 With the caller on one core, a request costs 3 to 4 microseconds to cross and the server 0.5 to 5 to answer. The create row is six requests the caller waits for and 9 microseconds of server time, which is its 31. So the way down is fewer requests, and the count is the kernel's, not ours. From the kernel's source (6.18, `fs/fuse`):
@@ -245,7 +249,7 @@ With the caller on one core, a request costs 3 to 4 microseconds to cross and th
 - The times, in a request of their own, at the close of a written file, after an unlink, and before a change of owner, mode or times. The kernel keeps the times of a regular file under the writeback cache and sends them when it must.
 - A lookup before every create, and an open and a release around every read under page sharing.
 
-None of these can be turned off from the server. A kernel without the first three would send three requests for the create row and one for the unlink row, where it sends six and three. That is where the factor of three to six against ext4 comes from, and it is a property of the protocol today, not of user space as such: [roadmap.md](roadmap.md#performance) lists the changes.
+None of these can be turned off from the server. A kernel without the first three would have the caller wait for three requests in the create row and one in the unlink row, where it waits for six and three. That is where the factor of three to six against ext4 comes from, and it is a property of the protocol today, not of user space as such: [roadmap.md](roadmap.md#performance) lists the changes.
 
 ### Requests per operation
 

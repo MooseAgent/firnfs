@@ -75,6 +75,11 @@ fn word(data: &[u8], at: usize) -> Result<u64, Errno> {
     ))
 }
 
+/// kernel flushing the times it keeps for a file
+fn stamps_only(set: &SetattrIn) -> bool {
+    set.valid & !FATTR_FH == FATTR_MTIME | FATTR_CTIME
+}
+
 fn within(key: Key) -> Result<(Vol, Ino), Errno> {
     match key {
         Key::Top => Err(libc::EPERM),
@@ -210,7 +215,7 @@ impl Mount {
         let Key::Node { vol, ino } = key else {
             return false;
         };
-        let flushed = set.valid & !FATTR_FH == FATTR_MTIME | FATTR_CTIME;
+        let flushed = stamps_only(set);
         let sealed = state.volume(vol).is_some_and(|volume| volume.sealed);
         let kept = (state.node(vol, ino))
             .is_some_and(|node| node.meta.mtime == nanos(set.mtime, set.mtimensec));
@@ -392,6 +397,11 @@ impl Mount {
         }
         self.changeable(&state, header, key)?;
         let (vol, ino) = within(key)?;
+        // no name left: these times are never read back
+        let orphan = (state.node(vol, ino)).is_some_and(|node| node.links.is_empty());
+        if orphan && stamps_only(set) {
+            return self.attr_out(&state, key);
+        }
         let time = now();
         if has(FATTR_SIZE) {
             let fsetid = !has(FATTR_KILL_SUIDGID);
@@ -686,11 +696,12 @@ impl Serve for Mount {
         match op {
             Op::Lookup { name } => out.put(&self.lookup(header, name)?),
             Op::Forget { nlookup } => {
-                self.engine.forget(id, nlookup);
+                self.engine.forget([(id, nlookup)].into_iter());
                 Ok(())
             }
             Op::BatchForget { items } => {
-                forgets(items).for_each(|one| self.engine.forget(one.nodeid, one.nlookup));
+                self.engine
+                    .forget(forgets(items).map(|one| (one.nodeid, one.nlookup)));
                 Ok(())
             }
             Op::Getattr => out.put(&self.attr_out(&self.engine.view(), self.key(id)?)?),

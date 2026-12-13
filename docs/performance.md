@@ -158,7 +158,7 @@ containerd unpacks a layer by creating each file through the mount. On firnfs th
 
 Now the snapshotter's own plugin writes the layer's tar to the volume, and the server applies it ([design.md](design.md#layers-as-streams)). The same image is 119 write requests and 16 others, the server spends 65 to 90 ms on them, and the unpack takes 0.66 to 0.68 s. Setting `FIRNFS_LAYERS=files` for the container test runs the old way for comparison.
 
-What is left is not the filesystem's. For the largest layer of that image, 81 MiB of tar, reading the blob from containerd, decompressing and hashing took 453 ms and writing took 65. Go's gzip reader runs at about 180 MiB/s here. The plugin reads, hashes and writes on three threads, which took the image from 0.78 to 0.85 s down to the figure above. containerd uses `igzip` or `unpigz` for this when one is installed, and so does the plugin; neither was installed here.
+What is left is not the filesystem's. For the largest layer of that image, 81 MiB of tar, reading the blob from containerd, decompressing and hashing took 453 ms and writing took 65. That is 180 MiB/s of tar for the three together; the gzip reader is the one containerd uses, from `klauspost/compress`. The plugin reads, hashes and writes on three threads, which took the image from 0.78 to 0.85 s down to the figure above. containerd uses `igzip` or `unpigz` for this when one is installed, and so does the plugin; neither was installed here.
 
 Two runs of older commits, before any of this, had the unpack at 1.6 to 2.9 s, with the server spending 170 µs in each write where a quiet mount spent 8. That was the host reading a block from the device before a write that ended inside it, which the next section's last paragraph describes.
 

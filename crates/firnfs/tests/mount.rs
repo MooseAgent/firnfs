@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{chown, symlink, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 struct Rng(u64);
@@ -1240,4 +1240,178 @@ fn usage_is_what_a_volume_changed() {
     assert_eq!(usage(fork), format!("4 {}", 5 * 4096));
     assert_eq!(usage(1), format!("4 {}", 257 * 4096));
     assert!(bench.control("usage", 9).is_err());
+}
+
+/// ustar record: owner 5:6, mtime 1000, device 1,3. `data` padded
+fn tar_entry(path: &str, flag: u8, mode: u32, link: &str, data: &[u8]) -> Vec<u8> {
+    let mut block = vec![0u8; 512];
+    block[..path.len()].copy_from_slice(path.as_bytes());
+    block[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+    block[108..116].copy_from_slice(b"0000005\0");
+    block[116..124].copy_from_slice(b"0000006\0");
+    block[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+    block[136..148].copy_from_slice(format!("{:011o}\0", 1000).as_bytes());
+    block[148..156].copy_from_slice(b"        ");
+    block[156] = flag;
+    block[157..157 + link.len()].copy_from_slice(link.as_bytes());
+    block[257..263].copy_from_slice(b"ustar\0");
+    block[329..337].copy_from_slice(b"0000001\0");
+    block[337..345].copy_from_slice(b"0000003\0");
+    let sum: u32 = block.iter().map(|b| *b as u32).sum();
+    block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    block.extend_from_slice(data);
+    block.resize(block.len().next_multiple_of(512), 0);
+    block
+}
+
+fn apply(bench: &Bench, vol: u64, tar: &[u8]) -> bool {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_firnfs"))
+        .arg("apply")
+        .arg(bench.top())
+        .arg(vol.to_string())
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // a refused stream closes the pipe early
+    let _ = child.stdin.take().unwrap().write_all(tar);
+    child.wait().unwrap().success()
+}
+
+/// a layer over a sealed parent, as an image unpack sends it
+#[test]
+fn a_tar_stream_becomes_a_layer() {
+    let Some(mut bench) = Bench::new("apply") else {
+        return;
+    };
+    bench.mount();
+    let lower = bench.mnt();
+    for dir in ["keep", "gone", "opaque/below", "swap/inner"] {
+        fs::create_dir_all(lower.join(dir)).unwrap();
+    }
+    for file in ["gone/x", "opaque/old", "opaque/below/old", "swap/inner/x"] {
+        fs::write(lower.join(file), b"lower").unwrap();
+    }
+    symlink("keep", lower.join("lnk")).unwrap();
+    bench.seal(1);
+
+    let pax = b"25 SCHILY.xattr.user.k=v\n";
+    let layer = [
+        tar_entry("new/", b'5', 0o755, "", b""),
+        tar_entry("new/file", b'0', 0o644, "", b"hello"),
+        tar_entry("new/suid", b'0', 0o4755, "", &[7; 5000]),
+        tar_entry("./new/hard", b'1', 0o644, "new/file", b""),
+        tar_entry("new/sym", b'2', 0o777, "file", b""),
+        tar_entry("new/dev", b'3', 0o600, "", b""),
+        tar_entry("pax", b'x', 0o644, "", pax),
+        tar_entry("new/tagged", b'0', 0o600, "", b""),
+        tar_entry("lnk/through", b'0', 0o644, "", b"via symlink"),
+        tar_entry(".wh.gone", b'0', 0o644, "", b""),
+        tar_entry("opaque/early", b'0', 0o644, "", b""),
+        tar_entry("opaque/.wh..wh..opq", b'0', 0o644, "", b""),
+        tar_entry("opaque/fresh", b'0', 0o644, "", b""),
+        tar_entry("swap", b'0', 0o644, "", b"now a file"),
+        tar_entry("deep/made/by/../f", b'0', 0o644, "", b""),
+        vec![0; 1024],
+    ]
+    .concat();
+
+    let upper = bench.fork(1);
+    let at = bench.vol(upper);
+    // kernel caches the miss: the stream has to undo it
+    assert!(!at.join("new").exists());
+    assert!(apply(&bench, upper, &layer));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !at.join("new").exists() {
+        assert!(Instant::now() < deadline, "kernel kept a stale miss");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let meta = |path: &str| fs::symlink_metadata(at.join(path)).unwrap();
+    let new = meta("new");
+    assert_eq!((new.uid(), new.gid(), new.mtime()), (5, 6, 1000));
+    assert_eq!(new.mode() & 0o7777, 0o755);
+    assert_eq!(fs::read(at.join("new/file")).unwrap(), b"hello");
+    assert_eq!(
+        (meta("new/file").nlink(), meta("new/file").mtime()),
+        (2, 1000)
+    );
+    assert_eq!(meta("new/file").ino(), meta("new/hard").ino());
+    assert_eq!(meta("new/suid").mode() & 0o7777, 0o4755);
+    assert_eq!(fs::read(at.join("new/suid")).unwrap(), [7; 5000]);
+    assert_eq!(
+        fs::read_link(at.join("new/sym")).unwrap(),
+        Path::new("file")
+    );
+    assert_eq!(meta("new/sym").mtime(), 1000);
+    assert_eq!(meta("new/dev").rdev(), libc::makedev(1, 3));
+    assert_eq!(meta("new/dev").mode() & libc::S_IFMT, libc::S_IFCHR);
+    assert_eq!(xattr(&at.join("new/tagged"), "user.k").unwrap(), b"v");
+    assert_eq!(fs::read(at.join("keep/through")).unwrap(), b"via symlink");
+    assert!(!at.join("gone").exists() && lower.join("gone/x").exists());
+    let left: Vec<_> = snapshot(&at.join("opaque"))
+        .into_iter()
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(left, [Path::new("early"), Path::new("fresh")]);
+    assert_eq!(fs::read(at.join("swap")).unwrap(), b"now a file");
+    assert!(lower.join("swap/inner/x").exists());
+    assert!(meta("deep/made/f").is_file() && meta("deep").uid() == 0);
+
+    // survives a remount as any other change
+    bench.unmount();
+    bench.mount();
+    assert_eq!(fs::read(at.join("new/suid")).unwrap(), [7; 5000]);
+    assert_eq!(meta("new").mtime(), 1000);
+}
+
+#[test]
+fn a_volume_taking_a_stream_answers_nothing_else() {
+    let Some(mut bench) = Bench::new("intake") else {
+        return;
+    };
+    bench.mount();
+    fs::create_dir(bench.mnt().join("dir")).unwrap();
+    bench.seal(1);
+    let layer = [
+        tar_entry("a", b'0', 0o644, "", &[1; 3000]),
+        tar_entry("b", b'0', 0o644, "", b"b"),
+        vec![0; 1024],
+    ]
+    .concat();
+    let busy = |done: io::Result<fs::Metadata>| done.err().and_then(|e| e.raw_os_error());
+
+    let vol = bench.fork(1);
+    let direct = || {
+        (OpenOptions::new().write(true))
+            .custom_flags(libc::O_DIRECT)
+            .open(bench.top().join(format!("{vol}.tar")))
+            .unwrap()
+    };
+    let intake = direct();
+    intake.write_all_at(&layer[..1000], 0).unwrap();
+    assert_eq!(
+        busy(fs::metadata(bench.vol(vol).join("dir"))),
+        Some(libc::EBUSY)
+    );
+    assert!(bench.control("seal", vol).is_err(), "sealed half a layer");
+    // out of order, then cut short
+    assert!(intake.write_all_at(&layer[2000..], 2000).is_err());
+    assert!(intake.sync_all().is_err(), "half a layer passed for whole");
+
+    // offset 0 starts over
+    let intake = direct();
+    intake.write_all_at(&layer[..1000], 0).unwrap();
+    intake.write_all_at(&layer[1000..], 1000).unwrap();
+    intake.sync_all().unwrap();
+    assert_eq!(fs::read(bench.vol(vol).join("a")).unwrap(), [1; 3000]);
+    assert_eq!(fs::read(bench.vol(vol).join("b")).unwrap(), b"b");
+    assert!(bench.vol(vol).join("dir").is_dir());
+
+    // kernel holds a directory of it: what it cached there could go stale
+    assert!(!apply(&bench, vol, &layer));
+    bench.seal(vol);
+    assert!(!apply(&bench, vol, &layer), "a sealed volume took a layer");
+    assert!(!bench.top().join("99.tar").exists());
+    let listed = fs::read_dir(bench.top()).unwrap().count();
+    assert_eq!(listed, 3, "an intake showed in the listing");
 }

@@ -19,6 +19,7 @@ The binary is `target/release/firnfs`. Running it needs `fusermount3` on `PATH`.
 | `firnfs fork <mountpoint> <volume> [<new>]` | Makes a volume that starts as a copy of a sealed one, and prints its number |
 | `firnfs seal <mountpoint> <volume>` | Makes a volume read-only for good |
 | `firnfs drop <mountpoint> <volume>` | Removes a volume. Its forks have to go first |
+| `firnfs apply <mountpoint> <volume> < layer.tar` | Unpacks a tar into a volume as an image layer, whiteouts included, without a request per file |
 | `firnfs usage <mountpoint> <volume>` | Prints how many files and directories a volume made or changed since it was forked, and the bytes it wrote for them |
 | `firnfs stats <mountpoint>` | Prints how many requests of each kind the mount has served, and the time the server spent in them |
 | `firnfs probe <image>` | Measures the device and prints values for the tuning options |
@@ -47,6 +48,14 @@ $ firnfs drop /mnt/firn 2
 `seal` makes volume 1 read-only for good. A fork of volume 0, which is always empty, is a new empty volume.
 
 These are ioctls on the mount point, open to whoever mounted the filesystem and to root, and durable when they return. A rename from one volume to another fails with `EXDEV`.
+
+```console
+$ firnfs fork /mnt/firn 0
+4
+$ zcat layer.tar.gz | firnfs apply /mnt/firn 4
+```
+
+`apply` writes the tar to `/mnt/firn/4.tar`, a write-only file that is not listed, and the server unpacks it as containerd would unpack a layer. It works on a volume nothing has looked into yet, and the volume answers `EBUSY` to everything else until the stream ends. See [design.md](design.md#layers-as-streams).
 
 Mounted by root, the filesystem serves other users and allows setuid files, as a container's root needs, and lifts the kernel's 1% cap on dirty pages for the mount. Mounted by anyone else it is `nosuid,nodev` and private to that user.
 

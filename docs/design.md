@@ -177,6 +177,22 @@ After an unlink, a rename or a link the kernel stamps the file and sends the sta
 
 The kernel behaviour above was read in the Linux 6.18 source (`fs/fuse/dir.c`, `readdir.c`, `inode.c`, `file.c`). Most of it is not a documented interface. The mount tests check each consequence: listings after changes, forks and drops, link counts in other forks after an unlink, and a dropped volume's name. CI runs them on its kernel.
 
+## Layers as streams
+
+Unpacking an image layer through a mount costs about eleven requests per file: the kernel looks the name up, creates the file, asks for its capabilities, writes it, sends its times, and sends owner, mode and times again as the unpacker sets them. A layer of 5,600 entries is 60,000 round trips, and no server can make the kernel send fewer.
+
+So a volume also takes a layer as one stream. The top directory has a name `<volume>.tar` for every volume. It is not listed, and it is a write-only file of the server's user. A tar written to it, uncompressed and from offset 0 in order, is applied to the volume by the server: each entry becomes the same edits a request would have made, through the same verified store. The requests are then one per megabyte of layer.
+
+The stream is read as containerd reads a layer. `.wh.<name>` removes a name from the layers below and `.wh..wh..opq` hides everything below in its directory. A directory over a directory merges and anything else replaces what was there. Missing parent directories are made. A path is walked inside the volume: a symlink in it is followed from the volume's root, and `..` cannot leave. Directory times are set last. `ustar`, pax and GNU long names are read, and extended attributes from pax records are stored.
+
+Applying a stream changes a volume without the kernel hearing of it, which breaks the rule the caches rest on. Three things restore it. A stream may start only while the kernel holds nothing in the volume but its root. Until the stream ends, every other request on the volume fails with `EBUSY`, which the kernel does not cache, so it learns nothing meanwhile. When the stream ends, the server has the kernel drop each name the stream changed in the root, and the attributes of the root and of any node a request that raced with the start got hold of.
+
+The writer opens the file with `O_DIRECT`, because cached pages reach the server in any order and a stream has one. `fsync` ends the stream: it fails unless the tar ended between entries, and the volume answers requests again either way. The kernel sends no request at `close` on this mount, so a writer that dies leaves the volume busy until it is dropped or a new stream starts at offset 0. A stream that fails leaves what it had applied.
+
+Two things differ from containerd's applier. A hard link entry adds a name and leaves the file's owner, mode and times alone. POSIX ACL attributes are skipped, as a mount refuses to store them.
+
+The gain is in [performance.md](performance.md#containers).
+
 ## Set-id files
 
 A set-uid file lends its owner's identity to whoever runs it. That is the owner's statement about those bytes, so it must not outlive a change to them that the owner did not make.

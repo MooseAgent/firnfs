@@ -1,7 +1,10 @@
-use crate::attr::{attr, errno, file_type, nanos, now, top_attr, PERM_MASK, SPECIAL, TOP_INO};
+use crate::attr::{
+    attr, errno, file_type, intake_attr, nanos, now, top_attr, PERM_MASK, SPECIAL, TOP_INO,
+};
 use crate::control;
 use crate::engine::{link, Engine, State};
 use crate::handles::Key;
+use crate::intake::Intake;
 use crate::tally::{Tally, CHECKPOINTS};
 use firn_core::model::{Edit, Error, Ino, Meta, Vol, BLOCK, NAME_MAX, ROOT, XATTR_MAX};
 use firn_core::store::StoreError;
@@ -14,9 +17,10 @@ use firn_fuse::abi::{
     WRITE_KILL_SUIDGID,
 };
 use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -37,6 +41,10 @@ pub struct Mount {
     /// last fork or drop: the top directory's mtime
     listed: AtomicU64,
     tally: Tally,
+    /// volumes taking a tar stream: the kernel may learn nothing of them
+    intakes: Mutex<HashMap<Vol, Arc<Mutex<Intake>>>>,
+    /// `intakes.len()`, read without the lock
+    taking: AtomicUsize,
 }
 
 /// kernel's limit
@@ -62,6 +70,11 @@ fn checked(name: &[u8]) -> Result<&[u8], Errno> {
     Ok(name)
 }
 
+/// `<volume>.tar` in the top directory, never listed
+fn intake_named(name: &[u8]) -> Option<Vol> {
+    vol_named(name.strip_suffix(b".tar")?)
+}
+
 fn vol_named(name: &[u8]) -> Option<Vol> {
     let text = std::str::from_utf8(name).ok()?;
     let vol: Vol = text.parse().ok()?;
@@ -82,7 +95,7 @@ fn stamps_only(set: &SetattrIn) -> bool {
 
 fn within(key: Key) -> Result<(Vol, Ino), Errno> {
     match key {
-        Key::Top => Err(libc::EPERM),
+        Key::Top | Key::Intake { .. } => Err(libc::EPERM),
         Key::Node { vol, ino } => Ok((vol, ino)),
     }
 }
@@ -95,12 +108,15 @@ impl Mount {
             kernel: OnceLock::new(),
             listed: AtomicU64::new(now()),
             tally: Tally::default(),
+            intakes: Mutex::default(),
+            taking: AtomicUsize::new(0),
         }
     }
 
     fn attr_of(&self, state: &State, key: Key) -> Result<Attr, Errno> {
         match key {
             Key::Top => Ok(top_attr(self.listed.load(Ordering::Relaxed))),
+            Key::Intake { vol } => Ok(intake_attr(vol)),
             Key::Node { vol, ino } => Ok(attr(ino, state.node(vol, ino).ok_or(libc::ESTALE)?)),
         }
     }
@@ -120,8 +136,95 @@ impl Mount {
         self.forget_dir(ROOT_ID);
     }
 
+    fn intakes(&self) -> MutexGuard<'_, HashMap<Vol, Arc<Mutex<Intake>>>> {
+        (self.intakes.lock()).unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn taking(&self, vol: Vol) -> bool {
+        self.taking.load(Ordering::Relaxed) != 0 && self.intakes().contains_key(&vol)
+    }
+
+    /// EBUSY: a stream is changing the volume behind the kernel
     fn key(&self, id: u64) -> Result<Key, Errno> {
-        self.engine.handles().key(id).ok_or(libc::ESTALE)
+        let key = self.engine.handles().key(id).ok_or(libc::ESTALE)?;
+        match key {
+            Key::Node { vol, .. } if self.taking(vol) => Err(libc::EBUSY),
+            key => Ok(key),
+        }
+    }
+
+    /// offset 0 starts a stream, over an abandoned one too
+    fn take(&self, vol: Vol, args: &ReadIn, data: &[u8]) -> Result<(), Errno> {
+        // cached pages arrive in any order
+        if args.io_flags & WRITE_CACHE != 0 {
+            return Err(libc::EINVAL);
+        }
+        let intake = match args.offset {
+            0 => self.begin(vol)?,
+            _ => (self.intakes().get(&vol).cloned()).ok_or(libc::EINVAL)?,
+        };
+        let mut intake = intake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        intake.take(&self.engine, args.offset, data)
+    }
+
+    fn begin(&self, vol: Vol) -> Result<Arc<Mutex<Intake>>, Errno> {
+        if (self.engine.view().volume(vol)).ok_or(libc::ENOENT)?.sealed {
+            return Err(libc::EROFS);
+        }
+        // no lock held: its writer may be waiting for one
+        let abandoned = self.intakes().get(&vol).cloned();
+        let top = abandoned
+            .map(|old| (old.lock().unwrap_or_else(|poisoned| poisoned.into_inner())).abandon());
+        let mut intakes = self.intakes();
+        // a held node may cache what the stream is about to change
+        let held = (self.engine.handles().within(vol)).any(|(_, ino)| ino != ROOT);
+        if top.is_none() && held {
+            return Err(libc::EBUSY);
+        }
+        let fresh = Arc::new(Mutex::new(Intake::new(vol, top.unwrap_or_default())));
+        intakes.insert(vol, fresh.clone());
+        self.taking.store(intakes.len(), Ordering::Relaxed);
+        Ok(fresh)
+    }
+
+    fn end(&self, vol: Vol) {
+        let mut intakes = self.intakes();
+        intakes.remove(&vol);
+        self.taking.store(intakes.len(), Ordering::Relaxed);
+    }
+
+    /// stream's fsync: it ended whole, and the kernel may look again
+    fn finish(&self, vol: Vol) -> Result<(), Errno> {
+        let Some(intake) = self.intakes().get(&vol).cloned() else {
+            return Ok(());
+        };
+        let (done, top) = (intake.lock())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .finish(&self.engine);
+        let held: Vec<(u64, bool)> = {
+            let state = self.engine.view();
+            let dir =
+                |ino| (state.node(vol, ino)).is_none_or(|node| file_type(node) == libc::S_IFDIR);
+            let handles = self.engine.handles();
+            handles
+                .within(vol)
+                .map(|(id, ino)| (id, dir(ino)))
+                .collect()
+        };
+        self.end(vol);
+        let root = self.engine.handles().id(Key::Node { vol, ino: ROOT });
+        for name in root.iter().flat_map(|_| &top) {
+            self.forget_name(root.unwrap_or(ROOT_ID), name);
+        }
+        for (id, dir) in held {
+            match dir {
+                true => self.forget_dir(id),
+                false => self.forget(Stale::Attr { id }),
+            }
+        }
+        done
     }
 
     /// holds one more lookup on `key`
@@ -140,11 +243,21 @@ impl Mount {
         let (vol, dir) = match self.key(header.nodeid)? {
             Key::Top => {
                 let state = self.engine.view();
+                if let Some(vol) = intake_named(name).filter(|vol| state.volume(*vol).is_some()) {
+                    let key = Key::Intake { vol };
+                    // not cached: gone with its volume
+                    return Ok(EntryOut {
+                        nodeid: self.engine.handles().remember(key),
+                        attr: intake_attr(vol),
+                        ..Default::default()
+                    });
+                }
                 let vol = vol_named(name).ok_or(libc::ENOENT)?;
                 let key = self.engine.key(&state, vol, ROOT).ok_or(libc::ENOENT)?;
                 return self.entry(&state, key, TTL);
             }
             Key::Node { vol, ino } => (vol, ino),
+            Key::Intake { .. } => return Err(libc::ENOTDIR),
         };
         let name = checked(name)?;
         let state = self.engine.view();
@@ -392,6 +505,13 @@ impl Mount {
         let key = self.key(header.nodeid)?;
         let has = |bit| set.valid & bit != 0;
         let mut state = self.engine.lock();
+        // kernel's times and truncation mean nothing to a stream
+        if matches!(key, Key::Intake { .. }) {
+            return Ok(AttrOut {
+                attr: self.attr_of(&state, key)?,
+                ..Default::default()
+            });
+        }
         if self.echoed(&state, header.nodeid, key, set) {
             return self.attr_out(&state, key);
         }
@@ -515,6 +635,7 @@ impl Mount {
         let dir = libc::S_IFDIR >> 12;
         let unnamed = plus.then(EntryOut::default);
         let (own, parent) = match key {
+            Key::Intake { .. } => return Err(libc::ENOTDIR),
             Key::Top => (TOP_INO, TOP_INO),
             Key::Node { vol, ino } => {
                 let node = state.node(vol, ino).ok_or(libc::ENOENT)?;
@@ -539,6 +660,7 @@ impl Mount {
                     .filter(move |(vol, _)| *vol >= from)
                     .map(move |(vol, _)| (vol, vol, ROOT, dir, vol.to_string().into_bytes())),
             ),
+            Key::Intake { .. } => return Err(libc::ENOTDIR),
             Key::Node { vol, ino } => {
                 let Some(Body::Dir(names)) = state.node(vol, ino).map(|node| &node.body) else {
                     return Err(libc::ENOTDIR);
@@ -629,6 +751,9 @@ impl Mount {
                 vec![vol()?, made]
             }
             control::SEAL => {
+                if self.taking(vol()?) {
+                    return Err(libc::EBUSY);
+                }
                 self.engine.lock().seal(vol()?).map_err(errno)?;
                 vec![]
             }
@@ -640,6 +765,7 @@ impl Mount {
                     ino: ROOT,
                 };
                 dropped = self.engine.handles().id(root);
+                self.end(vol()?);
                 vec![]
             }
             control::USAGE => {
@@ -743,6 +869,9 @@ impl Serve for Mount {
             Op::Link { target, name } => out.put(&self.link(header, target, name)?),
             // ENOSYS: kernel stops sending open and release
             Op::Open(_) if !self.engine.shared() => Err(libc::ENOSYS),
+            Op::Open(_) if matches!(self.key(id)?, Key::Intake { .. }) => {
+                out.put(&OpenOut::default())
+            }
             Op::Open(args) => {
                 let reads = args.flags as i32 & libc::O_ACCMODE == libc::O_RDONLY;
                 if !reads || args.flags as i32 & libc::O_TRUNC != 0 {
@@ -761,7 +890,16 @@ impl Serve for Mount {
                 out.bytes(&data.map_err(errno)?)
             }
             Op::Write { args, data } => {
-                let (vol, ino) = within(self.key(id)?)?;
+                let (vol, ino) = match self.key(id)? {
+                    Key::Intake { vol } => {
+                        self.take(vol, &args, data)?;
+                        return out.put(&WriteOut {
+                            size: data.len() as u32,
+                            padding: 0,
+                        });
+                    }
+                    key => within(key)?,
+                };
                 let mut state = self.engine.lock();
                 let fsetid = args.io_flags & WRITE_KILL_SUIDGID == 0;
                 // from the page cache: kernel stamped, sends the stamp itself
@@ -791,7 +929,13 @@ impl Serve for Mount {
                     .flatten();
                 sized(out, size, &names.copied().collect::<Vec<u8>>())
             }
-            Op::Fsync | Op::Fsyncdir => self.engine.fsync().map_err(errno),
+            Op::Fsync | Op::Fsyncdir => {
+                let key = self.engine.handles().key(id);
+                if let Some(Key::Intake { vol }) = key {
+                    self.finish(vol)?;
+                }
+                self.engine.fsync().map_err(errno)
+            }
             Op::Fallocate(range) => self.fallocate(header, &range),
             // ENOSYS: kernel stops asking, checks listings by mtime
             Op::Opendir | Op::Releasedir(_) => Err(libc::ENOSYS),

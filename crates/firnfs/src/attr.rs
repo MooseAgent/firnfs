@@ -1,4 +1,4 @@
-use firn_core::model::{Error, Ino, Meta, BLOCK};
+use firn_core::model::{Error, Ino, Meta, Vol, BLOCK};
 use firn_core::store::StoreError;
 use firn_core::tree::{Body, Node};
 use firn_fuse::abi::Attr;
@@ -54,6 +54,15 @@ pub fn top_attr(mtime: u64) -> Attr {
         mtimensec: split(mtime).1,
         blksize: BLOCK as u32,
         ..Default::default()
+    }
+}
+
+/// write-only, the server's user's: what a control request asks of its caller
+pub fn intake_attr(vol: Vol) -> Attr {
+    Attr {
+        ino: TOP_INO + 1 + vol,
+        mode: libc::S_IFREG | 0o200,
+        ..top_attr(0)
     }
 }
 

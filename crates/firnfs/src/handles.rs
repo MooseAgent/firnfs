@@ -13,6 +13,10 @@ pub enum Key {
         vol: Vol,
         ino: Ino,
     },
+    /// file a tar stream for the volume is written to
+    Intake {
+        vol: Vol,
+    },
 }
 
 /// change reached a file through a non-owning name
@@ -52,6 +56,14 @@ impl Handles {
 
     pub fn holds(&self, key: Key) -> bool {
         self.ids.contains_key(&key)
+    }
+
+    /// ids of the volume's own nodes the kernel holds
+    pub fn within(&self, vol: Vol) -> impl Iterator<Item = (u64, Ino)> + '_ {
+        (self.ids.iter()).filter_map(move |(key, id)| match key {
+            Key::Node { vol: held, ino } if *held == vol => Some((*id, *ino)),
+            _ => None,
+        })
     }
 
     pub fn id(&self, key: Key) -> Option<u64> {

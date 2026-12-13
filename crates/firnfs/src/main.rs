@@ -3,8 +3,10 @@ mod control;
 mod engine;
 mod fuse;
 mod handles;
+mod intake;
 mod probe;
 mod tally;
+mod tar;
 
 use engine::{Durability, Engine, Tuning};
 use firn_core::disk::FileDisk;
@@ -21,6 +23,7 @@ usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
        firnfs fork <mountpoint> <volume> [<new volume>]
        firnfs seal <mountpoint> <volume>
        firnfs drop <mountpoint> <volume>
+       firnfs apply <mountpoint> <volume> < layer.tar
        firnfs usage <mountpoint> <volume>
        firnfs stats <mountpoint>
        firnfs probe <image>
@@ -35,6 +38,9 @@ fork   makes a new volume that starts as a copy of <volume>, which
        for a number, which must be free and above <volume>
 seal   makes <volume> read-only for good
 drop   removes <volume>; its forks have to go first
+apply  unpacks a tar from standard input into <volume> as an image
+       layer, whiteouts included, without a request per file; the
+       volume answers nothing else until the stream ends
 usage  prints how many files and directories <volume> made or changed
        since it was forked, and the bytes it wrote for them
 stats  prints how many requests of each kind the mount has served and
@@ -84,6 +90,13 @@ fn main() -> ExitCode {
         ["drop", mountpoint, vol] => {
             volume(vol).and_then(|vol| Ok(control::drop(Path::new(mountpoint), vol)?))
         }
+        ["apply", mountpoint, vol] => volume(vol).and_then(|vol| {
+            Ok(control::apply(
+                Path::new(mountpoint),
+                vol,
+                std::io::stdin().lock(),
+            )?)
+        }),
         ["usage", mountpoint, vol] => volume(vol).and_then(|vol| {
             let (nodes, bytes) = control::usage(Path::new(mountpoint), vol)?;
             println!("{nodes} {bytes}");

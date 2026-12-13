@@ -93,13 +93,13 @@ Most of the distance to ext4 on small files is requests the protocol sends and f
 
 Each follows from [the hardware assumed](design.md#hardware-assumed):
 
-1. Data writes outside the lock. A write leases free blocks under the lock, fills them without it, and records the operation under it.
+1. Data writes outside the lock. A write leases free blocks under the lock, fills them without it, and records the operation under it. The record has to know that the blocks hold what was written, across calls, which is the same obstacle as step 1 under Trust and comes after it.
 2. Direct, asynchronous device I/O on a raw block device: data in chunks of 128 KiB, the log padded to 4 KiB, and a commit submitted as one wave.
 3. Allocation per core, placement hints that keep the log and data apart on the device, and discard of freed blocks.
 
 ### Without io_uring
 
-The kernel has io_uring for FUSE off by default, and over `/dev/fuse` an empty create takes about 100 µs here where io_uring takes 16: the kernel hands a request to whichever server thread has waited longest, on whatever core that is. Nothing the server controls was found to change this. The mount should say so when it falls back.
+The kernel has io_uring for FUSE off by default, and over `/dev/fuse` an empty create takes about 100 µs here where io_uring takes 16: the kernel hands a request to whichever server thread has waited longest, on whatever core that is. Nothing the server controls was found to change this. The mount says so when it falls back.
 
 ## Housekeeping
 

@@ -257,8 +257,12 @@ pub fn serve<S: Serve>(dev: OwnedFd, server: Arc<S>, options: Options) -> io::Re
     if first.opcode != INIT {
         return Err(io::Error::other("the kernel did not start with INIT"));
     }
-    let carries = init(dev, &first, body, options)?
-        .then(|| uring::spawn(dev, &server, options.require_io_uring));
+    let offered = init(dev, &first, body, options)?;
+    let carries = offered.then(|| uring::spawn(dev, &server, options.require_io_uring));
+    if !offered {
+        eprintln!("firnfs: no io_uring for FUSE here: small files will be several times slower");
+        eprintln!("firnfs: Linux 6.14 or later, as root: echo Y > /sys/module/fuse/parameters/enable_uring");
+    }
     let rest = Leftovers {
         carries,
         turn: Mutex::default(),

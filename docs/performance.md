@@ -278,7 +278,9 @@ BLAKE3 on one core here runs at about 1 GiB/s on inputs under 1 KiB, 4.6 on 4 Ki
 
 ### Copies and the lock
 
-A sequential write costs about 1.2 seconds of CPU per GiB in copies, against 0.25 for a plain file, and the device takes the same gigabyte in 0.24 seconds. So the copies, not the device or the commit, are what is left there.
+The kernel lets a FUSE mount hold dirty pages for 1% of memory and makes writers wait beyond that. Mounted by root, firnfs lifts the cap for its mount (`max_ratio` of its backing device in `/sys/class/bdi`). Writing 1 GiB in 1 MiB pieces and syncing went from 720 to 830 MiB/s to between 1,190 and 1,540 over four runs; ext4 on a loop-mounted image beside it did 1,160. The sequential-write rows above were measured before this.
+
+A sequential write costs about 1.2 seconds of CPU per GiB in copies, against 0.25 for a plain file, and the device takes the same gigabyte in 0.24 seconds. The server's part is 0.24 to 0.29 s per GiB, a copy into the image file's page cache. So the copies, not the device or the commit, are what is left there. A read of 1 GiB that is not cached runs at 1,570 to 2,020 MiB/s, of which the server spends 0.22 s.
 
 Requests that only read share the lock. Two parallel cold reads of 768 MiB files ran at 920 to 970 MiB/s in total, against 670 to 690 MiB/s when every request took the lock alone.
 

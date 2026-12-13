@@ -48,7 +48,7 @@ $ firnfs drop /mnt/firn 2
 
 These are ioctls on the mount point, open to whoever mounted the filesystem and to root, and durable when they return. A rename from one volume to another fails with `EXDEV`.
 
-Mounted by root, the filesystem serves other users and allows setuid files, as a container's root needs. Mounted by anyone else it is `nosuid,nodev` and private to that user.
+Mounted by root, the filesystem serves other users and allows setuid files, as a container's root needs, and lifts the kernel's 1% cap on dirty pages for the mount. Mounted by anyone else it is `nosuid,nodev` and private to that user.
 
 ## containerd
 

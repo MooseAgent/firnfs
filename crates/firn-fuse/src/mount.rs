@@ -1,5 +1,6 @@
 //! `fusermount3` mounts, hands back `/dev/fuse`
 
+use std::fs;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -43,6 +44,8 @@ fn receive_fd(socket: &UnixStream) -> io::Result<OwnedFd> {
 
 /// `options`: for `fusermount3 -o`
 pub fn mount(mountpoint: &Path, options: &str) -> io::Result<OwnedFd> {
+    // before the mount: after it a look at the path is a request
+    let at = mountpoint.canonicalize()?;
     let (ours, theirs) = UnixStream::pair()?;
     let theirs_fd = theirs.as_raw_fd();
     let mut helper = Command::new("fusermount3");
@@ -65,5 +68,22 @@ pub fn mount(mountpoint: &Path, options: &str) -> io::Result<OwnedFd> {
     if !helper.wait()?.success() {
         return Err(io::Error::other("fusermount3 failed"));
     }
+    unthrottle(&at);
     dev
+}
+
+/// kernel caps a FUSE mount's dirty pages at 1% of memory
+fn unthrottle(at: &Path) {
+    let Ok(mounts) = fs::read_to_string("/proc/self/mountinfo") else {
+        return;
+    };
+    // fields: id, parent, major:minor, root, mount point
+    let device = (mounts.lines().rev())
+        .map(|line| line.split(' ').collect::<Vec<_>>())
+        .find(|fields| fields.get(4).is_some_and(|point| Path::new(point) == at))
+        .and_then(|fields| fields.get(2).map(|device| device.to_string()));
+    if let Some(device) = device {
+        // not root: the cap stays
+        let _ = fs::write(format!("/sys/class/bdi/{device}/max_ratio"), "100");
+    }
 }

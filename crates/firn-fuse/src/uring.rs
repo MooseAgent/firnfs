@@ -252,11 +252,23 @@ fn pin(cpu: usize) {
     }
 }
 
+/// nice value of a queue thread
+const WEIGHT: libc::c_int = -10;
+
+/// heavier than callers: they stay queued here, wake in place
+fn outweigh() {
+    // SAFETY: plain call. refused without CAP_SYS_NICE: weight stays
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, WEIGHT);
+    }
+}
+
 /// returns when connection is gone: count, and error if any
 fn work<S: Serve>(dev: RawFd, qid: u16, server: &S) -> (u64, io::Result<()>) {
     let mut served = 0;
     let mut run = || -> io::Result<()> {
         pin(qid as usize);
+        outweigh();
         let mut ring = Ring::open(2 * DEPTH as u32)?;
         let mut entries: Vec<Entry> = (0..DEPTH).map(|_| Entry::new()).collect();
         let mut aside = Box::new([0u8; ASIDE]);

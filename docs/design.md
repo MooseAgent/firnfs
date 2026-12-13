@@ -145,6 +145,10 @@ Extent maps for passthrough (FUSE 7.47) would share at block granularity with an
 
 Every request is a round trip to user space, so firnfs lets the kernel answer what it can, and corrects it only where it would otherwise be wrong.
 
+### Where a caller wakes
+
+Over io_uring each core has a queue and a server thread pinned to it, so a request is answered on the core it came from. The thread runs at nice -10 where the server may ask for that. The reason is the scheduler: a caller that is behind its fair share when it goes to sleep can be woken on another, idle core, which costs an interrupt between cores per request, and behind a heavier thread it is not. [performance.md](performance.md#the-round-trip) has the measurement.
+
 ### Names and attributes
 
 Inside a volume the kernel is the only writer, so a name or an attribute it holds stays true, and it may keep them for an hour. Two things change behind it: a fork or a drop changes the top directory, and a file's first change in a fork changes which inode its names lead to. For those the server tells the kernel what to drop.

@@ -15,7 +15,7 @@ It is level with ext4 and overlayfs at starting containers, at reading and writi
 
 It is level with ext4 at builds, at a database on a plain mount, and at cached reads and status checks over io_uring. See [Work people pay for](#work-people-pay-for).
 
-It is behind at trees of small files, because each request is a round trip to user space. Unpacking, copying or removing one is three to four times slower than ext4 over io_uring and about seven times on `/dev/fuse`, and unpacking an image takes 1.7 to 2.5 times as long as on overlayfs. In a container PostgreSQL commits 55% to 75% as many transactions as on overlayfs. This is not yet competitive with a mature in-kernel filesystem for work made of small files.
+It is behind at trees of small files, because each request is a round trip to user space. One small-file operation over io_uring takes three to six times as long as on ext4: see [Small files](#small-files). The rows further down for unpacking, copying and removing trees, for containers and for PostgreSQL were measured before the change described there and have not been run again; they had those at three to four times ext4's time over io_uring and about seven on `/dev/fuse`, an image unpack at 1.7 to 2.5 times overlayfs, and PostgreSQL in a container at 55% to 75% of overlayfs. None of these is a limit of the design. [Where the time goes](#where-the-time-goes) says what each one is made of and what would remove it.
 
 ## Work people pay for
 
@@ -150,9 +150,26 @@ Three to five runs before the writeback cache was always on had read transaction
 
 firnfs is ahead where a container first writes to a large file of its image, and level at starting containers. It is behind at everything that is many small requests.
 
+## Small files
+
+One operation at a time on 20,000 files of 4 KiB in one directory, over io_uring, with ext4 on a loop-mounted image beside it. `bench/small.sh`, two runs.
+
+| Operation | firnfs | ext4 | Requests it sends |
+| --- | --- | --- | --- |
+| Create, write 4 KiB, close | 31 to 32 µs | 9 µs | lookup, create, attributes of the directory, capability attribute, write, times, release |
+| Create empty, close | 16 to 18 µs | 4 to 5 µs | lookup, create, attributes of the directory, release |
+| The same, then owner, mode and times | 46 to 49 µs | 8 µs | the first row, and three more for times, one for the capability attribute |
+| `stat`, attributes not cached | 4 µs | 1 µs | attributes |
+| Open, read, close, cached | 7 µs | 2 µs | open, release |
+| Owner, mode and times by path | 17 µs | 3 µs | three for the changes, one capability attribute |
+| Open, append 512 bytes, close | 21 µs | 4 µs | open, capability attribute, write, times, release |
+| Unlink | 29 to 34 µs | 4 to 6 µs | attributes of the directory, unlink, times, forget |
+
+Before the queue threads were given more weight than their callers, the same script had the first row at 63 to 87 µs, the third at 97 to 113, the owner row at 47 to 54, the append at 47 to 51 and the empty create at 36. The rows that send one or two requests did not change. [The round trip](#the-round-trip) has the reason.
+
 ## Against ext4
 
-File operations through the mount, two or more runs each.
+File operations through the mount, two or more runs each, by a script that is not in the repository. The create, open-and-read and unlink rows predate [Small files](#small-files), which measures the same work and is current.
 
 | Workload | Shared (default) | `--unshared` | ext4 |
 | --- | --- | --- | --- |
@@ -213,7 +230,22 @@ The limit is the number of requests an operation takes and the cost of each. The
 
 ### The round trip
 
-Over `/dev/fuse` a round trip costs about 28 microseconds on this VM when the server wakes on another core, and about 3 on the same core. Over io_uring the server always answers on the caller's core, which roughly halves the metadata-heavy container rows. The kernel offers io_uring only when `/sys/module/fuse/parameters/enable_uring` is set. The cross-core cost is probably higher in a VM than on bare metal, so expect a smaller gain there.
+Over io_uring a round trip costs 3 to 4 microseconds when caller and server stay on one core: a `stat` that sends one request takes 4. Over `/dev/fuse` the server usually wakes on another core, and a round trip costs about 28 on this VM. The kernel offers io_uring only when `/sys/module/fuse/parameters/enable_uring` is set.
+
+Staying on one core is not automatic. A kernel trace of the create row (`fuse` and `sched` events) showed the caller moving to the other core 1,776 times in 2,000 creates. Each move cost the server about 9 microseconds to send the interrupt and the caller about 13 to start running, on a VM where an interrupt between cores is a trip through the hypervisor. The scheduler takes a task that goes to sleep off its core's queue at once if the task is behind its fair share there, and may then wake it on any idle core. A task that is ahead stays queued for a while and is woken in place. The caller of a short request is behind whenever the server thread it just woke has run more than it has. So the queue threads now ask for ten times a normal task's weight (nice -10): with that the caller moved 38 times in 2,000 creates, and rows that send several requests took a third to a half of the time they took before. Pinning the benchmark to one core gives the same numbers, which is the check that nothing else changed. The server needs `CAP_SYS_NICE` for this and goes without it otherwise.
+
+This is our reading of the scheduler from its behaviour and its source in general, not from a trace of its decisions. The trace shows the moves and what they cost; it does not show why the scheduler chose them. On bare metal the interrupt is cheaper and an idle core in a deep sleep state takes longer to wake, so the size of the gain there is not known.
+
+### What an operation is made of
+
+With the caller on one core, a request costs 3 to 4 microseconds to cross and the server 0.5 to 5 to answer. The create row is six requests the caller waits for and 9 microseconds of server time, which is its 31. So the way down is fewer requests, and the count is the kernel's, not ours. From the kernel's source (6.18, `fs/fuse`):
+
+- The attributes of the directory, after every create, unlink and rename in it. The kernel checks permissions itself, drops everything it knows about a directory when the directory changes (`fuse_dir_changed`), and asks again before the next check. Owner and mode did not change; a kernel that dropped only times and size would not ask.
+- The capability attribute, before the first write after any reply that carried attributes. The kernel forgets that a file has none whenever attributes arrive (`fuse_change_attributes_common` clears `S_NOSEC`).
+- The times, in a request of their own, at the close of a written file, after an unlink, and before a change of owner, mode or times. The kernel keeps the times of a regular file under the writeback cache and sends them when it must.
+- A lookup before every create, and an open and a release around every read under page sharing.
+
+None of these can be turned off from the server. A kernel without the first three would send three requests for the create row and one for the unlink row, where it sends six and three. That is where the factor of three to six against ext4 comes from, and it is a property of the protocol today, not of user space as such: [roadmap.md](roadmap.md#performance) lists the changes.
 
 ### Requests per operation
 
@@ -253,6 +285,7 @@ Closing the gap needs fewer requests per operation, direct I/O to the device so 
 | Numbers | How |
 | --- | --- |
 | Work people pay for | `sudo bench/cases.sh target/release/firnfs`, with io_uring on or off |
+| Small files | `sudo bench/small.sh target/release/firnfs` |
 | The store alone | `cargo run --release --example bench -- <scratch image path>` |
 | Containers | `-test.run Workloads` in `snapshotter/`, see [usage.md](usage.md#containerd) |
 | Requests per operation | `firnfs stats <mountpoint>` |

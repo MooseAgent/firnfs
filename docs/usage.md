@@ -116,7 +116,7 @@ One thing follows for volumes. A volume is sealed as the server has it, and a wr
 
 ### io_uring
 
-Requests travel over `/dev/fuse` by default. On Linux 6.14 or later the kernel can deliver them over io_uring, one queue per CPU, and firnfs then answers each request on the core its caller runs on. The kernel has this off by default. To turn it on, as root, before mounting:
+Requests travel over `/dev/fuse` by default. On Linux 6.14 or later the kernel can deliver them over io_uring, one queue per CPU, and firnfs then answers each request on the core its caller runs on. Its queue threads run at nice -10 when the server has `CAP_SYS_NICE`, as root does; without it small-file work takes two to three times as long on an idle machine, see [performance.md](performance.md#the-round-trip). The kernel has io_uring for FUSE off by default. To turn it on, as root, before mounting:
 
 ```
 echo Y > /sys/module/fuse/parameters/enable_uring

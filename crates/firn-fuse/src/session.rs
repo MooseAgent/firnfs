@@ -144,6 +144,7 @@ fn init(dev: RawFd, header: &InHeader, body: &[u8], options: Options) -> io::Res
         | DO_READDIRPLUS
         | READDIRPLUS_AUTO
         | WRITEBACK_CACHE
+        | PARALLEL_DIROPS
         | MAX_PAGES
         | CACHE_SYMLINKS
         | HANDLE_KILLPRIV_V2

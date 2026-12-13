@@ -119,6 +119,7 @@ pub const AUTO_INVAL_DATA: u64 = 1 << 12;
 pub const DO_READDIRPLUS: u64 = 1 << 13;
 pub const READDIRPLUS_AUTO: u64 = 1 << 14;
 pub const WRITEBACK_CACHE: u64 = 1 << 16;
+pub const PARALLEL_DIROPS: u64 = 1 << 18;
 pub const MAX_PAGES: u64 = 1 << 22;
 pub const CACHE_SYMLINKS: u64 = 1 << 23;
 pub const HANDLE_KILLPRIV_V2: u64 = 1 << 28;

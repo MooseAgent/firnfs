@@ -1,6 +1,4 @@
-//! any-offset write on aligned ones, and who may change a set-id file.
-//! a write checks, then stages its data in free blocks, then publishes
-//! one record: an error leaves nothing visible
+//! any-offset write over aligned ones. set-id privilege
 
 use super::error::StoreError;
 #[cfg(verus_keep_ghost)]
@@ -30,7 +28,7 @@ spec fn spliced_in(before: Space, vol: Vol, ino: Ino, start: nat, part: Seq<u8>,
     )
 }
 
-/// runs hold `data` end to end. each starts on a block edge
+/// runs hold `data` end to end, block-aligned starts
 spec fn staged(runs: Seq<Extent>, starts: Seq<int>, data: Seq<u8>, body: Seq<u8>) -> bool {
     &&& starts.len() == runs.len() + 1
     &&& starts[0] == 0
@@ -305,7 +303,7 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// tightest contract. all of the write or none: error changes nothing
+    /// tightest contract. error changes nothing
     pub fn pwrite(&mut self, vol: Vol, ino: Ino, off: u64, data: &[u8], time: u64, fsetid: bool) -> (done: Result<
         (),
         StoreError,

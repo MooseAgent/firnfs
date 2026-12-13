@@ -1,6 +1,4 @@
-//! FUSE protocol, direct to kernel. trusted, unverified.
-//! `/dev/fuse`: several reader threads.
-//! io_uring when offered: one pinned thread per CPU, no cross-core wakeup
+//! FUSE protocol, direct to kernel. trusted, unverified
 
 pub mod abi;
 mod mount;

@@ -668,6 +668,51 @@ fn a_failed_operation_changes_nothing() {
 }
 
 /// multi-chunk file overwritten, cut, grown across checkpoints
+/// node maps of unequal height, compared by unverified code
+#[test]
+fn a_fork_with_far_larger_inodes_checkpoints() {
+    let mut rng = Rng(5);
+    let disk = SimDisk::new(1 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let meta = Meta {
+        mode: 0o100644,
+        rdev: 0,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+        ctime: 0,
+    };
+    let create = |store: &mut Store<SimDisk>, vol, ino: u64| {
+        let at = Link {
+            dir: ROOT,
+            name: ino.to_string().into_bytes(),
+        };
+        let edit = Edit::Create {
+            at,
+            ino,
+            dir: false,
+            meta,
+        };
+        store.mutate(&Op::Edit { vol, edit }).unwrap();
+    };
+    let fork = |store: &mut Store<SimDisk>, from, to| store.mutate(&Op::Fork { from, to }).unwrap();
+    fork(&mut store, SCRATCH, 1);
+    create(&mut store, 1, 2);
+    store.mutate(&Op::Seal { vol: 1 }).unwrap();
+    fork(&mut store, 1, 2);
+    fork(&mut store, 1, 3);
+    for ino in [63, 64, 4096, 1 << 40, u64::MAX] {
+        create(&mut store, 2, ino);
+    }
+    create(&mut store, 3, 70);
+    store.commit().unwrap();
+    let before = dump(&store);
+    store.checkpoint().unwrap();
+    assert_eq!(dump(&store), before);
+    let recovered = Store::recover(disk.crash(&mut rng)).unwrap();
+    assert_eq!(dump(&recovered), before);
+}
+
 /// planner is not verified: a plan it gets wrong fails the checkpoint
 #[test]
 fn a_write_into_scattered_blocks_is_one_record() {

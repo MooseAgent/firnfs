@@ -32,8 +32,7 @@ pub struct Head {
     pub size: u64,
     /// features a reader must know. none yet
     pub flags: u64,
-    /// log length the last checkpoint left. only says when the next
-    /// one pays: any value is safe
+    /// log length after last checkpoint. hint: any value safe
     pub base: u64,
     /// of committed log
     pub log: Digest,

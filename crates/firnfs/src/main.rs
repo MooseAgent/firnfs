@@ -180,8 +180,7 @@ fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failur
     }
     let engine = Engine::open(FileDisk::open(image)?, durability, shared, tuning)
         .map_err(|e| format!("recover: {e:?}"))?;
-    // root mount: other users, devices, setuid, for container roots.
-    // SAFETY: cannot fail
+    // root mount serves container roots. SAFETY: cannot fail
     let privileged = unsafe { libc::geteuid() } == 0;
     let rights = if privileged {
         ",allow_other,suid,dev"

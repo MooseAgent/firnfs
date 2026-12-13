@@ -1,6 +1,4 @@
-// containerd snapshotter: a snapshot is a firnfs volume.
-// Prepare forks, Commit seals, Remove drops.
-// runtime gets a bind mount of the volume's directory
+// containerd snapshotter: a snapshot is a firnfs volume
 package main
 
 import (
@@ -38,8 +36,7 @@ func newSnapshotter(root, mountpoint string) (snapshots.Snapshotter, error) {
 	return &snapshotter{vols: volumes{mountpoint}, ms: ms}, nil
 }
 
-// ids rise from one, child above parent, as fork needs.
-// volume 1 is mkfs's
+// ids rise: fork needs child above parent. 1 is mkfs's
 func volume(id string) (uint64, error) {
 	n, err := strconv.ParseUint(id, 10, 64)
 	if err != nil {

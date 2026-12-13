@@ -32,10 +32,7 @@ use vstd::set_lib::{range_set_properties, set_int_range};
 verus! {
 
 impl<D: Disk> Store<D> {
-    /// batch data must be whole if its head is.
-    /// hashed data: digest vouches, batch takes all pending.
-    /// else batch takes only already-durable ops, rest ride this flush.
-    /// None: flush in progress or nothing pending
+    /// head never names unflushed data unless its digest vouches
     pub fn seal_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (ticket: Result<
         Option<Ticket>,
         StoreError,

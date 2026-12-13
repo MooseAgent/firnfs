@@ -53,8 +53,7 @@ pub open spec fn fit(ops: Seq<SpecStoredOp>, size: nat) -> bool {
     forall|i: int, r: int| 0 <= i < ops.len() && 0 <= r < runs(ops[i]).len() ==> (#[trigger] runs(ops[i])[r]).within(size)
 }
 
-/// log and batch data must hash to head's digests.
-/// log before batch was durable already: not rehashed
+/// digests must match. log below `safe` not rehashed: durable
 pub open spec fn accepted(h: Head, body: Seq<u8>) -> Option<Seq<SpecOp>> {
     if h.size == body.len() && h.flags == 0 && h.half <= 1 && h.safe <= h.len <= Layout::of(body.len()).room
         && blake3(log_in(body, h.half, h.len)) == h.log {

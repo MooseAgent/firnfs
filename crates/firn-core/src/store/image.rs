@@ -111,7 +111,6 @@ impl Image {
         image
     }
 
-    /// run of data blocks: a Write naming it fails only as the model says
     pub open spec fn placed(&self, at: Extent) -> bool {
         at.len > 0 && self.layout().in_data(at.addr as int) && self.layout().in_data(at.addr + at.len - 1)
     }

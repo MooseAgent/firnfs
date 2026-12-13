@@ -38,8 +38,7 @@ pub open spec fn writes(op: SpecStoredOp) -> bool {
     op matches Op::Edit { edit, .. } && edit is Write
 }
 
-/// wait without holding the store.
-/// names its store and flush: settles no other
+/// waited on without the store. settles only its own flush
 pub struct Ticket {
     pub(super) store: u64,
     pub(super) serial: u64,
@@ -89,16 +88,17 @@ pub struct Store<D: Disk> {
     pub(super) waiting: bool,
     pub(super) serial: u64,
     pub(super) id: u64,
-    /// encoded pending ops. `held`: data stable.
-    /// `wait`: data covered by flush in progress. `pend`: rest
+    /// pending ops, encoded. data already stable
     pub(super) held: Vec<u8>,
+    /// data covered by the flush in progress
     pub(super) wait: Vec<u8>,
+    /// data written, not flushed
     pub(super) pend: Vec<u8>,
-    /// `data` fed what `pend` wrote. `spare`: bytes it may still take.
-    /// digest lets a head commit them without a flush
     pub(super) hashing: bool,
+    /// bytes `data` may still take
     pub(super) spare: u64,
     pub(super) budget: u64,
+    /// of `pend`'s data: lets a head commit it unflushed
     pub(super) data: Hasher,
     /// first I/O error. device untouched after
     pub(super) failed: bool,
@@ -107,9 +107,10 @@ pub struct Store<D: Disk> {
     pub(super) base: Ghost<Seq<SpecStoredOp>>,
     #[allow(dead_code)]
     pub(super) last: Ghost<Seq<SpecStoredOp>>,
-    /// batch in flight: `mid`, data stable before head. `tip`, data vouched by digest
+    /// in flight, data stable before head
     #[allow(dead_code)]
     pub(super) mid: Ghost<Seq<SpecStoredOp>>,
+    /// in flight, data vouched by digest
     #[allow(dead_code)]
     pub(super) tip: Ghost<Seq<SpecStoredOp>>,
     /// what `held`, `wait`, `pend` encode
@@ -121,7 +122,6 @@ pub struct Store<D: Disk> {
     pub(super) pend_ops: Ghost<Seq<SpecStoredOp>>,
 }
 
-/// hash this much per batch to skip a second flush.
 /// about what one core hashes per device round trip
 pub const HASH_BUDGET: u64 = 128 * 1024;
 

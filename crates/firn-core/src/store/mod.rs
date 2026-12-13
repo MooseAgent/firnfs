@@ -1,7 +1,4 @@
-//! durability. body: two log halves, then data blocks.
-//! head names the live half and its committed length.
-//! data goes to free blocks, log records where.
-//! commit appends. checkpoint writes shorter log to other half, switches
+//! durability: log halves, data blocks, commit, checkpoint
 
 mod checkpoint;
 mod commit;

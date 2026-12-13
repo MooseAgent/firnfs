@@ -40,7 +40,7 @@ pub fn file_type(node: &Node) -> u32 {
 /// above any volume's inodes: no dir looks like its ancestor
 pub const TOP_INO: u64 = 1 << 63;
 
-/// owned by whoever runs the server. `mtime`: last fork or drop
+/// owned by the server's user. `mtime`: last fork or drop
 pub fn top_attr(mtime: u64) -> Attr {
     // SAFETY: cannot fail
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };

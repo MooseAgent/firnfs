@@ -142,7 +142,7 @@ impl<D: Disk> Store<D> {
         self.switch(Ghost(allowed))
     }
 
-    /// new log flushed in other half before any head names it
+    /// other half holds the flushed new log. no head yet
     pub(super) fn switch(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<(), StoreError>)
         requires
             old(self).inv(),

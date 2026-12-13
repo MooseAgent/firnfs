@@ -31,9 +31,7 @@ enum Stale {
 
 pub struct Mount {
     engine: Arc<Engine>,
-    /// sent from own thread: kernel may block the sender until a
-    /// request is answered. a name: its directory's lock. a file's
-    /// attributes: its eviction, which can wait for a flush
+    /// own thread: kernel may block the sender on a request
     stale: OnceLock<Mutex<Sender<Stale>>>,
     kernel: OnceLock<Kernel>,
     /// last fork or drop: the top directory's mtime
@@ -110,7 +108,7 @@ impl Mount {
         })
     }
 
-    /// volumes changed behind the kernel: its cached listing goes by this mtime
+    /// kernel's cached volume listing goes by this mtime
     fn relisted(&self) {
         self.listed.fetch_max(now(), Ordering::Relaxed);
         self.listed.fetch_add(1, Ordering::Relaxed);
@@ -168,8 +166,7 @@ impl Mount {
             }
             return self.entry(&state, key, TTL);
         }
-        // caller came back by name after ESTALE: fork known.
-        // make file the fork's own. blocks stay shared
+        // came back by name after ESTALE: make file the fork's
         drop(state);
         let mut state = self.engine.lock();
         let meta = state.node(vol, found).ok_or(libc::ENOENT)?.meta;
@@ -200,9 +197,7 @@ impl Mount {
         self.forget(Stale::Name { dir, name });
     }
 
-    /// directory only, engine lock not held. kernel asks its attributes
-    /// again, before the reply: caller's next call already asks.
-    /// evicting a directory waits for no request, so neither does this
+    /// directories only, lock not held: their eviction awaits no request
     fn forget_dir(&self, id: u64) {
         if let Some(kernel) = self.kernel.get() {
             // failure: nothing cached
@@ -210,10 +205,7 @@ impl Mount {
         }
     }
 
-    /// kernel stamped a file after unlink, rename or link, and flushes
-    /// the stamp. file is a sealed owner's, reached by a fork's
-    /// name: the edit stamped the fork's copy. kernel also dropped a link
-    /// from the shared inode: it must ask again, once this is answered
+    /// kernel's time flush for a shared file a fork changed
     fn echoed(&self, state: &State, id: u64, key: Key, set: &SetattrIn) -> bool {
         let Key::Node { vol, ino } = key else {
             return false;
@@ -228,8 +220,7 @@ impl Mount {
         flushed && sealed && kept
     }
 
-    /// file became fork's own: kernel holds old inode under its names.
-    /// make it look them up again, all but `fresh`
+    /// file became fork's own: kernel must look names up again
     fn renamed_key(
         &self,
         state: &State,
@@ -370,7 +361,7 @@ impl Mount {
         Ok(())
     }
 
-    /// target id may be shared by forks: directory names the fork
+    /// target id may be shared: directory names the fork
     fn link(&self, header: &InHeader, target: u64, name: &[u8]) -> Result<EntryOut, Errno> {
         let (vol, parent) = within(self.key(header.nodeid)?)?;
         let name = checked(name)?;
@@ -404,7 +395,7 @@ impl Mount {
         let time = now();
         if has(FATTR_SIZE) {
             let fsetid = !has(FATTR_KILL_SUIDGID);
-            // kernel's stamp when it sends one: nothing left to set after
+            // kernel's stamp if sent: no SetMeta needed after
             let stamp = match has(FATTR_CTIME) {
                 true => nanos(set.ctime, set.ctimensec),
                 false => time,
@@ -438,8 +429,7 @@ impl Mount {
         self.attr_out(&state, key)
     }
 
-    /// moves file end, reserves nothing.
-    /// no caller flag on wire: treated as plain caller
+    /// reserves nothing. wire has no caller flag: plain caller
     fn fallocate(&self, header: &InHeader, range: &FallocateIn) -> Result<(), Errno> {
         let end = (range.offset.checked_add(range.length)).ok_or(libc::EFBIG)?;
         let key = self.key(header.nodeid)?;
@@ -508,10 +498,7 @@ impl Mount {
         state.edit(vol, set).map_err(errno)
     }
 
-    /// stateless: `offset` says where to resume, stable under changes.
-    /// 0: `.`, 1: `..`, then places in rising order, each resumed at place + 3.
-    /// entries of one place share an offset: all go in one reply.
-    /// `plus`: each entry holds one more lookup, as `entry`
+    /// stateless: offset is hash place + 3, stable under changes
     fn readdir(&self, key: Key, args: &ReadIn, plus: bool, out: &mut Out<'_>) -> Result<(), Errno> {
         let state = self.engine.view();
         let (offset, limit) = (args.offset, args.size as usize);
@@ -572,12 +559,12 @@ impl Mount {
                 (ino, at.saturating_add(3), kind),
                 &name,
             ) {
-                // kernel counts a lookup for what the reply holds, no more
+                // kernel counts lookups only for entries the reply holds
                 let mut handles = self.engine.handles();
                 for id in &given {
                     handles.forget(*id, 1);
                 }
-                // names that share a place and fill a whole reply: the hash is broken
+                // one place fills a whole reply: hash is broken
                 if start == 0 {
                     return Err(libc::EIO);
                 }
@@ -660,8 +647,7 @@ impl Mount {
             // kernel still holds the name and all below
             self.forget_name(ROOT_ID, vol()?.to_string().as_bytes());
         }
-        // kernel trusts the name. a walk checks the root's attributes
-        // first: asked again, it finds the volume gone
+        // a walk revalidates the root's attributes: finds volume gone
         if let Some(root) = dropped {
             self.forget_dir(root);
         }
@@ -792,8 +778,7 @@ impl Serve for Mount {
             }
             Op::Fsync | Op::Fsyncdir => self.engine.fsync().map_err(errno),
             Op::Fallocate(range) => self.fallocate(header, &range),
-            // ENOSYS: kernel stops sending both, caches every listing,
-            // and checks it against the directory's mtime
+            // ENOSYS: kernel stops asking, checks listings by mtime
             Op::Opendir | Op::Releasedir(_) => Err(libc::ENOSYS),
             Op::Readdir { args, plus } => self.readdir(self.key(id)?, &args, plus, out),
             Op::Ioctl { cmd, data, .. } => self.control(header, cmd, data, out),

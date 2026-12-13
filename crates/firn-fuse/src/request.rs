@@ -286,8 +286,7 @@ impl<'a> Out<'a> {
         self.len = self.len.min(len);
     }
 
-    /// false: would pass `limit`. `off`: where a later readdir resumes.
-    /// `plus`: readdirplus entry. node id 0 there: no lookup counted
+    /// false: over `limit`. `plus` node id 0 counts no lookup
     pub fn dirent(
         &mut self,
         limit: usize,

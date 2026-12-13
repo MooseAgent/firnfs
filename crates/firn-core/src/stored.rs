@@ -90,8 +90,7 @@ pub open spec fn total(runs: Seq<Extent>) -> nat
     }
 }
 
-/// all but the last end on a block edge: laid end to end, each
-/// starts on one
+/// all but the last end on a block edge
 pub open spec fn shaped(runs: Seq<Extent>) -> bool {
     forall|r: int| 0 <= r < runs.len() - 1 ==> (#[trigger] runs[r]).len % BLOCK == 0
 }

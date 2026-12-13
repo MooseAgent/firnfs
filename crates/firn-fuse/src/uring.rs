@@ -204,6 +204,16 @@ impl Entry {
         }
     }
 
+    /// moves this much data: the work outweighs where the caller wakes
+    fn heavy(&self) -> bool {
+        let header: InHeader = read(&self.header.in_out).expect("header fits");
+        let asked = match header.opcode {
+            READ => read::<ReadIn>(&self.header.op_in).map_or(0, |args| args.size),
+            _ => self.header.ent.payload_sz,
+        };
+        asked as usize >= HEAVY
+    }
+
     fn answer<S: Serve>(&mut self, server: &S, aside: &mut [u8; ASIDE]) {
         let header: InHeader = read(&self.header.in_out).expect("header fits");
         let fixed_len = fixed_len(header.opcode);
@@ -272,12 +282,19 @@ fn classed(tid: libc::pid_t, policy: libc::c_int) {
     }
 }
 
+/// a request that carries this much is served in the normal class:
+/// a yielding thread could be kept off its core for the whole of it
+const HEAVY: usize = 64 << 10;
+
 /// what the watchdog sees of one queue thread
 #[derive(Default)]
 struct Post {
+    /// 0: thread never yields
     tid: AtomicI32,
     served: AtomicU64,
     gone: AtomicBool,
+    /// watchdog keeps it in the normal class for now
+    firm: AtomicBool,
 }
 
 /// how often the watchdog looks at a queue thread that serves requests
@@ -328,6 +345,7 @@ impl Watched {
         self.served = served;
         match &mut self.standing {
             Standing::Firm(until) if Instant::now() >= *until => {
+                post.firm.store(false, Ordering::Relaxed);
                 classed(tid, libc::SCHED_IDLE);
                 (self.standing, self.since) = (Standing::Yielding(None), Instant::now());
             }
@@ -345,6 +363,7 @@ impl Watched {
                 };
                 *seen = now;
                 if starved {
+                    post.firm.store(true, Ordering::Relaxed);
                     classed(tid, libc::SCHED_OTHER);
                     let calm = self.since.elapsed() > CALM;
                     self.stay = if calm {
@@ -419,7 +438,16 @@ fn work<S: Serve>(
                     errno => return Err(io::Error::from_raw_os_error(errno)),
                 }
                 let entry = &mut entries[cqe.user_data as usize];
+                let yields = post.tid.load(Ordering::Relaxed) != 0;
+                let heavy = yields && entry.heavy();
+                if heavy {
+                    classed(0, libc::SCHED_OTHER);
+                }
                 entry.answer(server, &mut aside);
+                // back before the reply: the caller wakes in place
+                if heavy && !post.firm.load(Ordering::Relaxed) {
+                    classed(0, libc::SCHED_IDLE);
+                }
                 carries.store(true, Ordering::Relaxed);
                 served += 1;
                 post.served.store(served, Ordering::Relaxed);

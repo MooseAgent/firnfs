@@ -55,7 +55,7 @@ Only a sealed volume can be forked. Sealing is what lets a fork rely on the file
 
 ### With containerd
 
-An image layer is a sealed volume and a container is a fork of one. The snapshotter maps containerd's Prepare, Commit and Remove to fork, seal and drop.
+An image layer is a sealed volume and a container is a fork of one. The snapshotter maps containerd's Prepare, Commit and Remove to fork, seal and drop, and unpacks each layer into its volume as one tar stream, with no request per file.
 
 ```console
 $ go build -o firnfs-snapshotter ./snapshotter
@@ -70,11 +70,19 @@ Add it to `/etc/containerd/config.toml`:
   type = "snapshot"
   address = "/run/firnfs-snapshotter.sock"
 
+# The same socket unpacks layers: each goes to its volume as one stream.
+[proxy_plugins.firnfs-layers]
+  type = "diff"
+  address = "/run/firnfs-snapshotter.sock"
+[plugins."io.containerd.service.v1.diff-service"]
+  default = ["firnfs-layers", "walking"]
+
 # Without this a pull does not unpack into a snapshotter that is a plugin.
 [plugins."io.containerd.transfer.v1.local"]
   [[plugins."io.containerd.transfer.v1.local".unpack_config]]
     platform = "linux/amd64"
     snapshotter = "firnfs"
+    differ = "firnfs-layers"
 ```
 
 ```console

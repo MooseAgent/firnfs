@@ -72,17 +72,25 @@ firnfs-snapshotter -mount /mnt/firn -root /var/lib/firnfs-snapshotter -address /
   type = "snapshot"
   address = "/run/firnfs-snapshotter.sock"
 
+# The same socket unpacks layers: each goes to its volume as one stream.
+[proxy_plugins.firnfs-layers]
+  type = "diff"
+  address = "/run/firnfs-snapshotter.sock"
+[plugins."io.containerd.service.v1.diff-service"]
+  default = ["firnfs-layers", "walking"]
+
 # Without this a pull does not unpack into a snapshotter that is a plugin.
 [plugins."io.containerd.transfer.v1.local"]
   [[plugins."io.containerd.transfer.v1.local".unpack_config]]
     platform = "linux/amd64"
     snapshotter = "firnfs"
+    differ = "firnfs-layers"
 
 ctr images pull --snapshotter firnfs docker.io/library/alpine:latest
 ctr run --rm -t --snapshotter firnfs docker.io/library/alpine:latest demo sh
 ```
 
-Prepare is a fork, Commit is a seal, Remove is a drop, and a snapshot reaches the runtime as a bind mount of its volume's directory. A container's root is then one filesystem with nothing stacked on it, and every container is served from one mount. containerd's snapshotter suite passes.
+Prepare is a fork, Commit is a seal, Remove is a drop, and a snapshot reaches the runtime as a bind mount of its volume's directory. The `firnfs-layers` plugin reads a layer from containerd's content store, at the socket `-containerd` names, and writes it to the volume's `.tar` file ([design.md](design.md#layers-as-streams)). For a snapshot that is not a firnfs volume it declines, and containerd's own unpacker, `walking`, takes over. Leave the plugin out and every layer is unpacked file by file through the mount, which works and is slower. A container's root is then one filesystem with nothing stacked on it, and every container is served from one mount. containerd's snapshotter suite passes.
 
 Set `/sys/module/fuse/parameters/enable_uring` to `Y` before mounting where the kernel has it. Image unpack and databases gain the most, see [performance.md](performance.md#containers).
 

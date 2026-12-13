@@ -165,6 +165,10 @@ func TestWorkloads(t *testing.T) {
 			}
 			unpack("Unpack python:3.13-slim", interpreter)
 			unpack("Unpack postgres:17", database)
+			// to time a change to unpack alone
+			if os.Getenv("FIRNFS_ONLY") == "unpack" {
+				return
+			}
 
 			const churn = 20
 			took := timed(func() {

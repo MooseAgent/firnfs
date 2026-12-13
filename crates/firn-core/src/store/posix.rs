@@ -3,6 +3,8 @@
 use super::error::StoreError;
 #[cfg(verus_keep_ghost)]
 use super::recovered::recovered;
+#[cfg(verus_keep_ghost)]
+use super::store::whole_blocks;
 use super::store::Store;
 use crate::disk::{Crashed, Disk, Extent};
 #[cfg(verus_keep_ghost)]
@@ -219,6 +221,7 @@ impl<D: Disk> Store<D> {
                 ) by {
                     assert forall|a: int| placed[k].holds(a) implies now[a] == was[a] by {
                         assert(image.marked(a));
+                        assert(!whole_blocks(run).holds(a));
                     }
                     assert(placed[k].of(now) =~= placed[k].of(was));
                 }

@@ -304,6 +304,26 @@ pub trait Disk: Sized {
             done is Ok ==> final(self).model() == old(self).model().write(off as int, data@),
     ;
 
+    /// `data`, then `pad` zeros, as one write: a whole block needs no read first
+    fn write_padded(
+        &mut self,
+        off: u64,
+        data: &[u8],
+        pad: usize,
+        Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
+    ) -> (done: Result<(), IoError>)
+        requires
+            off + data.len() + pad <= old(self).model().body.len(),
+            forall|c: Crashed|
+                old(self).model().write(off as int, data@ + Seq::new(pad as nat, |i: int| 0u8)).may_crash_to(c)
+                    ==> #[trigger] allowed(c),
+        ensures
+            done is Ok ==> final(self).model() == old(self).model().write(
+                off as int,
+                data@ + Seq::new(pad as nat, |i: int| 0u8),
+            ),
+    ;
+
     /// one write per slot between flushes, none during
     fn write_head(&mut self, slot: u64, head: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done:
         Result<(), IoError>)

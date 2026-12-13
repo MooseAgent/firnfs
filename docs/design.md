@@ -70,6 +70,8 @@ A write's record holds where its data is, never the data: `s` is a list of runs 
 
 A write first puts its bytes into free blocks, then updates the in-memory block map and queues one small record that names the runs. The record carries no data.
 
+The device gets whole blocks: a write that ends inside a block is followed by zeros to the block's end, in the same device write. The block is the file's alone, so the zeros change nothing a reader can see. Without them the host has to read a block before it changes part of it, which costs a device read per small file whenever the block is not in the host's cache.
+
 Nothing is overwritten in place. Overwriting a block allocates a new one. Blocks are freed only at a checkpoint, so every block the durable history refers to stays intact until the head has moved past that history.
 
 ### Commit

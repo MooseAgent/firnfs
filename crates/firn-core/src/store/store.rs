@@ -133,6 +133,48 @@ impl<D: Disk> View for Store<D> {
     }
 }
 
+/// zeros that end `len` bytes on a block boundary
+pub open spec fn pad_of(len: int) -> int {
+    (BLOCK - len % (BLOCK as int)) % (BLOCK as int)
+}
+
+/// `run` grown to end on a block boundary
+pub open spec fn whole_blocks(run: Extent) -> Extent {
+    Extent { addr: run.addr, len: (run.len + pad_of(run.len as int)) as u64 }
+}
+
+/// a padded write: the data is there, and nothing moved outside data and padding
+proof fn padded_lands(d: DiskView, run: Extent, data: Seq<u8>, room: int)
+    requires
+        run.len == data.len(),
+        room % (BLOCK as int) == 0,
+        data.len() <= room,
+        run.addr + room <= d.body.len(),
+        run.addr + room <= u64::MAX,
+    ensures
+        ({
+            let pad = pad_of(data.len() as int);
+            let w = d.write(run.addr as int, data + Seq::new(pad as nat, |i: int| 0u8));
+            &&& 0 <= pad
+            &&& data.len() + pad <= room
+            &&& whole_blocks(run).len == data.len() + pad
+            &&& run.of(w.body) == data
+            &&& whole_blocks(run).frames(d.body, w.body)
+        }),
+{
+    let pad = pad_of(data.len() as int);
+    assert(0 <= pad && data.len() + pad <= room) by (nonlinear_arith)
+        requires
+            room % (BLOCK as int) == 0,
+            0 <= data.len() <= room,
+            pad == (BLOCK - (data.len() as int) % (BLOCK as int)) % (BLOCK as int),
+            BLOCK == 4096,
+    ;
+    let whole = data + Seq::new(pad as nat, |i: int| 0u8);
+    let w = d.write(run.addr as int, whole);
+    assert(run.of(w.body) =~= data);
+}
+
 impl<D: Disk> Store<D> {
     /// crash cannot lose
     pub open(super) spec fn durable(&self) -> Seq<SpecOp> {
@@ -416,7 +458,8 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// no op names the run yet: histories read as before
+    /// no op names the run yet: histories read as before.
+    /// the device gets `whole_blocks(run)`, zeros after the data
     pub(super) fn place(&mut self, data: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (run: Result<
         Extent,
         StoreError,
@@ -444,7 +487,9 @@ impl<D: Disk> Store<D> {
                     &&& run.len == data.len() || run.len % BLOCK == 0
                     &&& run.of(now) == data@.take(run.len as int)
                     &&& final(self).image.placed(run)
-                    &&& run.frames(was, now)
+                    // padding lands past `run`, in blocks taken with it
+                    &&& whole_blocks(run).frames(was, now)
+                    &&& final(self).image.took(&old(self).image, whole_blocks(run))
                     &&& final(self).image.took(&old(self).image, run)
                 },
                 Err(_) => !final(self).failed() ==> final(self).disk.model().body == old(self).disk.model().body,
@@ -467,22 +512,36 @@ impl<D: Disk> Store<D> {
             run.len as usize
         };
         let chunk = slice_subrange(data, 0, n);
-        let ghost written = idle.write(run.addr as int, chunk@);
+        // whole blocks reach the device: a partial one is read first
+        let pad = ((BLOCK - n as u64 % BLOCK) % BLOCK) as usize;
+        let ghost whole = chunk@ + Seq::new(pad as nat, |i: int| 0u8);
+        let ghost written = idle.write(run.addr as int, whole);
+        let ghost laid = Extent { addr: run.addr, len: n as u64 };
         proof {
+            padded_lands(idle, laid, chunk@, run.len as int);
+            assert(pad == pad_of(n as int));
             self.image.space_is_replay(ops, idle.body);
             assert(self.image.marked(run.addr as int));
-            self.data_write_keeps_inv(before, run.addr as int, chunk@);
+            self.data_write_keeps_inv(before, run.addr as int, whole);
             self.crash_allowed(written, allowed);
         }
-        if self.disk.write(run.addr, chunk, Ghost(allowed)).is_err() {
+        if self.disk.write_padded(run.addr, chunk, pad, Ghost(allowed)).is_err() {
             self.failed = true;
             return Err(StoreError::Io);
         }
         let ghost took = run;
         let run = Extent { addr: run.addr, len: n as u64 };
-        assert(run.of(written.body) =~= data@.take(n as int));
+        assert(chunk@ =~= data@.take(n as int));
         proof {
-            assert(run.frames(idle.body, written.body));
+            let grown = whole_blocks(run);
+            assert(self.image.took(&before, grown)) by {
+                assert forall|a: int|
+                    #![trigger self.image.marked(a)]
+                    #![trigger before.marked(a)]
+                    grown.holds(a) implies !before.marked(a) && self.image.marked(a) by {
+                    assert(took.addr <= a < took.addr + took.len);
+                }
+            }
             assert(self.layout.in_data(run.addr + run.len - 1));
             assert(self.image.took(&before, run)) by {
                 assert forall|a: int|

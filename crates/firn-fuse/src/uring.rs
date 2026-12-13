@@ -3,13 +3,15 @@
 use crate::abi::*;
 use crate::request::{fixed_len, read};
 use crate::session::{answer, Serve, MAX_IO};
+use std::fs;
 use std::io;
 use std::mem::size_of;
 use std::os::fd::RawFd;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// requests per queue
 const DEPTH: usize = 4;
@@ -252,24 +254,146 @@ fn pin(cpu: usize) {
     }
 }
 
-/// nice value of a queue thread
+/// nice value of a queue thread when it does not yield
 const WEIGHT: libc::c_int = -10;
 
-/// heavier than callers: they stay queued here, wake in place
-fn outweigh() {
-    // SAFETY: plain call. refused without CAP_SYS_NICE: weight stays
+/// false: refused, no CAP_SYS_NICE
+fn outweigh() -> bool {
+    // SAFETY: plain call
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, WEIGHT) == 0 }
+}
+
+/// failure: class stays
+fn classed(tid: libc::pid_t, policy: libc::c_int) {
+    let priority = libc::sched_param { sched_priority: 0 };
+    // SAFETY: plain call on a thread of this process
     unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, WEIGHT);
+        libc::sched_setscheduler(tid, policy, &priority);
+    }
+}
+
+/// what the watchdog sees of one queue thread
+#[derive(Default)]
+struct Post {
+    tid: AtomicI32,
+    served: AtomicU64,
+    gone: AtomicBool,
+}
+
+/// how often the watchdog looks at a queue thread that serves requests
+const PERIOD: Duration = Duration::from_millis(100);
+/// periods without a request served before it stops looking
+const QUIET: u32 = 10;
+/// shortest and longest stay in the normal class
+const FIRM: (Duration, Duration) = (Duration::from_millis(200), Duration::from_secs(64));
+/// yielding this long without starving: the next stay is the shortest
+const CALM: Duration = Duration::from_secs(1);
+
+/// (nanoseconds spent waiting for the core, times given it)
+fn waited(tid: libc::pid_t) -> Option<(u64, u64)> {
+    let text = fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).ok()?;
+    let mut fields = text.split_whitespace().skip(1).map(str::parse::<u64>);
+    Some((fields.next()?.ok()?, fields.next()?.ok()?))
+}
+
+fn runnable(tid: libc::pid_t) -> bool {
+    let stat = fs::read_to_string(format!("/proc/self/task/{tid}/stat")).unwrap_or_default();
+    (stat.rsplit(')').next()).is_some_and(|rest| rest.trim_start().starts_with('R'))
+}
+
+enum Standing {
+    /// idle class. what `waited` said a period ago
+    Yielding(Option<(u64, u64)>),
+    /// normal class until then
+    Firm(Instant),
+}
+
+struct Watched {
+    standing: Standing,
+    since: Instant,
+    stay: Duration,
+    served: u64,
+    quiet: u32,
+}
+
+impl Watched {
+    fn look(&mut self, post: &Post) {
+        let tid = post.tid.load(Ordering::Relaxed);
+        let served = post.served.load(Ordering::Relaxed);
+        self.quiet = if served == self.served {
+            self.quiet.saturating_add(1)
+        } else {
+            0
+        };
+        self.served = served;
+        match &mut self.standing {
+            Standing::Firm(until) if Instant::now() >= *until => {
+                classed(tid, libc::SCHED_IDLE);
+                (self.standing, self.since) = (Standing::Yielding(None), Instant::now());
+            }
+            Standing::Firm(_) => {}
+            Standing::Yielding(seen) if tid == 0 || self.quiet > QUIET => *seen = None,
+            Standing::Yielding(seen) => {
+                let now = waited(tid);
+                let starved = match (*seen, now) {
+                    // never given the core: no wait was counted yet
+                    (Some((_, turns)), Some((_, again))) if turns == again => runnable(tid),
+                    (Some((before, _)), Some((after, _))) => {
+                        after - before > PERIOD.as_nanos() as u64 / 2
+                    }
+                    _ => false,
+                };
+                *seen = now;
+                if starved {
+                    classed(tid, libc::SCHED_OTHER);
+                    let calm = self.since.elapsed() > CALM;
+                    self.stay = if calm {
+                        FIRM.0
+                    } else {
+                        (2 * self.stay).min(FIRM.1)
+                    };
+                    self.standing = Standing::Firm(Instant::now() + self.stay);
+                }
+            }
+        }
+    }
+}
+
+/// queue threads yield their core to any other task: a caller then
+/// wakes where its reply was written. one that starves stops yielding
+fn watch(posts: Vec<Arc<Post>>) {
+    let fresh = || Watched {
+        standing: Standing::Yielding(None),
+        since: Instant::now(),
+        stay: FIRM.0,
+        served: 0,
+        quiet: 0,
+    };
+    let mut all: Vec<Watched> = posts.iter().map(|_| fresh()).collect();
+    while !posts.iter().all(|post| post.gone.load(Ordering::Relaxed)) {
+        thread::sleep(PERIOD);
+        (posts.iter().zip(&mut all)).for_each(|(post, watched)| watched.look(post));
     }
 }
 
 /// returns when connection is gone: count, and error if any
-fn work<S: Serve>(dev: RawFd, qid: u16, server: &S, carries: &AtomicBool) -> (u64, io::Result<()>) {
+fn work<S: Serve>(
+    dev: RawFd,
+    qid: u16,
+    server: &S,
+    carries: &AtomicBool,
+    post: &Post,
+) -> (u64, io::Result<()>) {
     let mut served = 0;
     let mut run = || -> io::Result<()> {
         pin(qid as usize);
-        outweigh();
         let mut ring = Ring::open(2 * DEPTH as u32)?;
+        // leaving the idle class takes the privilege that weight takes
+        if outweigh() {
+            // SAFETY: plain call
+            post.tid.store(unsafe { libc::gettid() }, Ordering::Relaxed);
+            classed(0, libc::SCHED_IDLE);
+        }
         let mut entries: Vec<Entry> = (0..DEPTH).map(|_| Entry::new()).collect();
         let mut aside = Box::new([0u8; ASIDE]);
         let command = |commit_id| UringCmdReq {
@@ -298,6 +422,7 @@ fn work<S: Serve>(dev: RawFd, qid: u16, server: &S, carries: &AtomicBool) -> (u6
                 entry.answer(server, &mut aside);
                 carries.store(true, Ordering::Relaxed);
                 served += 1;
+                post.served.store(served, Ordering::Relaxed);
                 let commit = command(entry.header.ent.commit_id);
                 ring.push(
                     dev,
@@ -331,17 +456,24 @@ fn possible_cpus() -> usize {
 /// set once a request came by a queue
 pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) -> Arc<AtomicBool> {
     let carries = Arc::new(AtomicBool::new(false));
-    for qid in 0..possible_cpus() as u16 {
-        let (server, carries) = (Arc::clone(server), Arc::clone(&carries));
-        thread::spawn(move || match work(dev, qid, &*server, &carries) {
-            (_, Ok(())) => {}
-            (0, Err(e)) if !required => eprintln!("firnfs: io_uring queue {qid} not used: {e}"),
-            (_, Err(e)) => {
-                // kernel has no other path to this queue
-                eprintln!("firnfs: io_uring queue {qid} failed: {e}");
-                std::process::abort();
+    let posts: Vec<Arc<Post>> = (0..possible_cpus()).map(|_| Arc::default()).collect();
+    for (qid, post) in posts.iter().enumerate() {
+        let (server, carries, post) = (Arc::clone(server), Arc::clone(&carries), Arc::clone(post));
+        let qid = qid as u16;
+        thread::spawn(move || {
+            let done = work(dev, qid, &*server, &carries, &post);
+            post.gone.store(true, Ordering::Relaxed);
+            match done {
+                (_, Ok(())) => {}
+                (0, Err(e)) if !required => eprintln!("firnfs: io_uring queue {qid} not used: {e}"),
+                (_, Err(e)) => {
+                    // kernel has no other path to this queue
+                    eprintln!("firnfs: io_uring queue {qid} failed: {e}");
+                    std::process::abort();
+                }
             }
         });
     }
+    thread::spawn(move || watch(posts));
     carries
 }

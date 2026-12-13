@@ -74,7 +74,7 @@ The third and fourth columns are arithmetic on the measured parts, not measureme
 
 Most of the distance to ext4 on small files is requests the protocol sends and firnfs cannot decline. Each of these is a change to `fs/fuse` that has to be written, tested on a patched kernel and sent upstream; none is started.
 
-1. Wake the caller on the core where the reply is written. Today the scheduler may move it, and firnfs works around that with thread weights: see [performance.md](performance.md#the-round-trip).
+1. Wake the caller on the core where the reply is written. Today the scheduler may move it, and firnfs works around that with the scheduling class of its threads and a watchdog: see [performance.md](performance.md#the-round-trip).
 2. When a directory's entries change, drop its times and size, not its owner and mode. This removes the request for a directory's attributes after every create, unlink and rename in it.
 3. Let a server say that it tracks capabilities, and then keep the fact that a file has none across replies that carry attributes.
 4. Send a file's times with the write that changed them, and not at all for a file with no names left.

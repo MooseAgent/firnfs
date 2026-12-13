@@ -252,6 +252,8 @@ In containers, on this VM, one run each before and after: `cp -a` of Python's st
 
 A thread in the idle class gets its core only when nothing else wants it. Over a request that copies a megabyte that can be a long wait, and the caller waits with it. So a request that carries 64 KiB or more is served in the normal class, and the thread yields again before it replies.
 
+A thread that polled its ring for 30 µs before sleeping, while in the idle class, made the unlink and empty-create rows about 10% faster in two runs and left the create and `stat` rows where they were; polling for 100 µs made every row slower. It keeps a core out of its idle state after every request, and the gain is inside what runs here vary by, so it is not in the code.
+
 This is our reading of the scheduler from its behaviour and its source in general, not from a trace of its decisions. The trace shows the moves and what they cost; it does not show why the scheduler chose them. On bare metal the interrupt is cheaper and an idle core in a deep sleep state takes longer to wake, so the size of the gain there is not known.
 
 ### Forgets
@@ -289,6 +291,8 @@ The price is the times the kernel now sends in requests of their own. Removing a
 ### Commit
 
 A durable commit is one wave of writes and one flush. An `fsync` takes the server about 100 microseconds, which is what two device writes cost here: one direct 4 KiB write takes 39 microseconds, a read 38, a 128 KiB write 60, and `fdatasync` after a direct write 1. In one session the median `fsync` after a 512-byte append took 80 to 87 microseconds on firnfs and 71 to 72 on ext4. The write before it takes about 15 microseconds on firnfs and 2 on ext4, which is most of what is left of the gap in that row.
+
+Timed inside the server during `pgbench` with four clients, a commit is 7 to 8 µs to append the log and write the head, 103 to 116 µs in the flush, and under 1 µs to record that it is done. The flush is `fdatasync` on the image file. Alone on this disk, the same call after writing one region takes 44 to 53 µs and after writing three, as a commit does, 61 to 80. The rest of the 110 is other clients' writes reaching the image while the flush runs, and two cores shared by six busy threads. Serving `fsync` in the normal scheduling class, so that the thread is not kept waiting after the device answers, changed nothing we could measure in six runs.
 
 PostgreSQL lets one backend flush at a time, so nothing is gained by serving `fsync` from more threads: 8 reader threads on `/dev/fuse` changed nothing in the container run.
 

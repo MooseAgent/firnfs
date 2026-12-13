@@ -469,6 +469,58 @@ mod tests {
         );
     }
 
+    /// the server reads streams from whoever may write them: errors, never a panic
+    #[test]
+    fn damaged_archives_are_refused_or_read() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let whole = sample();
+        for _ in 0..20_000 {
+            let mut archive = whole.clone();
+            for _ in 0..1 + next() % 4 {
+                let at = (next() % archive.len() as u64) as usize;
+                match next() % 3 {
+                    0 => archive[at] = next() as u8,
+                    1 => archive.truncate(at.max(1)),
+                    _ => archive[at] ^= 1 << (next() % 8),
+                }
+            }
+            // a changed header needs its checksum to be read at all
+            for block in archive
+                .chunks_mut(RECORD)
+                .filter(|block| block.len() == RECORD)
+            {
+                if next() % 2 == 0 && block.iter().any(|b| *b != 0) {
+                    block[148..156].copy_from_slice(b"        ");
+                    let sum: u64 = block.iter().map(|b| *b as u64).sum();
+                    block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+                }
+            }
+            let (mut reader, mut left) = (Reader::default(), 0u64);
+            let step = 1 + (next() % 2000) as usize;
+            for piece in archive.chunks(step) {
+                let fed = reader.feed(piece, &mut |event| -> Result<(), ()> {
+                    match event {
+                        Event::Entry(entry) => left = entry.size,
+                        // never more data than the entry announced
+                        Event::Data(data) => left = left.checked_sub(data.len() as u64).ok_or(())?,
+                    }
+                    Ok(())
+                });
+                match fed {
+                    Ok(()) => {}
+                    Err(Error::Malformed(_)) => break,
+                    Err(Error::Sink(())) => panic!("data past an entry's size"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn numbers_come_in_octal_or_base_256() {
         assert_eq!(number(b"  0000017 \0"), Some(15));

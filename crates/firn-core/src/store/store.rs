@@ -853,6 +853,7 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
     {
         let ghost (durable, flushing) = (self.durable(), self.flushing());
@@ -871,6 +872,7 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
             done is Ok ==> !final(self).failed() && final(self)@ == old(self)@ && final(self).durable() == old(
                 self,

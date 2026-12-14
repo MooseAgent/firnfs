@@ -9,8 +9,12 @@ use vstd::prelude::*;
 use vstd::set_lib::{range_set_properties, set_int_range};
 
 mod file;
+mod piece;
 
-pub use file::FileDisk;
+pub use file::{FileDisk, Reader};
+#[cfg(verus_keep_ghost)]
+pub use piece::{drawn_from, fits, gathered, gathered_push, gathered_reads_drawn};
+pub use piece::{fetch, Piece};
 
 /// waiting needs no device access
 pub struct Pending {
@@ -302,6 +306,26 @@ pub trait Disk: Sized {
                 old(self).model().write(off as int, data@).may_crash_to(c) ==> #[trigger] allowed(c),
         ensures
             done is Ok ==> final(self).model() == old(self).model().write(off as int, data@),
+    ;
+
+    /// `data`, then `pad` zeros, as one write: a whole block needs no read first
+    fn write_padded(
+        &mut self,
+        off: u64,
+        data: &[u8],
+        pad: usize,
+        Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
+    ) -> (done: Result<(), IoError>)
+        requires
+            off + data.len() + pad <= old(self).model().body.len(),
+            forall|c: Crashed|
+                old(self).model().write(off as int, data@ + Seq::new(pad as nat, |i: int| 0u8)).may_crash_to(c)
+                    ==> #[trigger] allowed(c),
+        ensures
+            done is Ok ==> final(self).model() == old(self).model().write(
+                off as int,
+                data@ + Seq::new(pad as nat, |i: int| 0u8),
+            ),
     ;
 
     /// one write per slot between flushes, none during

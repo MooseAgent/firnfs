@@ -19,6 +19,12 @@ func TestContainers(t *testing.T) {
 	h := newHost(t, "4G", "--sparse")
 	image, full := h.image(t, alpine), h.image(t, ubi)
 
+	t.Run("layers arrive as streams, not file by file", func(t *testing.T) {
+		if made := h.served(t)["create"][0]; made != 0 && os.Getenv("FIRNFS_LAYERS") != "files" {
+			t.Fatalf("unpack created %v files by request", made)
+		}
+	})
+
 	t.Run("a container's root is a firnfs volume", func(t *testing.T) {
 		if got := h.start(t, "hello", image, idle).must(0, "grep ' / ' /proc/mounts"); !strings.Contains(got, "fuse.firnfs") {
 			t.Fatal(got)

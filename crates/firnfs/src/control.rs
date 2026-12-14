@@ -1,11 +1,12 @@
-//! ioctls on the mount's top directory
+//! ioctls on the mount's top directory, and the stream a volume takes
 
 use crate::tally::Counts;
 use firn_core::model::Vol;
-use std::fs::File;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const fn request(direction: u32, number: u32, size: u32) -> u32 {
@@ -50,6 +51,29 @@ pub fn usage(mount: &Path, vol: Vol) -> io::Result<(u64, u64)> {
     let mut arg = [vol, 0];
     send(mount, USAGE, &mut arg)?;
     Ok((arg[0], arg[1]))
+}
+
+/// `tar` becomes files of `vol`: see `intake.rs`
+pub fn apply(mount: &Path, vol: Vol, mut tar: impl Read) -> io::Result<()> {
+    // direct: pieces reach the server in order, one request each
+    let mut intake = (OpenOptions::new().write(true))
+        .custom_flags(libc::O_DIRECT)
+        .open(mount.join(format!("{vol}.tar")))?;
+    let mut piece = vec![0; firn_fuse::MAX_IO];
+    loop {
+        let mut filled = 0;
+        while filled < piece.len() {
+            match tar.read(&mut piece[filled..])? {
+                0 => break,
+                n => filled += n,
+            }
+        }
+        if filled == 0 {
+            // the server learns here that the stream is whole
+            return intake.sync_all();
+        }
+        intake.write_all(&piece[..filled])?;
+    }
 }
 
 pub fn stats(mount: &Path) -> io::Result<Counts> {

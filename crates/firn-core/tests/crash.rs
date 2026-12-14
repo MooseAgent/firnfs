@@ -142,6 +142,19 @@ impl Disk for SimDisk {
     }
 
     #[verifier::external_body]
+    fn write_padded(
+        &mut self,
+        off: u64,
+        data: &[u8],
+        pad: usize,
+        Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
+    ) -> Result<(), IoError> {
+        let mut both = data.to_vec();
+        both.resize(data.len() + pad, 0);
+        self.write(off, &both, Ghost(allowed))
+    }
+
+    #[verifier::external_body]
     fn write_head(&mut self, slot: u64, head: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> Result<
         (),
         IoError,

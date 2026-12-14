@@ -1,3 +1,6 @@
+use super::piece::{fetch, Piece};
+#[cfg(verus_keep_ghost)]
+use super::piece::{fits, gathered};
 #[cfg(verus_keep_ghost)]
 use super::DiskView;
 use super::{Crashed, Disk, IoError, Pending};
@@ -49,6 +52,17 @@ impl Disk for FileDisk {
     }
 
     #[verifier::external_body]
+    fn write_padded(
+        &mut self,
+        off: u64,
+        data: &[u8],
+        pad: usize,
+        Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
+    ) -> Result<(), IoError> {
+        self.padded(BODY_AT + off, data, pad).map_err(|_| IoError)
+    }
+
+    #[verifier::external_body]
     fn write_head(&mut self, slot: u64, head: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> Result<
         (),
         IoError,
@@ -69,6 +83,37 @@ impl Disk for FileDisk {
 
     #[verifier::external_body]
     fn flush_end(&mut self) {
+    }
+}
+
+/// second handle on the image. trusted: reads what the first reads
+pub struct Reader {
+    disk: FileDisk,
+}
+
+impl FileDisk {
+    #[verifier::external_body]
+    pub fn reader(&self) -> (reader: Reader)
+        ensures
+            reader.body() == self.model().body,
+    {
+        Reader { disk: FileDisk { file: self.file.clone(), cap: self.cap } }
+    }
+}
+
+impl Reader {
+    pub closed spec fn body(&self) -> Seq<u8> {
+        self.disk.model().body
+    }
+
+    pub fn fetch(&self, pieces: &[Piece]) -> (data: Result<Vec<u8>, IoError>)
+        requires
+            fits(pieces@, self.body().len()),
+            gathered(pieces@, self.body()).len() <= usize::MAX,
+        ensures
+            data matches Ok(data) ==> data@ == gathered(pieces@, self.body()),
+    {
+        fetch(&self.disk, pieces)
     }
 }
 
@@ -120,6 +165,28 @@ impl FileDisk {
         };
         File::open(dir)?.sync_all()?;
         Self::open(path)
+    }
+
+    /// `data` then `pad` zeros. no write ends inside a block the pad completes
+    fn padded(&self, at: u64, data: &[u8], pad: usize) -> io::Result<()> {
+        let mut last = [0u8; SLOT as usize];
+        // bytes of `data` in the block the zeros finish
+        let tail = match pad < last.len() {
+            true => (last.len() - pad).min(data.len()),
+            false => 0,
+        };
+        if pad == 0 || tail == 0 {
+            self.file.write_all_at(data, at)?;
+            return self
+                .file
+                .write_all_at(&vec![0; pad], at + data.len() as u64);
+        }
+        let (whole, rest) = data.split_at(data.len() - tail);
+        if !whole.is_empty() {
+            self.file.write_all_at(whole, at)?;
+        }
+        last[..tail].copy_from_slice(rest);
+        (self.file).write_all_at(&last[..tail + pad], at + whole.len() as u64)
     }
 
     fn read_at(&self, at: u64, len: usize) -> Result<Vec<u8>, IoError> {

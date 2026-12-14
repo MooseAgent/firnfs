@@ -3,7 +3,9 @@ use super::layout::Layout;
 use super::marks::Marks;
 #[cfg(verus_keep_ghost)]
 use crate::disk::below;
-use crate::disk::{Disk, Extent};
+#[cfg(verus_keep_ghost)]
+use crate::disk::{drawn_from, fits, gathered};
+use crate::disk::{Extent, Piece};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
     apply, file_at, init, lends, lookup, open_at, read, replay, tree_of, Link, Space, SpecOp,
@@ -12,7 +14,7 @@ use crate::model::{Error, Ino, Vol, BLOCK};
 #[cfg(verus_keep_ghost)]
 use crate::stored::{covered, resolve, resolve_all, resolve_depends_on_covered, runs};
 use crate::stored::{SpecStoredOp, StoredOp};
-use crate::tree::{ReadError, Volumes};
+use crate::tree::Volumes;
 use vstd::prelude::*;
 
 verus! {
@@ -268,39 +270,37 @@ impl Image {
         Ok(())
     }
 
-    pub fn read<D: Disk>(
+    /// pieces name marked bytes only
+    pub fn locate(
         &self,
-        disk: &D,
         vol: Vol,
         ino: Ino,
         off: u64,
         len: usize,
         Ghost(ops): Ghost<Seq<SpecStoredOp>>,
-    ) -> (data: Result<Vec<u8>, ReadError>)
+        Ghost(body): Ghost<Seq<u8>>,
+    ) -> (pieces: Result<Vec<Piece>, Error>)
         requires
-            self.inv(ops, disk.model().body),
+            self.inv(ops, body),
         ensures
-            match (data, tree_of(self.space(disk.model().body), vol)) {
-                (Ok(data), Ok(tree)) => read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(data@),
-                (Err(ReadError::Fs(e)), Ok(tree)) => read(tree, ino, off as nat, len as nat) == Err::<
-                    Seq<u8>,
-                    Error,
-                >(e),
-                (Err(ReadError::Fs(e)), Err(gone)) => e == gone,
-                (Err(ReadError::Io), _) => true,
+            match (pieces, tree_of(self.space(body), vol)) {
+                (Ok(pieces), Ok(tree)) => {
+                    &&& read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(gathered(pieces@, body))
+                    &&& fits(pieces@, body.len())
+                    &&& gathered(pieces@, body).len() <= len
+                    &&& drawn_from(pieces@, self.allowed())
+                },
+                (Err(e), Ok(tree)) => read(tree, ino, off as nat, len as nat) == Err::<Seq<u8>, Error>(e),
+                (Err(e), Err(gone)) => e == gone,
                 (Ok(_), Err(_)) => false,
             },
     {
         proof {
-            let body = disk.model().body;
-            assert forall|a: int| #![trigger self.marks.allowed()(a)] self.marks.allowed()(a) implies below(
-                body.len(),
-            )(a) by {
+            assert forall|a: int| #[trigger] self.marks.allowed()(a) implies 0 <= a < body.len() by {
                 self.marks.marked_is_in_data(a);
             }
-            self.vols.confined_weakens(self.marks.allowed(), below(body.len()));
         }
-        self.vols.read(disk, vol, ino, off, len)
+        self.vols.locate(vol, ino, off, len, Ghost(body), Ghost(self.marks.allowed()))
     }
 
     pub fn lookup(

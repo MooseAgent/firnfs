@@ -1,15 +1,18 @@
 //! store behind one lock, plus inode, volume and kernel bookkeeping
 
 use crate::handles::{Handles, Key};
-use firn_core::disk::FileDisk;
+use firn_core::disk::{FileDisk, Reader};
 use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, ROOT};
 use firn_core::store::{Store, StoreError};
 use firn_core::stored::{StoredEdit, StoredOp};
 use firn_core::tree::{Body, File, Node, Volume};
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, LockResult, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+    TryLockResult,
+};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Durability {
@@ -28,7 +31,12 @@ pub struct Engine {
     durability: Durability,
     /// see `Engine::key`
     shared: bool,
+    reader: Reader,
+    epoch: Arc<Epoch>,
 }
+
+/// shared across a fetch. checkpoint takes it alone, under `state`
+type Epoch = RwLock<()>;
 
 pub struct State {
     store: Store<FileDisk>,
@@ -38,6 +46,9 @@ pub struct State {
     dropped: BTreeSet<Vol>,
     /// log size when a checkpoint last found no room
     stuck: u64,
+    /// checkpoints, and nanoseconds every request waited for them
+    paused: [u64; 2],
+    epoch: Arc<Epoch>,
 }
 
 /// device-dependent, measured by `firnfs probe`
@@ -56,8 +67,26 @@ impl Default for Tuning {
     }
 }
 
-/// not worth compacting below this
-const SMALL_LOG: u64 = 1 << 20;
+/// a holder is done in microseconds, a sleeper wakes across cores
+const SPIN: Duration = Duration::from_micros(50);
+
+/// None: still held after `SPIN`
+fn spin<G>(mut attempt: impl FnMut() -> TryLockResult<G>) -> Option<LockResult<G>> {
+    let start = Instant::now();
+    loop {
+        match attempt() {
+            Ok(guard) => return Some(Ok(guard)),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(Err(poisoned)),
+            Err(TryLockError::WouldBlock) if start.elapsed() < SPIN => std::hint::spin_loop(),
+            Err(TryLockError::WouldBlock) => return None,
+        }
+    }
+}
+
+/// log a checkpoint may leave uncompacted, as bounds on a quarter of
+/// a log half. every request waits for a checkpoint, and a mount only
+/// replays what one left: about 12 ms per MiB
+const SLACK: (u64, u64) = (1 << 20, 32 << 20);
 
 impl Engine {
     pub fn open(
@@ -66,6 +95,8 @@ impl Engine {
         shared: bool,
         tuning: Tuning,
     ) -> Result<Arc<Engine>, StoreError> {
+        let reader = disk.reader();
+        let epoch = Arc::new(Epoch::default());
         let mut store = Store::recover(disk)?;
         release_freed();
         store.set_hash_budget(tuning.hash_budget);
@@ -86,6 +117,8 @@ impl Engine {
             next_vol,
             dropped: BTreeSet::new(),
             stuck: 0,
+            paused: [0; 2],
+            epoch: epoch.clone(),
         };
         let open: Vec<Vol> = (state.store.vols().iter())
             .filter(|(_, volume)| !volume.sealed)
@@ -105,26 +138,38 @@ impl Engine {
             committing: Mutex::default(),
             durability,
             shared,
+            reader,
+            epoch,
         });
         engine.spawn_committer(tuning.commit_every);
         Ok(engine)
     }
 
     pub fn lock(&self) -> RwLockWriteGuard<'_, State> {
-        self.state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let held = spin(|| self.state.try_write()).unwrap_or_else(|| self.state.write());
+        held.unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// shared: readers run in parallel
     pub fn view(&self) -> RwLockReadGuard<'_, State> {
-        self.state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let held = spin(|| self.state.try_read()).unwrap_or_else(|| self.state.read());
+        held.unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn shared(&self) -> bool {
         self.shared
+    }
+
+    /// device read outside `state`: writers do not wait for it
+    pub fn read(&self, vol: Vol, ino: Ino, off: u64, len: usize) -> Result<Vec<u8>, StoreError> {
+        let state = self.view();
+        let pieces = state.store.locate(vol, ino, off, len)?;
+        // no checkpoint waits here: it would hold `state`
+        let epoch = self.epoch.read();
+        drop(state);
+        let data = self.reader.fetch(&pieces).map_err(|_| StoreError::Io);
+        drop(epoch);
+        data
     }
 
     /// shared file: (owner, ino), one kernel inode for all forks
@@ -144,10 +189,26 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn forget(&self, id: u64, count: u64) {
+    /// lookups the kernel dropped, as (id, count)
+    pub fn forget(&self, dropped: impl Iterator<Item = (u64, u64)>) {
+        let orphans: Vec<(Vol, Ino)> = {
+            let state = self.view();
+            let mut handles = self.handles();
+            dropped
+                .filter_map(|(id, count)| handles.forget(id, count))
+                .filter_map(|key| match key {
+                    Key::Node { vol, ino } if state.orphan(vol, ino) => Some((vol, ino)),
+                    _ => None,
+                })
+                .collect()
+        };
+        if orphans.is_empty() {
+            return;
+        }
+        // one write lock for the batch. unlocked meanwhile: checked again
         let mut state = self.lock();
-        if let Some(Key::Node { vol, ino }) = self.handles().forget(id, count) {
-            state.reap_if_orphan(vol, ino);
+        for (vol, ino) in orphans {
+            self.reap_if_unreferenced(&mut state, vol, ino);
         }
     }
 
@@ -208,6 +269,10 @@ impl Engine {
 impl State {
     pub fn store(&self) -> &Store<FileDisk> {
         &self.store
+    }
+
+    pub fn paused(&self) -> [u64; 2] {
+        self.paused
     }
 
     pub fn volume(&self, vol: Vol) -> Option<&Volume> {
@@ -310,15 +375,28 @@ impl State {
         Some((nodes, blocks))
     }
 
-    /// log doubled since it was last compact
+    /// log doubled since it was last compact, and then some
     fn due(&self) -> bool {
         let compact = self.store.compacted().max(self.stuck);
-        self.store.committed() > 2 * compact + SMALL_LOG
+        let slack = (self.store.log_room() / 4).clamp(SLACK.0, SLACK.1);
+        self.store.committed() > 2 * compact + slack
     }
 
     /// no room, or a plan that did not replay: log stays
     fn checkpoint(&mut self) -> Result<(), StoreError> {
-        match self.store.checkpoint() {
+        let start = Instant::now();
+        let done = self.compact();
+        self.paused[0] += 1;
+        self.paused[1] += start.elapsed().as_nanos() as u64;
+        done
+    }
+
+    fn compact(&mut self) -> Result<(), StoreError> {
+        let done = {
+            let _alone = self.epoch.write();
+            self.store.checkpoint()
+        };
+        match done {
             Ok(()) => {}
             Err(e @ (StoreError::NoSpace | StoreError::BadPlan)) => {
                 if e == StoreError::BadPlan {
@@ -338,12 +416,12 @@ impl State {
         ino
     }
 
+    fn orphan(&self, vol: Vol, ino: Ino) -> bool {
+        ino != ROOT && (self.node(vol, ino)).is_some_and(|node| node.links.is_empty())
+    }
+
     fn reap_if_orphan(&mut self, vol: Vol, ino: Ino) {
-        if ino != ROOT
-            && self
-                .node(vol, ino)
-                .is_some_and(|node| node.links.is_empty())
-        {
+        if self.orphan(vol, ino) {
             // failure: next mount reaps
             let _ = self.edit(vol, Edit::Reap { ino });
         }

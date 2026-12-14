@@ -70,6 +70,8 @@ A write's record holds where its data is, never the data: `s` is a list of runs 
 
 A write first puts its bytes into free blocks, then updates the in-memory block map and queues one small record that names the runs. The record carries no data.
 
+The device gets whole blocks: a write that ends inside a block is followed by zeros to the block's end, in the same device write. The block is the file's alone, so the zeros change nothing a reader can see. Without them the host has to read a block before it changes part of it, which costs a device read per small file whenever the block is not in the host's cache.
+
 Nothing is overwritten in place. Overwriting a block allocates a new one. Blocks are freed only at a checkpoint, so every block the durable history refers to stays intact until the head has moved past that history.
 
 ### Commit
@@ -94,7 +96,7 @@ A large write followed by `fsync` therefore takes two flushes and no hashing. A 
 
 A checkpoint keeps the log short and frees blocks. It writes a fresh log that rebuilds the current volumes into the idle log half, each volume as a fork of its parent followed by what sets it apart, one volume at a time. It flushes that, writes a head that names it, flushes again, and then treats every block the new log does not name as free.
 
-A checkpoint runs when the log has doubled since the last one, and when the log or the data region is full. The head keeps the length the last checkpoint left, so the rule holds across mounts: a mount replays the log it finds and rewrites it only if it is due.
+A checkpoint runs when the log has grown to twice what the last one left and a quarter of a log half more, the quarter held between 1 MiB and 32 MiB, and when the log or the data region is full. Every request waits for a checkpoint, and a longer log costs nothing until the next mount, which replays it at about 12 ms per MiB. So the rule lets the log run. The head keeps the length the last checkpoint left, so the rule holds across mounts: a mount replays the log it finds and rewrites it only if it is due.
 
 ### Why this shape
 
@@ -145,6 +147,12 @@ Extent maps for passthrough (FUSE 7.47) would share at block granularity with an
 
 Every request is a round trip to user space, so firnfs lets the kernel answer what it can, and corrects it only where it would otherwise be wrong.
 
+### Where a caller wakes
+
+Over io_uring each core has a queue and four server threads pinned to it, so a request is answered on the core it came from. Each thread has a ring of its own and holds one request at a time. The kernel gives a request to a thread that is waiting for one, so a thread asleep in a flush holds up nobody: with one thread per queue, every request from a core waited for the `fsync` in progress there, whichever tenant it belonged to. Whether the caller then wakes on that core is the scheduler's choice. It sees the core busy with the thread that is writing the reply, and prefers an idle core, which costs an interrupt between cores per request.
+
+So a queue thread runs in the idle scheduling class. A core that runs only idle-class threads counts as idle, the caller is woken on it, and the caller preempts the thread at once. An idle-class thread gets almost nothing while any other task wants its core, so a watchdog reads each serving thread's scheduler statistics ten times a second. A thread that spent half of a period waiting for its core, or was runnable for a whole period and never ran, goes to the normal class at nice -10, where a caller from the root control group still tends to wake in place. It stays there 200 ms, then yields again; each failure in a row doubles the stay, up to 64 s, and a second of yielding without starving resets it. A request that carries 64 KiB or more, or asks to read as much, is served in the normal class and the thread yields again before it replies: over that much work the thread could be kept off its core for a long time, and the caller still wakes in place. Leaving the idle class needs `CAP_SYS_NICE`, so a server without it never enters it. [performance.md](performance.md#the-round-trip) has the measurements.
+
 ### Names and attributes
 
 Inside a volume the kernel is the only writer, so a name or an attribute it holds stays true, and it may keep them for an hour. Two things change behind it: a fork or a drop changes the top directory, and a file's first change in a fork changes which inode its names lead to. For those the server tells the kernel what to drop.
@@ -169,6 +177,26 @@ After an unlink, a rename or a link the kernel stamps the file and sends the sta
 
 The kernel behaviour above was read in the Linux 6.18 source (`fs/fuse/dir.c`, `readdir.c`, `inode.c`, `file.c`). Most of it is not a documented interface. The mount tests check each consequence: listings after changes, forks and drops, link counts in other forks after an unlink, and a dropped volume's name. CI runs them on its kernel.
 
+## Layers as streams
+
+Unpacking an image layer through a mount costs about eleven requests per file: the kernel looks the name up, creates the file, asks for its capabilities, writes it, sends its times, and sends owner, mode and times again as the unpacker sets them. A layer of 5,600 entries is 60,000 round trips, and no server can make the kernel send fewer.
+
+So a volume also takes a layer as one stream. The top directory has a name `<volume>.tar` for every volume. It is not listed, and it is a write-only file of the server's user. A tar written to it, uncompressed and from offset 0 in order, is applied to the volume by the server: each entry becomes the same edits a request would have made, through the same verified store. The requests are then one per megabyte of layer.
+
+The stream is read as containerd reads a layer. `.wh.<name>` removes a name from the layers below and `.wh..wh..opq` hides everything below in its directory. A directory over a directory merges and anything else replaces what was there. Missing parent directories are made. A path is walked inside the volume: a symlink in it is followed from the volume's root, and `..` cannot leave. Directory times are set last. `ustar`, pax and GNU long names are read, and extended attributes from pax records are stored.
+
+Applying a stream changes a volume without the kernel hearing of it, which breaks the rule the caches rest on. Three things restore it. A stream may start only while the kernel holds nothing in the volume but its root. Until the stream ends, every other request on the volume fails with `EBUSY`, which the kernel does not cache, so it learns nothing meanwhile. When the stream ends, the server has the kernel drop each name the stream changed in the root, and the attributes of the root and of any node a request that raced with the start got hold of.
+
+The writer opens the file with `O_DIRECT`, because cached pages reach the server in any order and a stream has one. `fsync` ends the stream: it fails unless the tar ended between entries, and the volume answers requests again either way. The kernel sends no request at `close` on this mount, so a writer that dies leaves the volume busy until it is dropped or a new stream starts at offset 0. A stream that fails leaves what it had applied.
+
+A hard link entry is a second name for what its target path names, a symlink included, as containerd has it. Attributes in the `user.` space are kept on files and directories only, which is the kernel's rule.
+
+Two things differ from containerd's applier. A hard link entry leaves the file's owner, mode and times alone. POSIX ACL attributes are skipped, as a mount refuses to store them.
+
+`snapshotter/layers_test.go` unpacks four images both ways, as streams and by containerd's own unpacker through the mount, and compares every entry: type, mode, owner, modification time, link count, link target, device number, content digest and extended attributes. Alpine, UBI 9 init with its 11,165 entries, `python:3.13-slim` and `postgres:17` come out the same. CI runs it.
+
+The gain is in [performance.md](performance.md#containers).
+
 ## Set-id files
 
 A set-uid file lends its owner's identity to whoever runs it. That is the owner's statement about those bytes, so it must not outlive a change to them that the owner did not make.
@@ -185,7 +213,7 @@ So firnfs never changes a mode in a write. The rules, all in `model/privilege.rs
 - A file is created without set-id bits, whatever mode was asked for. It has no bytes yet to vouch for. Tools set the mode after writing the content, so they lose nothing: `tar`, `cp -a`, `install` and Python's `shutil.copy2` were checked here, as root and as an ordinary user.
 - Capabilities need no rule here. The kernel reads them from the server at each exec and removes them itself before a write.
 
-This costs one test of the mode on a marked write, and no extra requests. What it gives up is Linux's behaviour for one case: an unprivileged write to a set-id file is an error, where Linux would write and drop the bits.
+This costs one test of the mode on a marked write, and no extra requests. POSIX allows it: the standard says a write may clear the bits, not that it does, and an implementation may refuse with an error of its own. It is not what ext4 does, which writes and drops the bits, so a program that relies on that is surprised here.
 
 A setgid directory passes its group to what is created in it, and the bit to directories created in it.
 
@@ -202,6 +230,10 @@ Two alternatives were weighed. A map ordered by name has no collisions to defend
 Names with the same hash share an offset and go to the kernel in one reply. If a program's buffer ends between two of them the second is skipped. For that two names in one directory must share 63 bits of a keyed hash, which for a million names happens in about one directory in twenty million.
 
 ## Reading
+
+A read is two steps. The first finds where the bytes are: a list of pieces, each a run of device bytes or a run of zeros. It runs under the lock, shared, and does not touch the device. The second reads the pieces from the device and runs with the lock released, so a change does not wait for a reader's device read.
+
+What makes the second step safe is that a block a file names is never written again until a checkpoint frees it, and that is a theorem ([proof.md](proof.md#a-read-in-two-steps)). Writes go to free blocks, and commits write the log and the head. So the located pieces hold the same bytes whatever runs in between, except a checkpoint. A reader keeps checkpoints out with a second lock that it takes, shared, before it releases the first and holds until its device read returns. A checkpoint takes that lock alone, so it waits for the device reads in flight and for nothing else. A read that located its bytes before an overwrite returns the bytes from before it, which is the order the lock gave the two.
 
 A read asks the device once for each run of blocks that follow one another on it, and fills a hole with zeros in one step. Writes place a run of blocks at a time, so a file written in order reads in few requests. Measured on a cached image file this did not change the rate for stored data, 2.9 to 5.4 GiB/s before and 3.9 to 4.8 after, which is within the noise: the copies dominate there. It raised reading a hole from 1.3 to about 50 GiB/s. A read still copies twice, once from the device and once into the reply.
 

@@ -19,6 +19,7 @@ The binary is `target/release/firnfs`. Running it needs `fusermount3` on `PATH`.
 | `firnfs fork <mountpoint> <volume> [<new>]` | Makes a volume that starts as a copy of a sealed one, and prints its number |
 | `firnfs seal <mountpoint> <volume>` | Makes a volume read-only for good |
 | `firnfs drop <mountpoint> <volume>` | Removes a volume. Its forks have to go first |
+| `firnfs apply <mountpoint> <volume> < layer.tar` | Unpacks a tar into a volume as an image layer, whiteouts included, without a request per file |
 | `firnfs usage <mountpoint> <volume>` | Prints how many files and directories a volume made or changed since it was forked, and the bytes it wrote for them |
 | `firnfs stats <mountpoint>` | Prints how many requests of each kind the mount has served, and the time the server spent in them |
 | `firnfs probe <image>` | Measures the device and prints values for the tuning options |
@@ -48,7 +49,15 @@ $ firnfs drop /mnt/firn 2
 
 These are ioctls on the mount point, open to whoever mounted the filesystem and to root, and durable when they return. A rename from one volume to another fails with `EXDEV`.
 
-Mounted by root, the filesystem serves other users and allows setuid files, as a container's root needs. Mounted by anyone else it is `nosuid,nodev` and private to that user.
+```console
+$ firnfs fork /mnt/firn 0
+4
+$ zcat layer.tar.gz | firnfs apply /mnt/firn 4
+```
+
+`apply` writes the tar to `/mnt/firn/4.tar`, a write-only file that is not listed, and the server unpacks it as containerd would unpack a layer. It works on a volume nothing has looked into yet, and the volume answers `EBUSY` to everything else until the stream ends. See [design.md](design.md#layers-as-streams).
+
+Mounted by root, the filesystem serves other users and allows setuid files, as a container's root needs, raises the kernel's read-ahead for the mount from 128 KiB to 1 MiB, and lifts the kernel's 1% cap on dirty pages for the mount. Mounted by anyone else it is `nosuid,nodev` and private to that user.
 
 ## containerd
 
@@ -63,17 +72,25 @@ firnfs-snapshotter -mount /mnt/firn -root /var/lib/firnfs-snapshotter -address /
   type = "snapshot"
   address = "/run/firnfs-snapshotter.sock"
 
+# The same socket unpacks layers: each goes to its volume as one stream.
+[proxy_plugins.firnfs-layers]
+  type = "diff"
+  address = "/run/firnfs-snapshotter.sock"
+[plugins."io.containerd.service.v1.diff-service"]
+  default = ["firnfs-layers", "walking"]
+
 # Without this a pull does not unpack into a snapshotter that is a plugin.
 [plugins."io.containerd.transfer.v1.local"]
   [[plugins."io.containerd.transfer.v1.local".unpack_config]]
     platform = "linux/amd64"
     snapshotter = "firnfs"
+    differ = "firnfs-layers"
 
 ctr images pull --snapshotter firnfs docker.io/library/alpine:latest
 ctr run --rm -t --snapshotter firnfs docker.io/library/alpine:latest demo sh
 ```
 
-Prepare is a fork, Commit is a seal, Remove is a drop, and a snapshot reaches the runtime as a bind mount of its volume's directory. A container's root is then one filesystem with nothing stacked on it, and every container is served from one mount. containerd's snapshotter suite passes.
+Prepare is a fork, Commit is a seal, Remove is a drop, and a snapshot reaches the runtime as a bind mount of its volume's directory. The `firnfs-layers` plugin reads a layer from containerd's content store, at the socket `-containerd` names, and writes it to the volume's `.tar` file ([design.md](design.md#layers-as-streams)). For a snapshot that is not a firnfs volume it declines, and containerd's own unpacker, `walking`, takes over. Leave the plugin out and every layer is unpacked file by file through the mount, which works and is slower. A container's root is then one filesystem with nothing stacked on it, and every container is served from one mount. containerd's snapshotter suite passes.
 
 Set `/sys/module/fuse/parameters/enable_uring` to `Y` before mounting where the kernel has it. Image unpack and databases gain the most, see [performance.md](performance.md#containers).
 
@@ -116,7 +133,7 @@ One thing follows for volumes. A volume is sealed as the server has it, and a wr
 
 ### io_uring
 
-Requests travel over `/dev/fuse` by default. On Linux 6.14 or later the kernel can deliver them over io_uring, one queue per CPU, and firnfs then answers each request on the core its caller runs on. The kernel has this off by default. To turn it on, as root, before mounting:
+Requests travel over `/dev/fuse` by default. On Linux 6.14 or later the kernel can deliver them over io_uring, one queue per CPU, and firnfs then answers each request on the core its caller runs on. Its queue threads run in the idle scheduling class, or at nice -10 while other tasks want their cores, when the server has `CAP_SYS_NICE`, as root does. Without it small-file work takes two to four times as long on a machine with idle cores: see [performance.md](performance.md#the-round-trip). The kernel has io_uring for FUSE off by default. To turn it on, as root, before mounting:
 
 ```
 echo Y > /sys/module/fuse/parameters/enable_uring

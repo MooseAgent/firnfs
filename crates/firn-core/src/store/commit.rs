@@ -46,6 +46,7 @@ impl<D: Disk> Store<D> {
                     || recovered(c) == Some(old(self).durable() + old(self).flushing() + old(self).pending()))
                     ==> #[trigger] allowed(c),
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
             match ticket {
                 Ok(Some(_)) => {
@@ -116,6 +117,7 @@ impl<D: Disk> Store<D> {
             old(self).inv(),
             old(self).held_ops@.len() == 0,
         ensures
+            final(self).keeps(old(self)),
             final(self).inv(),
             !final(self).failed,
             final(self).waiting,
@@ -168,6 +170,7 @@ impl<D: Disk> Store<D> {
                     old(self).durable() + old(self).carried(),
                 ) || recovered(c) == Some(old(self).durable() + old(self).pending())) ==> #[trigger] allowed(c),
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             match done {
                 Ok(()) => {
                     &&& !final(self).failed
@@ -235,6 +238,10 @@ impl<D: Disk> Store<D> {
             self.failed = true;
             return Err(StoreError::Io);
         }
+        let ghost logged = *self;
+        proof {
+            logged.log_write_keeps(old(self), at as int, tail@);
+        }
         let done = self.propose(tail.as_slice(), whole, Ghost(allowed));
         proof {
             if done is Ok {
@@ -274,6 +281,7 @@ impl<D: Disk> Store<D> {
                     old(self).durable() + old(self).carried(),
                 ) || recovered(c) == Some(old(self).durable() + old(self).pending())) ==> #[trigger] allowed(c),
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             match done {
                 Ok(()) => {
                     &&& !final(self).failed
@@ -464,6 +472,7 @@ impl<D: Disk> Store<D> {
                 &&& held(d, old(self).held_ops@)
             }),
         ensures
+            final(self).keeps(old(self)),
             final(self).inv_on(DiskView { late: before.late, ..final(self).disk.model() }),
             !final(self).failed,
             !final(self).flying,
@@ -542,6 +551,7 @@ impl<D: Disk> Store<D> {
                 &&& all ==> held(d, old(self).queue())
             }),
         ensures
+            final(self).keeps(old(self)),
             final(self).inv(),
             !final(self).failed,
             final(self).idle(),
@@ -603,6 +613,7 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
             match done {
                 Ok(()) => {
@@ -631,6 +642,8 @@ impl<D: Disk> Store<D> {
             reads_append(kept, batch, d.body);
         }
         self.disk.flush_end();
+        let ghost flushed = *self;
+        assert(flushed.keeps(old(self)));
         self.finish(false, Ghost(d));
         proof {
             assert(self.flushing() =~= Seq::<SpecOp>::empty());
@@ -644,6 +657,7 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
             match done {
                 Ok(()) => {
@@ -680,6 +694,8 @@ impl<D: Disk> Store<D> {
             self.sync_holds(d);
             reads_append(kept, batch, d.body);
         }
+        let ghost synced = *self;
+        assert(synced.keeps(old(self)));
         self.finish(true, Ghost(d));
         proof {
             assert(self.flushing() =~= Seq::<SpecOp>::empty());
@@ -700,6 +716,7 @@ impl<D: Disk> Store<D> {
                     || recovered(c) == Some(old(self).durable() + old(self).flushing() + old(self).pending()))
                     ==> #[trigger] allowed(c),
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
             match done {
                 Ok(()) => {

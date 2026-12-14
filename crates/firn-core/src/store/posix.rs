@@ -3,6 +3,8 @@
 use super::error::StoreError;
 #[cfg(verus_keep_ghost)]
 use super::recovered::recovered;
+#[cfg(verus_keep_ghost)]
+use super::store::whole_blocks;
 use super::store::Store;
 use crate::disk::{Crashed, Disk, Extent};
 #[cfg(verus_keep_ghost)]
@@ -88,6 +90,7 @@ impl<D: Disk> Store<D> {
                     old(self).durable() + old(self).flushing(),
                 )) ==> #[trigger] allowed(c),
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
             !final(self).failed() ==> final(self).durable() == old(self).durable() && final(self).flushing() == old(
                 self,
@@ -172,6 +175,7 @@ impl<D: Disk> Store<D> {
                     old(self).durable() + old(self).flushing(),
                 )) ==> #[trigger] allowed(c),
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
             !final(self).failed() ==> final(self)@ == old(self)@ && final(self).durable() == old(self).durable()
                 && final(self).flushing() == old(self).flushing() && final(self).pending() == old(self).pending()
@@ -194,6 +198,7 @@ impl<D: Disk> Store<D> {
                 self.flushing() == old(self).flushing(),
                 self.pending() == old(self).pending(),
                 self.room() == old(self).room(),
+                self.keeps(old(self)),
                 forall|c: Crashed|
                     (recovered(c) == Some(old(self).durable()) || recovered(c) == Some(
                         old(self).durable() + old(self).flushing(),
@@ -210,8 +215,10 @@ impl<D: Disk> Store<D> {
             let ghost was = self.disk.model().body;
             let ghost image = self.image;
             let ghost placed = runs@;
+            let ghost prior = *self;
             let run = self.place(rest, Ghost(allowed))?;
             proof {
+                self.fresh_write_keeps(&prior, whole_blocks(run));
                 let now = self.disk.model().body;
                 assert(rest@.take(run.len as int) =~= data@.subrange(done as int, done + run.len));
                 assert forall|k: int| 0 <= k < placed.len() implies (#[trigger] placed[k]).of(now) == placed[k].of(
@@ -219,6 +226,7 @@ impl<D: Disk> Store<D> {
                 ) by {
                     assert forall|a: int| placed[k].holds(a) implies now[a] == was[a] by {
                         assert(image.marked(a));
+                        assert(!whole_blocks(run).holds(a));
                     }
                     assert(placed[k].of(now) =~= placed[k].of(was));
                 }
@@ -270,6 +278,7 @@ impl<D: Disk> Store<D> {
                     old(self).durable() + old(self).flushing(),
                 )) ==> #[trigger] allowed(c),
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
             !final(self).failed() ==> final(self).durable() == old(self).durable() && final(self).flushing() == old(
                 self,
@@ -312,6 +321,7 @@ impl<D: Disk> Store<D> {
             old(self).inv(),
             data.len() > 0,
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
             match done {
                 Ok(()) => pwrite_by(old(self)@, vol, ino, off, data@, time, fsetid) == Ok::<Space, Error>(final(self)@),
@@ -339,6 +349,7 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
             match done {
                 Ok(()) => truncate_by(old(self)@, vol, ino, len, time, fsetid) == Ok::<Space, Error>(final(self)@),

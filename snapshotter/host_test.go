@@ -56,14 +56,20 @@ func newHost(t *testing.T, mkfs ...string) *host {
 	}
 	t.Cleanup(func() { unmount() })
 
-	service, err := listen(filepath.Join(root, "snapshotter.sock"), filepath.Join(root, "names"), mount)
+	config, socket := filepath.Join(root, "containerd.toml"), filepath.Join(root, "containerd.sock")
+	service, err := listen(filepath.Join(root, "snapshotter.sock"), filepath.Join(root, "names"), mount, socket)
 	if err != nil {
 		t.Fatal(err)
 	}
 	go service.Serve()
 	t.Cleanup(func() { service.Close() })
 
-	config, socket := filepath.Join(root, "containerd.toml"), filepath.Join(root, "containerd.sock")
+	plugin := filepath.Join(root, "snapshotter.sock")
+	// FIRNFS_LAYERS=files: containerd unpacks file by file, for comparison
+	streamed, differ := `"firnfs-layers", `, `differ = "firnfs-layers"`
+	if os.Getenv("FIRNFS_LAYERS") == "files" {
+		streamed, differ = "", ""
+	}
 	text := fmt.Sprintf(`version = 3
 root = %q
 state = %q
@@ -72,11 +78,17 @@ state = %q
 [proxy_plugins.firnfs]
   type = "snapshot"
   address = %q
+[proxy_plugins.firnfs-layers]
+  type = "diff"
+  address = %q
+[plugins."io.containerd.service.v1.diff-service"]
+  default = [%s"walking"]
 [plugins."io.containerd.transfer.v1.local"]
   [[plugins."io.containerd.transfer.v1.local".unpack_config]]
     platform = "linux/%s"
     snapshotter = "firnfs"
-`, filepath.Join(root, "root"), filepath.Join(root, "state"), socket, filepath.Join(root, "snapshotter.sock"), runtime.GOARCH)
+    %s
+`, filepath.Join(root, "root"), filepath.Join(root, "state"), socket, plugin, plugin, streamed, runtime.GOARCH, differ)
 	if err := os.WriteFile(config, []byte(text), 0644); err != nil {
 		t.Fatal(err)
 	}

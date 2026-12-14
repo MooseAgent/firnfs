@@ -35,8 +35,7 @@ pub struct Engine {
     epoch: Arc<Epoch>,
 }
 
-/// shared while reading located bytes. a checkpoint frees blocks:
-/// it takes this alone, under `state`
+/// shared across a fetch. checkpoint takes it alone, under `state`
 type Epoch = RwLock<()>;
 
 pub struct State {

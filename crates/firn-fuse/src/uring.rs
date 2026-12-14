@@ -488,7 +488,9 @@ fn possible_cpus() -> usize {
 /// set once a request came by a queue
 pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) -> Arc<AtomicBool> {
     let carries = Arc::new(AtomicBool::new(false));
-    let posts: Vec<Arc<Post>> = (0..LANES * possible_cpus()).map(|_| Arc::default()).collect();
+    let posts: Vec<Arc<Post>> = (0..LANES * possible_cpus())
+        .map(|_| Arc::default())
+        .collect();
     for (lane, post) in posts.iter().enumerate() {
         let (server, carries, post) = (Arc::clone(server), Arc::clone(&carries), Arc::clone(post));
         let qid = (lane / LANES) as u16;

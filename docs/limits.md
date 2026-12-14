@@ -1,6 +1,10 @@
-# Limits
+# Limits and caveats
 
-What firnfs does differently from other Linux filesystems, and what it cannot do yet. [roadmap.md](roadmap.md) says what is planned.
+The boundary is POSIX, the Open Group Base Specifications ([Issue 8](https://pubs.opengroup.org/onlinepubs/9799919799/), IEEE Std 1003.1-2024). This page keeps two kinds of statement apart.
+
+A limit is something POSIX requires that firnfs does not do, or a bound on what firnfs can hold, survive or run on. Limits are ours to remove, and [roadmap.md](roadmap.md) says which are planned.
+
+A caveat is behaviour POSIX allows that ext4 and the other common Linux filesystems do not show. A program written against ext4 can be surprised by one. It is not an error in firnfs, and most caveats are deliberate.
 
 ## Know these first
 
@@ -11,40 +15,70 @@ What firnfs does differently from other Linux filesystems, and what it cannot do
 - If the server process dies, every container on it loses its root until the filesystem is mounted again.
 - Containers have run only as root, on containerd with runc.
 
-## Where firnfs is stricter than POSIX requires
+## Stricter than POSIX requires
 
 - Every operation is crash-atomic, including multi-block writes.
 - Write-then-rename is crash-safe without `fsync`.
 - Nobody needs to `fsync` a parent directory.
 - A crash leaves all volumes at one moment: a container's files and the layers under it never disagree about when the crash happened.
+- A write that does not fit fails with `ENOSPC` and changes nothing. POSIX would allow a short write.
 
-## Differences from Linux filesystems
+## Limits against POSIX
 
-- A write or truncation of a set-uid or set-gid file by a caller without `CAP_FSETID` fails with `ETXTBSY`. Linux would clear the bits and go on. See [Set-id files](design.md#set-id-files).
-- A file created with set-id bits in its mode starts without them. Set them with `chmod` once the content is written.
-- `fallocate` moves the end of a file and sets nothing aside: a later write into the range can still find the device full. Punching holes and zeroing ranges are refused with `EOPNOTSUPP`. On a set-uid or set-gid file it is refused like an unprivileged write, whoever asks, because the request does not say who does.
-- `fsync` on any file commits every pending operation of every volume, in order. There is one history, so one file cannot become durable ahead of an earlier operation on another.
-- No rename or hard link from one volume to another. Both fail with `EXDEV`.
-- Inode numbers are per volume. Two volumes show the same number for a file one was forked with, on one device number. Tools that walk several volumes at once and match files by device and inode will take a file and its fork's changed copy for one file.
-- No access time. `atime` is reported as `mtime`.
-- The kernel keeps a regular file's size and times and tells the server. Its stamps come from a coarse clock, so two changes a few milliseconds apart can carry the same time.
+Each of these is something the standard says shall hold and here does not.
+
+- No access time. POSIX has `read` mark the last data access timestamp for update; firnfs reports `atime` as `mtime` and ignores a request to set it. Linux mounted with `noatime` makes the same choice for reads, but keeps a time that `utimensat` sets.
+- A file's identity is not unique across volumes. POSIX says distinct files shall have distinct pairs of `st_dev` and `st_ino`. Inode numbers are per volume and every volume shows one device number, so a file and the changed copy of it in a fork share a pair. A tool that walks several volumes at once and matches files by that pair, as `tar` and `rsync -H` do for hard links, takes the two for one file. Inside one volume the pair is unique.
+- `posix_fallocate` does not reserve space. It moves the end of the file and returns success, and a later write into the range can still find the device full, which POSIX says shall not happen. Every write here goes to a new block, so the promise would need a reservation that outlives the call.
+- A listing can miss a name. Two names in one directory with the same hash are listed in one reply, and a program whose buffer ends between them misses the second, though the name was there throughout. The two names have to share 63 bits of a keyed hash: for directories of a million names, about one in twenty million has such a pair. See [Directories](design.md#directories).
+- With page sharing, which is the default, three more: see [Page sharing](#page-sharing). `--unshared` has none of them.
+
+The pjdfstest suite (8,792 tests at commit `85a8aea`, run as root over io_uring) fails 18 here: 14 that read back an access time, and 4 in `rename/24`, which expects a directory's link count to follow its subdirectories and is a caveat below. One more script, `utimensat/09` on times past 2038, stops early; we have not looked into why.
+
+## Caveats: allowed by POSIX, unlike ext4
+
+- A write or truncation of a set-uid or set-gid file by a caller without `CAP_FSETID` fails with `ETXTBSY`, where ext4 writes and clears the bits. POSIX says the bits may be cleared by a write, not that they are, and lets an implementation return an error the standard does not list for a function. The reason is in [Set-id files](design.md#set-id-files).
+- A file created with set-id bits in its mode starts without them. POSIX leaves the effect of mode bits other than the permission bits at creation unspecified. Set them with `chmod` once the content is written, as `tar`, `cp -a` and `install` do.
+- `fsync` on any file commits every pending operation of every volume, in order. There is one history, so one file cannot become durable ahead of an earlier operation on another. The call does more than POSIX asks and can take longer than on ext4 for that reason.
+- A directory's link count is 1. firnfs keeps no entries for `.` and `..`, so nothing else links to a directory. POSIX defines the count as the number of hard links and says nothing particular to directories. btrfs reports the same.
+- A listing is in hash order under a key drawn at mount, so its order changes from mount to mount. POSIX gives a listing no order.
+- The kernel keeps a regular file's size and times and tells the server. Its stamps come from a coarse clock, so two changes a few milliseconds apart can carry the same time. POSIX does not fix a clock's resolution.
+- A rename or a hard link from one volume to another fails with `EXDEV`, though both show one device number. Volumes are separate filesystems in this respect, as subvolumes of btrfs are.
+
+## Outside POSIX
+
+Linux interfaces that the standard does not define.
+
+- No POSIX ACLs; despite the name they come from a draft that was withdrawn. The two ACL attribute names are refused, because an ACL would be stored and not enforced.
+- Other extended attributes are stored. A value is at most 64 KiB, and a node's names at most 64 KiB together.
+- `fallocate`: punching holes and zeroing ranges are refused with `EOPNOTSUPP`. On a set-uid or set-gid file the call is refused like an unprivileged write, whoever asks, because the request does not say who does.
+- File locks are the kernel's, kept on this machine. That is all one mount needs.
+- Permission checks are done by the kernel (`default_permissions`).
+- Rootless containers, user namespaces and id-mapped mounts have not been tried: see [Containers](#containers).
+
+## Volumes
+
+Volumes are firnfs's own, so nothing outside defines how they should behave. These are the edges.
+
 - A write the kernel still holds for an open file when its volume is sealed is refused afterwards. See [usage.md](usage.md#writes-held-by-the-kernel).
 - A dropped volume's number cannot be given to a new fork until the filesystem is mounted again. The kernel may still cache what was under it.
-- No POSIX ACLs. The two ACL attribute names are refused, because an ACL would be stored and not enforced. Other extended attributes are stored. A value is at most 64 KiB, and a node's names at most 64 KiB together.
-- No file locks beyond what the kernel does locally.
-- A directory's link count is 1.
-- A listing is in hash order under a key drawn at mount, so its order changes from mount to mount. Two names in one directory with the same hash are listed in one reply, and a program whose buffer ends between them misses the second. See [Directories](design.md#directories).
-- Permission checks are done by the kernel (`default_permissions`).
+- A volume taking a tar stream answers `EBUSY` to everything else until the stream ends, and takes one only while the kernel holds nothing of it but its root. See [design.md](design.md#layers-as-streams).
+- A volume's usage counts what it changed since it was forked: a file counts by the blocks the volume wrote, and a file it only renamed or chmodded counts as a node with no bytes. There are no quotas.
 
 ## Page sharing
 
 Forks share one page cache for the files they have not changed. The kernel was not designed for that, and it has costs. `firnfs mount --unshared` has none of them. [Sharing between forks](design.md#sharing-between-forks) explains why they happen.
 
+Three are limits against POSIX, all about a file a fork inherited and is changing for the first time:
+
+- A descriptor opened before the change keeps reading the file as the fork inherited it. POSIX has a read see an earlier write to the same file.
+- A change through a read-only descriptor, such as `fchmod`, fails with `ESTALE`. The same change by path works. `systemd-tmpfiles` changes modes this way, so its `z` and `Z` lines fail on files that came with the image, with "Stale file handle". systemd itself boots and reports `running`.
+- If the file has several names, its other names in that fork follow a moment later. Until the kernel has dropped them they show the file as the fork inherited it, content and link count. The window is the time one message takes to reach the kernel; the tests wait for it. See [roadmap.md](roadmap.md#before-it-holds-data-you-care-about).
+
+The rest are caveats or costs:
+
 - Opening a file costs a round trip to the server.
-- When a fork first changes a file that has several names, its other names in that fork follow a moment later. Until the kernel has dropped them they show the file as the fork inherited it, content and link count. The window is the time one message takes to reach the kernel; the tests wait for it. See [roadmap.md](roadmap.md#before-it-holds-data-you-care-about).
 - When a fork removes, renames or links a name of a file it shares, the change time the kernel shows for that file moves in the other forks as well, until the kernel drops the inode. Its link count reads one lower there for a moment, until the kernel has asked again. The stored attributes stay as they were.
-- A descriptor opened before a file's first change in its fork keeps reading the file the fork inherited.
-- A change through a read-only descriptor to a file the fork has not changed yet fails with `ESTALE`. The same change by path works. `systemd-tmpfiles` changes modes this way, so its `z` and `Z` lines fail on files that came with the image, with "Stale file handle". systemd itself boots and reports `running`.
 - A first change to a file made from outside a mount namespace takes off a mount that namespace has on the file. For a container that means a write from the host to a file such as `/etc/hosts` in the container's volume. We have not seen containerd or runc do this to a running container.
 
 ## Memory
@@ -67,10 +101,9 @@ Forks share one page cache for the files they have not changed. The kernel was n
 - A checkpoint rewrites the metadata log: every volume as what sets it apart from its parent. Mount replays it. Both grow with what volumes changed, not with the number of forks or the amount of data.
 - Each log half is 1/64 of the device, at least 1 MiB. What every volume changed has to fit in one half.
 - Space freed by an overwrite, a truncate, an unlink or a drop comes back at the next checkpoint. A full device triggers one.
-- A write that does not fit fails with `ENOSPC` and changes nothing. A truncation needs no free block.
+- A truncation needs no free block.
 - A write that does not cover whole blocks reads the edge blocks first.
 - A filesystem cannot be resized.
-- A volume's usage counts what it changed since it was forked: a file counts by the blocks the volume wrote, and a file it only renamed or chmodded counts as a node with no bytes. There are no quotas.
 
 ## Failures
 
@@ -88,5 +121,5 @@ Forks share one page cache for the files they have not changed. The kernel was n
 
 ## Platform
 
-- Linux only, through FUSE. Metadata operations are several times slower than on an in-kernel filesystem. See [performance.md](performance.md).
+- Linux only, through FUSE. A request is a round trip to user space, so an operation on a small file takes three to six times as long as on ext4. See [performance.md](performance.md).
 - The kernel has to speak FUSE protocol 7.36 or later, which Linux 5.17 does.

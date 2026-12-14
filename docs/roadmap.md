@@ -35,10 +35,20 @@ The format is not fixed, and less of it needs fixing than it seems. A checkpoint
 2. Digests of file data, checked on read. They are per block, so they belong to the layout: 32 bytes per 4 KiB, stored with the block map. Without them a flipped bit in a data block is returned as data.
 3. A second copy of the metadata, or a reasoned decision against one. Metadata is small beside data, and losing it loses everything.
 4. A model for the two unproved pieces that decide which bytes a reader sees: the table of kernel node ids, and the copy on first write through a fork. Then attributes, listings and inode allocation.
-5. Tests from outside: the POSIX suites that apply, random file operations checked against a plain file for days, and crash runs on a real device.
+5. Tests from outside. pjdfstest runs by hand today ([limits.md](limits.md#limits-against-posix)); it belongs in CI, with the other POSIX suites that apply, random file operations checked against a plain file for days, and crash runs on a real device.
 6. A checker, and a salvage tool that reads what it can from an image recovery refuses.
 7. Stated behaviour at the edges: a full device, an I/O error, a device that drops flushes.
 8. The other names of a file a fork has just changed, redirected at once. Today they follow a moment later, see [limits.md](limits.md#page-sharing).
+
+## Against POSIX
+
+POSIX is the boundary ([limits.md](limits.md)). What it requires and firnfs does not do is work to finish, in this order. What it allows and ext4 does differently stays as it is unless it costs users more than it gives.
+
+1. A listing that cannot miss a name: names with one hash get positions of their own.
+2. Access times as far as a server can keep them. A time set by `utimensat` can be stored and reported, and that is ours to do. A read from the kernel's cache never reaches the server, so marking reads needs the kernel to say so.
+3. A device number per volume, so that a file and its changed copy in a fork have different identities. The kernel can mount a directory of a FUSE filesystem as a filesystem of its own (`FUSE_SUBMOUNTS`); that this fits volumes is our reading and has not been tried.
+4. `posix_fallocate` that reserves, or that refuses. A reservation is a count of blocks held back for a file, recorded like any other change.
+5. The three that come with page sharing. One is item 8 under Trust. The other two, a descriptor that outlives a file's first change in a fork, follow from giving forks one inode in the kernel, and need the kernel to share pages between inodes instead.
 
 ## Scale
 
@@ -48,7 +58,6 @@ The format is not fixed, and less of it needs fixing than it seems. A checkpoint
 4. Block maps as runs, so a file laid out in one piece costs one entry in memory, not 16 bytes per block. Directory tables that share structure the way the node map does, so the first change to a large directory in a fork copies a path.
 5. Quotas. A volume's usage is a comparison with its parent today; a limit needs a running count.
 6. Growing a filesystem. The head records the size the layout was made for and a mount refuses any other.
-7. Access times, or a reasoned decision to stay without them.
 
 ## For sandboxes and containers
 

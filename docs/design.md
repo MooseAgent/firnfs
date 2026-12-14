@@ -213,7 +213,7 @@ So firnfs never changes a mode in a write. The rules, all in `model/privilege.rs
 - A file is created without set-id bits, whatever mode was asked for. It has no bytes yet to vouch for. Tools set the mode after writing the content, so they lose nothing: `tar`, `cp -a`, `install` and Python's `shutil.copy2` were checked here, as root and as an ordinary user.
 - Capabilities need no rule here. The kernel reads them from the server at each exec and removes them itself before a write.
 
-This costs one test of the mode on a marked write, and no extra requests. What it gives up is Linux's behaviour for one case: an unprivileged write to a set-id file is an error, where Linux would write and drop the bits.
+This costs one test of the mode on a marked write, and no extra requests. POSIX allows it: the standard says a write may clear the bits, not that it does, and an implementation may refuse with an error of its own. It is not what ext4 does, which writes and drops the bits, so a program that relies on that is surprised here.
 
 A setgid directory passes its group to what is created in it, and the bit to directories created in it.
 

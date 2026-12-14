@@ -64,7 +64,7 @@ Together: the bytes under a set-id bit change only at the hands of a caller the 
 ## Assumptions
 
 - Verus, Z3, and rustc are correct.
-- The model in `model/` says what a filesystem should do. It is the definition of correct, so it has to be read.
+- The model in `model/` says what a filesystem should do. It is the definition of correct, so it has to be read. It follows POSIX where POSIX speaks; [limits.md](limits.md#limits-against-posix) lists where the mounted filesystem does not. One of those is the model's own: it has no access time.
 - The device behaves as `disk/mod.rs` says:
   - An unflushed write to the body may leave any bytes in its range.
   - A write followed by zeros to the end of its block (`write_padded`) is one write of the data and the zeros.

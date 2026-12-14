@@ -163,7 +163,7 @@ A volume's tree is a trie with reference-counted nodes. A fork takes a reference
 - [docs/design.md](docs/design.md): on-disk format, data structures, how forks share pages
 - [docs/proof.md](docs/proof.md): what is proved, what is assumed, what is not covered
 - [docs/performance.md](docs/performance.md): all measurements and how they were taken
-- [docs/limits.md](docs/limits.md): limits and differences from POSIX
+- [docs/limits.md](docs/limits.md): where firnfs falls short of POSIX, and where it does what POSIX allows and ext4 does not
 - [docs/roadmap.md](docs/roadmap.md): what comes next
 
 ## Building and testing

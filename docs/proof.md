@@ -4,7 +4,7 @@
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 465 verified, 0 errors
+verification results:: 476 verified, 0 errors
 ```
 
 The crate contains no `assume` and no `admit`. What it does take on trust is listed under [Assumptions](#assumptions).
@@ -41,10 +41,19 @@ Together: the bytes under a set-id bit change only at the hands of a caller the 
 
 - The in-memory volumes do what the model prescribes for every operation: the same new state on success, the same error and an unchanged state on failure (`tree/fs.rs`, `tree/volumes.rs`).
 - File contents are part of that. A file is a map from blocks to device extents, and its bytes are defined by reading those extents from the device (`tree/file.rs`).
-- `lookup` and `read` return what the model says, with `read` fetching the bytes from the device (`model/query.rs`, `tree/fs.rs`, `store/store.rs`).
+- `lookup` and `read` return what the model says (`model/query.rs`, `tree/fs.rs`, `store/store.rs`). A read is two steps, described next.
 - A write at any offset does what `pwrite` does (`model/posix.rs`, `store/posix.rs`). The tree only replaces whole blocks, so the store widens a write to the block edges with the bytes already there, and the proof says the widened write is the one that was asked for.
 - A truncation at any length is one operation of the model. It shortens the entry of the block it ends in and moves no data (`File::resize`).
 - A store operation that returns an error has changed nothing, unless the device itself failed (the contracts of `mutate`, `pwrite` and `truncate`). A write checks that it applies, puts its data in free blocks that nothing names yet, and only then records it. However many runs the data landed in, it is one record, and a record is applied whole or not at all, so a write cannot stop half way.
+
+### A read in two steps
+
+- `locate` finds where a read's bytes are and does not touch the device. It returns pieces, each a run of device bytes or a run of zeros. Read from the device and laid end to end, the pieces are what the model says the read returns (`File::locate`, `Store::locate`, `disk/piece.rs`).
+- `fetch` reads the pieces, one device read each, and returns those bytes (`disk/piece.rs`). `Store::read` is `locate` then `fetch`.
+- Every device byte a piece names is a byte some file names. Such a byte stays named and keeps its value through every store operation except a checkpoint: `mutate`, `pwrite`, `truncate`, `seal`, `settle`, `drain` and `commit` each ensure it (`Store::keeps`).
+- So pieces located in one state fetch the same bytes in any state reached from it by those operations (`Store::located_stays`). The mount relies on this to fetch without the lock, see [Reading](design.md#reading).
+
+The theorem stops at a checkpoint, which is the one operation that frees blocks. That a checkpoint changes no data block and only forgets some is how the code is written and is not stated as a contract.
 
 ### Crashes
 
@@ -71,7 +80,7 @@ Together: the bytes under a set-id bit change only at the hands of a caller the 
   - A flush makes durable everything written before it began. Bytes written while it runs are not covered by it.
   - An unflushed write to a head slot leaves the old head, the new one, or bytes whose trailing digest does not match them.
   - A disk's flush reports success only when the flush is done. The store takes that report only through a ticket that names the store and the flush it was cut for.
-- `disk/file.rs` implements that model over a file. It has no proof.
+- `disk/file.rs` implements that model over a file. It has no proof. A second handle on the same file (`Reader`) reads the bytes the first handle wrote.
 - BLAKE3, in two ways (`hash.rs`). The `blake3` crate computes it, with no proof. And the proof assumes that two different inputs never have the same digest. That is false as mathematics and is the standard cryptographic assumption: nobody can find such a pair.
 - The hash of a name (`digest.rs`) is the standard library's SipHash under a random key. The proof assumes only that equal names hash alike while the process runs.
 - The specifications `vstd` assumes of the Rust standard library, and three of our own for `Arc` (`tree/arc.rs`): a value reached through a shared pointer is the value put there, whether it is borrowed in place, copied out, or found to be the same allocation.
@@ -94,6 +103,7 @@ Code with no proof:
 Properties with no proof:
 
 - Linearizability. One reader-writer lock orders everything: changes run alone, reads share. The lock and that split are trusted.
+- That a read fetches before a checkpoint can free what it located. The mount holds a second lock, shared, from before it releases the first until the fetch returns, and a checkpoint takes the second lock alone (`Engine::read` and `State::compact` in `crates/firnfs/src/engine.rs`). The theorem above covers everything else that can run in between. This was checked once by hand and is not a test in the repository: a build that holds one read for 3 s between the two steps, while the file is rewritten and the device filled twice, returned the file's own bytes with the second lock and none of them without it.
 - Progress and timing. The model lets any mutation fail with `ENOSPC`.
 - That the mount shares a file between forks only when the core says it may. The theorem is proved. The code that keys the kernel's inodes by owner is in the shell.
 - That the shell passes the kernel's flag on unchanged, and replies to `SETATTR` with the attributes the core now holds. Both are a line each in `crates/firnfs/src/fuse.rs`.

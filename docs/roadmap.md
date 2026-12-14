@@ -24,6 +24,8 @@ The format is not fixed, and less of it needs fixing than it seems. A checkpoint
 
    The root is how the store states its invariant: the tree, read through the bytes now on the device, equals the replay of the log read through the same bytes. Nothing built outside one call under the lock can be trusted after it, because the bytes may have moved, and it is unproved code that carries the result from one call to the next. We tried three designs against this (a checkpoint built in the background, a sealed volume's tree carried into the next checkpoint, a tree decoded from its own encoding) and each stops at the same place.
 
+   One fact of that kind is now proved and used: a block a file names does not change before a checkpoint ([proof.md](proof.md#a-read-in-two-steps)). It lets a read fetch outside the lock. It says nothing yet about a checkpoint itself, which is where the steps below start.
+
    In steps:
    1. State the tree against a model whose files are maps of blocks, with no device in it. Bytes enter once, at the top, where the store's view is that model read through the device. Replay, comparison and the image's invariant become facts about structure.
    2. A checkpoint built outside the lock. The store hands out a copy of its tree, which costs a reference, and takes back the new log with the edits made meanwhile replayed onto it. The job is tied to the store by the digest of the log it started from, which the proof can use: it already assumes nobody finds two logs with one digest. The pause becomes what changed during the build.
@@ -52,10 +54,9 @@ POSIX is the boundary ([limits.md](limits.md)). What it requires and firnfs does
 
 ## Scale
 
-1. Steps 2 to 5 above. They remove the checkpoint pause, the mount-time replay and the memory bound, in that order.
+1. Steps 2 to 5 of the first item under Trust. They remove the checkpoint pause, the mount-time replay and the memory bound, in that order.
 2. A lock per volume, and a commit that one tenant's `fsync` does not make every tenant pay for. Two parts of this are done: a request no longer waits for another tenant's flush on its core, and lookups in one directory no longer queue in the kernel ([performance.md](performance.md#copies-and-the-lock)). What is left is the lock itself.
-3. Reads that copy outside the lock. A read holds the lock, shared, while it reads the device and copies, and a waiting change holds back everything behind it. Beside a reader of an uncached file, an empty create takes 39 µs where it takes 14 alone, and the server spends 14 µs in it where it spends 2. Reading the device first and copying under the lock brought that to 24 to 31 µs and cost the reader a fifth of its speed, so it is not in the code. The read has to find its blocks under the lock and copy outside it, with checkpoints held off meanwhile, since a checkpoint is the only thing that frees a block. That last fact is how the store is built and is not a theorem yet; the read should not leave the proof before it is one.
-4. Block maps as runs, so a file laid out in one piece costs one entry in memory, not 16 bytes per block. Directory tables that share structure the way the node map does, so the first change to a large directory in a fork copies a path.
+3. Block maps as runs, so a file laid out in one piece costs one entry in memory, not 16 bytes per block. Directory tables that share structure the way the node map does, so the first change to a large directory in a fork copies a path.
 5. Quotas. A volume's usage is a comparison with its parent today; a limit needs a running count.
 6. Growing a filesystem. The head records the size the layout was made for and a mount refuses any other.
 
@@ -107,7 +108,7 @@ Most of the distance to ext4 on small files is requests the protocol sends and f
 
 Each follows from [the hardware assumed](design.md#hardware-assumed):
 
-1. Data writes outside the lock. A write leases free blocks under the lock, fills them without it, and records the operation under it. The record has to know that the blocks hold what was written, across calls, which is the same obstacle as step 1 under Trust and comes after it.
+1. Data writes outside the lock. A write leases free blocks under the lock, fills them without it, and records the operation under it. The record has to know that the blocks hold what was written, across calls. Reads got the matching fact for named blocks; leased blocks are not named yet, so this needs its own: a leased block is written by its lessee alone.
 2. Direct, asynchronous device I/O on a raw block device: data in chunks of 128 KiB, the log padded to 4 KiB as data already is, and a commit submitted as one wave.
 3. Allocation per core, placement hints that keep the log and data apart on the device, and discard of freed blocks.
 

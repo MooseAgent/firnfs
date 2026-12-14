@@ -93,8 +93,8 @@ The rest are caveats or costs:
 
 ## Concurrency
 
-- Changes run one at a time across all volumes. Reads run in parallel with each other, not with a change.
-- Operations of every volume wait while a checkpoint is in progress. They do not wait for a commit's flush, only for its two short steps.
+- Changes run one at a time across all volumes. Reads run in parallel with each other. A read finds its blocks between changes and reads the device beside them.
+- Operations of every volume wait while a checkpoint is in progress, and a checkpoint waits for the device reads in flight. They do not wait for a commit's flush, only for its two short steps.
 
 ## Space and the log
 

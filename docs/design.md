@@ -231,6 +231,10 @@ Names with the same hash share an offset and go to the kernel in one reply. If a
 
 ## Reading
 
+A read is two steps. The first finds where the bytes are: a list of pieces, each a run of device bytes or a run of zeros. It runs under the lock, shared, and does not touch the device. The second reads the pieces from the device and runs with the lock released, so a change does not wait for a reader's device read.
+
+What makes the second step safe is that a block a file names is never written again until a checkpoint frees it, and that is a theorem ([proof.md](proof.md#a-read-in-two-steps)). Writes go to free blocks, and commits write the log and the head. So the located pieces hold the same bytes whatever runs in between, except a checkpoint. A reader keeps checkpoints out with a second lock that it takes, shared, before it releases the first and holds until its device read returns. A checkpoint takes that lock alone, so it waits for the device reads in flight and for nothing else. A read that located its bytes before an overwrite returns the bytes from before it, which is the order the lock gave the two.
+
 A read asks the device once for each run of blocks that follow one another on it, and fills a hole with zeros in one step. Writes place a run of blocks at a time, so a file written in order reads in few requests. Measured on a cached image file this did not change the rate for stored data, 2.9 to 5.4 GiB/s before and 3.9 to 4.8 after, which is within the noise: the copies dominate there. It raised reading a hole from 1.3 to about 50 GiB/s. A read still copies twice, once from the device and once into the reply.
 
 ## Hardware assumed

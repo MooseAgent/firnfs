@@ -9,8 +9,12 @@ use vstd::prelude::*;
 use vstd::set_lib::{range_set_properties, set_int_range};
 
 mod file;
+mod piece;
 
-pub use file::FileDisk;
+pub use file::{FileDisk, Reader};
+#[cfg(verus_keep_ghost)]
+pub use piece::{drawn_from, fits, gathered, gathered_push, gathered_reads_drawn};
+pub use piece::{fetch, Piece};
 
 /// waiting needs no device access
 pub struct Pending {

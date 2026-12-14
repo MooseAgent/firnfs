@@ -9,7 +9,9 @@ use super::layout::Layout;
 use super::recovered::*;
 #[cfg(verus_keep_ghost)]
 use crate::disk::DiskView;
-use crate::disk::{Crashed, Disk, Extent, IoError, Pending};
+#[cfg(verus_keep_ghost)]
+use crate::disk::{drawn_from, fits, gathered, gathered_reads_drawn};
+use crate::disk::{fetch, Crashed, Disk, Extent, IoError, Pending, Piece};
 use crate::hash::Hasher;
 #[cfg(verus_keep_ghost)]
 use crate::model::FILE_MAX;
@@ -21,7 +23,7 @@ use crate::model::{Link, SpecOp};
 #[cfg(verus_keep_ghost)]
 use crate::stored::{data, resolve, resolve_all, runs};
 use crate::stored::{SpecStoredOp, StoredOp};
-use crate::tree::{ReadError, Volumes};
+use crate::tree::Volumes;
 #[cfg(verus_keep_ghost)]
 use crate::wire::{all_encodable, dec_log, enc_log, enc_op};
 use crate::wire::{op_len, put_op, Head, WRITE_LEN};
@@ -213,6 +215,73 @@ impl<D: Disk> Store<D> {
         self.disk.model()
     }
 
+    /// device byte some file may name
+    pub open(super) spec fn named(&self, a: int) -> bool {
+        self.image.marked(a)
+    }
+
+    pub open(super) spec fn names(&self) -> spec_fn(int) -> bool {
+        |a: int| self.named(a)
+    }
+
+    /// since `old`: named bytes still named, and unchanged
+    pub open(super) spec fn keeps(&self, old: &Self) -> bool {
+        &&& self.device().body.len() == old.device().body.len()
+        &&& forall|a: int| #[trigger] old.named(a) ==> self.named(a) && self.device().body[a] == old.device().body[a]
+    }
+
+    /// a write into bytes nothing named
+    pub(super) proof fn fresh_write_keeps(&self, old: &Self, run: Extent)
+        requires
+            old.inv(),
+            !old.failed(),
+            self.image.extends(&old.image),
+            run.frames(old.device().body, self.device().body),
+            self.image.took(&old.image, run),
+        ensures
+            self.keeps(old),
+    {
+        let (was, now) = (old.device().body, self.device().body);
+        old.image.space_is_replay(old.all(), was);
+        assert forall|a: int| #[trigger] old.named(a) implies self.named(a) && now[a] == was[a] by {
+            assert(old.image.marked(a));
+            assert(old.image.layout().in_data(a));
+            assert(self.image.marked(a));
+            assert(!run.holds(a));
+        }
+    }
+
+    /// the log is not data
+    pub(super) proof fn log_write_keeps(&self, old: &Self, at: int, data: Seq<u8>)
+        requires
+            old.inv(),
+            !old.failed(),
+            self.image == old.image,
+            0 <= at,
+            at + data.len() <= old.layout.data_at,
+            self.device().body == old.device().write(at, data).body,
+        ensures
+            self.keeps(old),
+    {
+        let (was, now) = (old.device().body, self.device().body);
+        old.image.space_is_replay(old.all(), was);
+        assert forall|a: int| #[trigger] old.named(a) implies self.named(a) && now[a] == was[a] by {
+            assert(old.image.layout().in_data(a));
+        }
+    }
+
+    /// pieces located in `old` read the same now
+    pub proof fn located_stays(&self, old: &Self, pieces: Seq<Piece>)
+        requires
+            self.keeps(old),
+            fits(pieces, old.device().body.len()),
+            drawn_from(pieces, old.names()),
+        ensures
+            gathered(pieces, self.device().body) == gathered(pieces, old.device().body),
+    {
+        gathered_reads_drawn(pieces, old.names(), old.device().body, self.device().body);
+    }
+
     pub(super) open spec fn kept(&self) -> Seq<SpecStoredOp> {
         self.base@ + self.last@
     }
@@ -348,6 +417,7 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
             final(self).failed() == old(self).failed(),
             final(self).device() == old(self).device(),
@@ -405,6 +475,7 @@ impl<D: Disk> Store<D> {
             !old(self).failed,
             chunk@ == data(op@, old(self).disk.model().body),
         ensures
+            final(self).keeps(old(self)),
             final(self).inv(),
             !final(self).failed,
             final(self).device() == old(self).device(),
@@ -555,6 +626,46 @@ impl<D: Disk> Store<D> {
         Ok(run)
     }
 
+    /// where a read's bytes are. no device access
+    pub fn locate(&self, vol: Vol, ino: Ino, off: u64, len: usize) -> (pieces: Result<Vec<Piece>, StoreError>)
+        requires
+            self.inv(),
+        ensures
+            match (pieces, tree_of(self@, vol)) {
+                (Ok(pieces), Ok(tree)) => {
+                    let body = self.device().body;
+                    &&& read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(gathered(pieces@, body))
+                    &&& fits(pieces@, body.len())
+                    &&& gathered(pieces@, body).len() <= len
+                    &&& drawn_from(pieces@, self.names())
+                },
+                (Ok(_), Err(_)) => false,
+                (Err(StoreError::Fs(e)), Ok(tree)) => !self.failed() ==> read(tree, ino, off as nat, len as nat)
+                    == Err::<Seq<u8>, Error>(e),
+                (Err(StoreError::Fs(e)), Err(gone)) => !self.failed() ==> e == gone,
+                (Err(_), _) => true,
+            },
+    {
+        if self.failed {
+            return Err(StoreError::Io);
+        }
+        let ghost body = self.disk.model().body;
+        match self.image.locate(vol, ino, off, len, Ghost(self.all()), Ghost(body)) {
+            Ok(pieces) => {
+                proof {
+                    self.image.space_is_replay(self.all(), body);
+                    assert forall|i: int, a: int| 0 <= i < pieces@.len() && #[trigger] pieces@[i].holds(a) implies self.names()(
+                        a,
+                    ) by {
+                        assert(self.image.allowed()(a));
+                    }
+                }
+                Ok(pieces)
+            },
+            Err(e) => Err(StoreError::Fs(e)),
+        }
+    }
+
     pub fn read(&self, vol: Vol, ino: Ino, off: u64, len: usize) -> (data: Result<Vec<u8>, StoreError>)
         requires
             self.inv(),
@@ -568,13 +679,10 @@ impl<D: Disk> Store<D> {
                 (Err(_), _) => true,
             },
     {
-        if self.failed {
-            return Err(StoreError::Io);
-        }
-        match self.image.read(&self.disk, vol, ino, off, len, Ghost(self.all())) {
+        let pieces = self.locate(vol, ino, off, len)?;
+        match fetch(&self.disk, pieces.as_slice()) {
             Ok(data) => Ok(data),
-            Err(ReadError::Fs(e)) => Err(StoreError::Fs(e)),
-            Err(ReadError::Io) => Err(StoreError::Io),
+            Err(_) => Err(StoreError::Io),
         }
     }
 
@@ -675,6 +783,7 @@ impl<D: Disk> Store<D> {
         ensures
             final(self).inv(),
             final(self)@ == old(self)@,
+            final(self).keeps(old(self)),
     {
         self.budget = bytes;
     }

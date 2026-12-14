@@ -1,3 +1,6 @@
+use super::piece::{fetch, Piece};
+#[cfg(verus_keep_ghost)]
+use super::piece::{fits, gathered};
 #[cfg(verus_keep_ghost)]
 use super::DiskView;
 use super::{Crashed, Disk, IoError, Pending};
@@ -80,6 +83,37 @@ impl Disk for FileDisk {
 
     #[verifier::external_body]
     fn flush_end(&mut self) {
+    }
+}
+
+/// second handle on the image. trusted: reads what the first reads
+pub struct Reader {
+    disk: FileDisk,
+}
+
+impl FileDisk {
+    #[verifier::external_body]
+    pub fn reader(&self) -> (reader: Reader)
+        ensures
+            reader.body() == self.model().body,
+    {
+        Reader { disk: FileDisk { file: self.file.clone(), cap: self.cap } }
+    }
+}
+
+impl Reader {
+    pub closed spec fn body(&self) -> Seq<u8> {
+        self.disk.model().body
+    }
+
+    pub fn fetch(&self, pieces: &[Piece]) -> (data: Result<Vec<u8>, IoError>)
+        requires
+            fits(pieces@, self.body().len()),
+            gathered(pieces@, self.body()).len() <= usize::MAX,
+        ensures
+            data matches Ok(data) ==> data@ == gathered(pieces@, self.body()),
+    {
+        fetch(&self.disk, pieces)
     }
 }
 

@@ -2,10 +2,12 @@
 
 #[cfg(verus_keep_ghost)]
 use super::fs::refines;
-use super::fs::{Fs, ReadError};
+use super::fs::Fs;
 #[cfg(verus_keep_ghost)]
 use crate::disk::below;
-use crate::disk::Disk;
+use crate::disk::Piece;
+#[cfg(verus_keep_ghost)]
+use crate::disk::{drawn_from, fits, gathered};
 #[cfg(verus_keep_ghost)]
 use crate::model::{self, apply_preserves_sound, init, init_sound, sound, tree_of, Link, Space};
 use crate::model::{Error, Ino, Op, Vol, SCRATCH};
@@ -207,30 +209,38 @@ impl Volumes {
         }
     }
 
-    pub fn read<D: Disk>(&self, disk: &D, vol: Vol, ino: Ino, off: u64, len: usize) -> (data: Result<
-        Vec<u8>,
-        ReadError,
-    >)
+    pub fn locate(
+        &self,
+        vol: Vol,
+        ino: Ino,
+        off: u64,
+        len: usize,
+        Ghost(body): Ghost<Seq<u8>>,
+        Ghost(allowed): Ghost<spec_fn(int) -> bool>,
+    ) -> (pieces: Result<Vec<Piece>, Error>)
         requires
-            self.inv(disk.model().body),
-            self.confined(below(disk.model().body.len())),
+            self.inv(body),
+            self.confined(allowed),
+            body.len() <= u64::MAX,
+            forall|a: int| #[trigger] allowed(a) ==> 0 <= a < body.len(),
         ensures
-            match (data, tree_of(self.space(disk.model().body), vol)) {
-                (Ok(data), Ok(tree)) => model::read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(
-                    data@,
-                ),
-                (Err(ReadError::Fs(e)), Ok(tree)) => model::read(tree, ino, off as nat, len as nat) == Err::<
-                    Seq<u8>,
-                    Error,
-                >(e),
-                (Err(ReadError::Fs(e)), Err(gone)) => e == gone,
-                (Err(ReadError::Io), _) => true,
+            match (pieces, tree_of(self.space(body), vol)) {
+                (Ok(pieces), Ok(tree)) => {
+                    &&& model::read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(
+                        gathered(pieces@, body),
+                    )
+                    &&& fits(pieces@, body.len())
+                    &&& gathered(pieces@, body).len() <= len
+                    &&& drawn_from(pieces@, allowed)
+                },
+                (Err(e), Ok(tree)) => model::read(tree, ino, off as nat, len as nat) == Err::<Seq<u8>, Error>(e),
+                (Err(e), Err(gone)) => e == gone,
                 (Ok(_), Err(_)) => false,
             },
     {
-        match self.get(vol, Ghost(disk.model().body)) {
-            Some(v) => v.fs.read(disk, ino, off, len),
-            None => Err(ReadError::Fs(Error::NotFound)),
+        match self.get(vol, Ghost(body)) {
+            Some(v) => v.fs.locate(ino, off, len, Ghost(body), Ghost(allowed)),
+            None => Err(Error::NotFound),
         }
     }
 

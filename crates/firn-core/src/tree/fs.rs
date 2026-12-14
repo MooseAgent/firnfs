@@ -9,7 +9,9 @@ use super::nodes::Nodes;
 use super::xattrs::Xattrs;
 #[cfg(verus_keep_ghost)]
 use crate::disk::below;
-use crate::disk::{Disk, Extent};
+#[cfg(verus_keep_ghost)]
+use crate::disk::{drawn_from, fits, gathered};
+use crate::disk::{Extent, Piece};
 #[cfg(verus_keep_ghost)]
 use crate::model::Tree;
 #[cfg(verus_keep_ghost)]
@@ -38,12 +40,6 @@ pub open spec fn refines<S>(pre: S, post: S, got: Result<(), Error>, want: Resul
 
 pub struct Fs {
     nodes: Nodes,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ReadError {
-    Fs(Error),
-    Io,
 }
 
 fn valid_name(name: &Vec<u8>) -> (valid: bool)
@@ -723,30 +719,37 @@ impl Fs {
         self.dir_at(dir, Ghost(body))?.get(name).ok_or(Error::NotFound)
     }
 
-    pub fn read<D: Disk>(&self, disk: &D, ino: Ino, off: u64, len: usize) -> (data: Result<Vec<u8>, ReadError>)
+    pub fn locate(
+        &self,
+        ino: Ino,
+        off: u64,
+        len: usize,
+        Ghost(body): Ghost<Seq<u8>>,
+        Ghost(allowed): Ghost<spec_fn(int) -> bool>,
+    ) -> (pieces: Result<Vec<Piece>, Error>)
         requires
-            self.inv(disk.model().body),
-            self.confined(below(disk.model().body.len())),
+            self.inv(body),
+            self.confined(allowed),
+            body.len() <= u64::MAX,
+            forall|a: int| #[trigger] allowed(a) ==> 0 <= a < body.len(),
         ensures
-            match data {
-                Ok(data) => model::read(self.tree(disk.model().body), ino, off as nat, len as nat) == Ok::<
-                    Seq<u8>,
-                    Error,
-                >(data@),
-                Err(ReadError::Fs(e)) => model::read(self.tree(disk.model().body), ino, off as nat, len as nat)
-                    == Err::<Seq<u8>, Error>(e),
-                Err(ReadError::Io) => true,
+            match pieces {
+                Ok(pieces) => {
+                    &&& model::read(self.tree(body), ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(
+                        gathered(pieces@, body),
+                    )
+                    &&& fits(pieces@, body.len())
+                    &&& gathered(pieces@, body).len() <= len
+                    &&& drawn_from(pieces@, allowed)
+                },
+                Err(e) => model::read(self.tree(body), ino, off as nat, len as nat) == Err::<Seq<u8>, Error>(e),
             },
     {
-        let ghost body = disk.model().body;
         match self.peek(ino, Ghost(body)) {
-            None => Err(ReadError::Fs(Error::NotFound)),
+            None => Err(Error::NotFound),
             Some(node) => match &node.body {
-                Body::Dir(_) => Err(ReadError::Fs(Error::IsDir)),
-                Body::File(file) => match file.read(disk, off, len) {
-                    Ok(data) => Ok(data),
-                    Err(_) => Err(ReadError::Io),
-                },
+                Body::Dir(_) => Err(Error::IsDir),
+                Body::File(file) => Ok(file.locate(off, len, Ghost(body), Ghost(allowed))),
             },
         }
     }

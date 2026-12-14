@@ -3,7 +3,9 @@ use super::blocks::{alike, stored};
 use super::blocks::{Blocks, CHUNK};
 #[cfg(verus_keep_ghost)]
 use crate::disk::below;
-use crate::disk::{Disk, Extent, IoError};
+#[cfg(verus_keep_ghost)]
+use crate::disk::{drawn_from, fits, gathered, gathered_push};
+use crate::disk::{Extent, Piece};
 use crate::model::BLOCK;
 #[cfg(verus_keep_ghost)]
 use crate::model::FILE_MAX;
@@ -613,13 +615,25 @@ impl File {
         }
     }
 
-    pub fn read<D: Disk>(&self, disk: &D, off: u64, len: usize) -> (data: Result<Vec<u8>, IoError>)
+    /// one piece per run of blocks adjacent on the device
+    pub fn locate(
+        &self,
+        off: u64,
+        len: usize,
+        Ghost(body): Ghost<Seq<u8>>,
+        Ghost(allowed): Ghost<spec_fn(int) -> bool>,
+    ) -> (pieces: Vec<Piece>)
         requires
             self.inv(),
-            self.confined(below(disk.model().body.len())),
+            self.confined(allowed),
+            body.len() <= u64::MAX,
+            forall|a: int| #[trigger] allowed(a) ==> 0 <= a < body.len(),
         ensures
-            data matches Ok(data) ==> {
-                let all = self.bytes(disk.model().body);
+            fits(pieces@, body.len()),
+            drawn_from(pieces@, allowed),
+            gathered(pieces@, body).len() <= len,
+            ({
+                let all = self.bytes(body);
                 let start = if off < all.len() {
                     off as int
                 } else {
@@ -630,12 +644,17 @@ impl File {
                 } else {
                     all.len() as int
                 };
-                data@ == all.subrange(start, end)
-            },
+                gathered(pieces@, body) == all.subrange(start, end)
+            }),
     {
-        let ghost body = disk.model().body;
         let ghost all = self.bytes(body);
-        let _ = disk.capacity();
+        proof {
+            assert forall|k: int, r: int| 0 <= k < self.blocks@.len() && 0 <= r < (#[trigger] self.blocks@[k]).len implies below(
+                body.len(),
+            )(#[trigger] (self.blocks@[k].addr + r)) by {
+                assert(allowed(self.blocks@[k].addr + r));
+            }
+        }
         let start = if off < self.size {
             off
         } else {
@@ -646,24 +665,28 @@ impl File {
         } else {
             self.size
         };
-        let mut out: Vec<u8> = Vec::new();
+        let mut out: Vec<Piece> = Vec::new();
         let mut at = start;
+        proof {
+            assert(gathered(out@, body) =~= all.subrange(start as int, at as int));
+        }
         while at < end
             invariant
                 start <= at <= end <= self.size,
                 self.inv(),
+                self.confined(allowed),
                 self.confined(below(body.len())),
-                body == disk.model().body,
                 body.len() <= u64::MAX,
                 all == self.bytes(body),
-                out@ == all.subrange(start as int, at as int),
+                fits(out@, body.len()),
+                drawn_from(out@, allowed),
+                gathered(out@, body) == all.subrange(start as int, at as int),
             decreases end - at,
         {
             let k = (at / BLOCK) as usize;
             let r = at % BLOCK;
             let ghost before = out@;
             if k < self.blocks.len() && r < self.blocks.get(k).len {
-                // one device read for blocks that follow each other there
                 let first = self.blocks.get(k);
                 let mut run = if end - at < first.len - r {
                     end - at
@@ -724,11 +747,13 @@ impl File {
                     run += more;
                     next += 1;
                 }
-                let mut got = disk.read(first.addr + r, run as usize)?;
-                out.append(&mut got);
+                let piece = Piece { at: Some(first.addr + r), len: run };
+                out.push(piece);
                 proof {
+                    gathered_push(before, piece, body);
                     let want = all.subrange(start as int, at + run);
-                    assert forall|j: int| 0 <= j < out@.len() implies out@[j] == want[j] by {
+                    let got = gathered(before, body) + piece.of(body);
+                    assert forall|j: int| 0 <= j < got.len() implies got[j] == want[j] by {
                         let p = start + j;
                         if p >= at {
                             assert(all[p] == byte(self.blocks@, body, p));
@@ -736,7 +761,23 @@ impl File {
                             assert(b.addr + p % BLOCK as int == first.addr + r + (p - at));
                         }
                     }
-                    assert(out@ =~= want);
+                    assert(got =~= want);
+                    assert forall|i: int, a: int| 0 <= i < out@.len() && #[trigger] out@[i].holds(a) implies allowed(
+                        a,
+                    ) by {
+                        if i < before.len() {
+                            assert(before[i].holds(a));
+                        } else {
+                            let p = at + (a - first.addr - r);
+                            let b = self.blocks@[p / BLOCK as int];
+                            assert(allowed(b.addr + p % BLOCK as int));
+                        }
+                    }
+                    assert forall|i: int| 0 <= i < out@.len() implies (#[trigger] out@[i]).within(body.len()) by {
+                        if i < before.len() {
+                            assert(before[i].within(body.len()));
+                        }
+                    }
                 }
                 at += run;
             } else {
@@ -746,24 +787,35 @@ impl File {
                 } else {
                     at - r + BLOCK
                 };
-                out.resize(out.len() + (stop - at) as usize, 0);
+                let piece = Piece { at: None, len: stop - at };
+                out.push(piece);
                 proof {
+                    gathered_push(before, piece, body);
                     let want = all.subrange(start as int, stop as int);
-                    assert forall|j: int| 0 <= j < out@.len() implies out@[j] == want[j] by {
+                    let got = gathered(before, body) + piece.of(body);
+                    assert forall|j: int| 0 <= j < got.len() implies got[j] == want[j] by {
                         let p = start + j;
                         if p >= at {
                             assert(all[p] == byte(self.blocks@, body, p));
                             assert(p / BLOCK as int == k);
-                        } else {
-                            assert(out@[j] == before[j]);
                         }
                     }
-                    assert(out@ =~= want);
+                    assert(got =~= want);
+                    assert forall|i: int, a: int| 0 <= i < out@.len() && #[trigger] out@[i].holds(a) implies allowed(
+                        a,
+                    ) by {
+                        assert(before[i].holds(a));
+                    }
+                    assert forall|i: int| 0 <= i < out@.len() implies (#[trigger] out@[i]).within(body.len()) by {
+                        if i < before.len() {
+                            assert(before[i].within(body.len()));
+                        }
+                    }
                 }
                 at = stop;
             }
         }
-        Ok(out)
+        out
     }
 }
 

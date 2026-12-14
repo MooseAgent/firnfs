@@ -1,7 +1,7 @@
 //! store behind one lock, plus inode, volume and kernel bookkeeping
 
 use crate::handles::{Handles, Key};
-use firn_core::disk::FileDisk;
+use firn_core::disk::{FileDisk, Reader};
 use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, ROOT};
 use firn_core::store::{Store, StoreError};
 use firn_core::stored::{StoredEdit, StoredOp};
@@ -31,7 +31,13 @@ pub struct Engine {
     durability: Durability,
     /// see `Engine::key`
     shared: bool,
+    reader: Reader,
+    epoch: Arc<Epoch>,
 }
+
+/// shared while reading located bytes. a checkpoint frees blocks:
+/// it takes this alone, under `state`
+type Epoch = RwLock<()>;
 
 pub struct State {
     store: Store<FileDisk>,
@@ -43,6 +49,7 @@ pub struct State {
     stuck: u64,
     /// checkpoints, and nanoseconds every request waited for them
     paused: [u64; 2],
+    epoch: Arc<Epoch>,
 }
 
 /// device-dependent, measured by `firnfs probe`
@@ -89,6 +96,8 @@ impl Engine {
         shared: bool,
         tuning: Tuning,
     ) -> Result<Arc<Engine>, StoreError> {
+        let reader = disk.reader();
+        let epoch = Arc::new(Epoch::default());
         let mut store = Store::recover(disk)?;
         release_freed();
         store.set_hash_budget(tuning.hash_budget);
@@ -110,6 +119,7 @@ impl Engine {
             dropped: BTreeSet::new(),
             stuck: 0,
             paused: [0; 2],
+            epoch: epoch.clone(),
         };
         let open: Vec<Vol> = (state.store.vols().iter())
             .filter(|(_, volume)| !volume.sealed)
@@ -129,6 +139,8 @@ impl Engine {
             committing: Mutex::default(),
             durability,
             shared,
+            reader,
+            epoch,
         });
         engine.spawn_committer(tuning.commit_every);
         Ok(engine)
@@ -147,6 +159,18 @@ impl Engine {
 
     pub fn shared(&self) -> bool {
         self.shared
+    }
+
+    /// device read outside `state`: writers do not wait for it
+    pub fn read(&self, vol: Vol, ino: Ino, off: u64, len: usize) -> Result<Vec<u8>, StoreError> {
+        let state = self.view();
+        let pieces = state.store.locate(vol, ino, off, len)?;
+        // no checkpoint waits here: it would hold `state`
+        let epoch = self.epoch.read();
+        drop(state);
+        let data = self.reader.fetch(&pieces).map_err(|_| StoreError::Io);
+        drop(epoch);
+        data
     }
 
     /// shared file: (owner, ino), one kernel inode for all forks
@@ -369,7 +393,11 @@ impl State {
     }
 
     fn compact(&mut self) -> Result<(), StoreError> {
-        match self.store.checkpoint() {
+        let done = {
+            let _alone = self.epoch.write();
+            self.store.checkpoint()
+        };
+        match done {
             Ok(()) => {}
             Err(e @ (StoreError::NoSpace | StoreError::BadPlan)) => {
                 if e == StoreError::BadPlan {

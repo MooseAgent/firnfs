@@ -838,7 +838,7 @@ impl Serve for Mount {
             Op::Setattr(set) => out.put(&self.setattr(header, &set)?),
             Op::Readlink => {
                 let (vol, ino) = within(self.key(id)?)?;
-                let target = self.engine.view().read(vol, ino, 0, usize::MAX);
+                let target = self.engine.read(vol, ino, 0, usize::MAX);
                 out.bytes(&target.map_err(errno)?)
             }
             Op::Symlink { name, target } => {
@@ -885,8 +885,7 @@ impl Serve for Mount {
             Op::Release => Ok(()),
             Op::Read(args) => {
                 let (vol, ino) = within(self.key(id)?)?;
-                let state = self.engine.view();
-                let data = state.read(vol, ino, args.offset, args.size as usize);
+                let data = self.engine.read(vol, ino, args.offset, args.size as usize);
                 out.bytes(&data.map_err(errno)?)
             }
             Op::Write { args, data } => {

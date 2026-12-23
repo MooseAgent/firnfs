@@ -46,7 +46,7 @@ pub struct Engine {
     /// see `Engine::key`
     shared: bool,
     reader: Reader,
-    pace: Arc<Pace>,
+    pace: Pace,
     epoch: Arc<Epoch>,
     /// wakes the compactor
     due: SyncSender<()>,
@@ -227,7 +227,7 @@ impl Engine {
             durability,
             shared,
             reader,
-            pace: Arc::default(),
+            pace: Pace::default(),
             epoch,
             due,
             leaving: AtomicBool::new(false),
@@ -347,7 +347,7 @@ impl Engine {
 
     pub fn fsync(&self) -> Result<(), StoreError> {
         match self.durability {
-            Durability::Strict => self.pace.called(|| self.commit()),
+            Durability::Strict => self.commit(),
             Durability::Relaxed => Ok(()),
         }
     }

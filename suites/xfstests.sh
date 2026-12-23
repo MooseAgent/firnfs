@@ -59,6 +59,8 @@ cd "$suite"
 # server that has it to leave
 twice=generic/409,generic/410,generic/411,generic/732
 [ $# -gt 0 ] || set -- -g quick -e "$twice"
+# some tests end in a signal on purpose, and a core file is a failure
+ulimit -c 0
 # CI ignores SIGPIPE, and tests count on it
 env --default-signal=PIPE ./check "$@" >"$work/log" 2>&1 || true
 awk '/output mismatch|\[failed|^_check|damaged/ { shown = 12 } shown-- > 0' "$work/log"

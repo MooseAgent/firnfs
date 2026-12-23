@@ -11,6 +11,8 @@ generic/477  # the same
 generic/756  # the same
 generic/777  # the same
 generic/634  # times end in 2262
-generic/252  # a direct write is answered before the device fails, fsync is told
+generic/250  # a direct write is answered before the device fails, fsync is told
+generic/252  # the same
 generic/441  # after a failed write every change fails until a remount
+generic/484  # the same
 generic/563  # what the server writes is not charged to the caller's cgroup

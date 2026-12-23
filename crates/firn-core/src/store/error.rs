@@ -11,6 +11,8 @@ pub enum StoreError {
     /// no log room this op may use
     LogFull,
     Io,
+    /// data block at this address is not what was written there
+    Damaged(u64),
     Corrupt,
     /// device size differs from mkfs
     Resized,
@@ -28,6 +30,7 @@ impl std::fmt::Display for StoreError {
             StoreError::NoSpace => "no free block",
             StoreError::LogFull => "the metadata log is full",
             StoreError::Io => "the device failed a read or a write",
+            StoreError::Damaged(_) => "a data block does not match its checksum",
             StoreError::Corrupt => {
                 "damaged, or not a firnfs image: no head block names a log that matches its digest"
             }

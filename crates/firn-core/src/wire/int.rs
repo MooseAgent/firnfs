@@ -21,6 +21,21 @@ pub proof fn le_inverts()
     lemma_auto_spec_u64_to_from_le_bytes();
 }
 
+pub open spec fn le32(x: u32) -> Seq<u8> {
+    spec_u32_to_le_bytes(x)
+}
+
+pub open spec fn u32_at(b: Seq<u8>, i: int) -> u32 {
+    spec_u32_from_le_bytes(b.subrange(i, i + 4))
+}
+
+pub proof fn le32_inverts()
+    ensures
+        forall|x: u32| #[trigger] le32(x).len() == 4 && spec_u32_from_le_bytes(le32(x)) == x,
+{
+    lemma_auto_spec_u32_to_from_le_bytes();
+}
+
 /// `lo` in low half
 pub open spec fn pair(lo: u32, hi: u32) -> u64 {
     lo as u64 | (hi as u64) << 32
@@ -74,6 +89,23 @@ pub fn put_u64(out: &mut Vec<u8>, x: u64)
     out.push(((x >> 48) & 0xff) as u8);
     out.push(((x >> 56) & 0xff) as u8);
     assert(out@ =~= old(out)@ + le64(x));
+}
+
+pub fn put_u32(out: &mut Vec<u8>, x: u32)
+    ensures
+        final(out)@ == old(out)@ + le32(x),
+{
+    let mut bytes = u32_to_le_bytes(x);
+    out.append(&mut bytes);
+}
+
+pub fn get_u32(buf: &[u8], i: usize) -> (x: u32)
+    requires
+        i + 4 <= buf.len(),
+    ensures
+        x == u32_at(buf@, i as int),
+{
+    u32_from_le_bytes(slice_subrange(buf, i, i + 4))
 }
 
 /// spec relative to suffix at `base`

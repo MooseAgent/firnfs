@@ -12,9 +12,9 @@ use firn_core::tree::{Body, Xattrs};
 use firn_fuse::abi::ROOT_ID;
 use firn_fuse::abi::{
     Attr, AttrOut, EntryOut, FallocateIn, GetxattrIn, InHeader, IoctlOut, OpenOut, ReadIn,
-    SetattrIn, StatfsOut, WriteOut, FATTR_CTIME, FATTR_FH, FATTR_GID, FATTR_KILL_SUIDGID,
-    FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE, WRITE_CACHE,
-    WRITE_KILL_SUIDGID,
+    SetattrIn, StatfsOut, WriteOut, FATTR_ATIME, FATTR_ATIME_NOW, FATTR_CTIME, FATTR_FH, FATTR_GID,
+    FATTR_KILL_SUIDGID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID,
+    FOPEN_KEEP_CACHE, WRITE_CACHE, WRITE_KILL_SUIDGID,
 };
 use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
 use std::collections::HashMap;
@@ -411,6 +411,7 @@ impl Mount {
             gid,
             mtime: time,
             ctime: time,
+            atime: time,
         };
         let create = Edit::Create {
             at: at.clone(),
@@ -553,6 +554,11 @@ impl Mount {
                 (true, false) => nanos(set.mtime, set.mtimensec),
                 (false, _) => old.mtime,
             },
+            atime: match (has(FATTR_ATIME), has(FATTR_ATIME_NOW)) {
+                (true, true) => time,
+                (true, false) => nanos(set.atime, set.atimensec),
+                (false, _) => old.atime,
+            },
             // files: kernel owns it
             ctime: match has(FATTR_CTIME) {
                 true => nanos(set.ctime, set.ctimensec),
@@ -560,7 +566,8 @@ impl Mount {
             },
             ..old
         };
-        if has(FATTR_MODE | FATTR_UID | FATTR_GID | FATTR_MTIME | FATTR_CTIME) && meta != old {
+        let given = FATTR_MODE | FATTR_UID | FATTR_GID | FATTR_ATIME | FATTR_MTIME | FATTR_CTIME;
+        if has(given) && meta != old {
             let set = Edit::SetMeta { ino, meta };
             state.edit(vol, set).map_err(errno)?;
         }

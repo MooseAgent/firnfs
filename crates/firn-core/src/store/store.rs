@@ -8,10 +8,10 @@ use super::layout::Layout;
 #[cfg(verus_keep_ghost)]
 use super::recovered::*;
 #[cfg(verus_keep_ghost)]
-use crate::disk::DiskView;
-#[cfg(verus_keep_ghost)]
 use crate::disk::{drawn_from, fits, gathered, gathered_reads_drawn};
-use crate::disk::{fetch, span, Crashed, Disk, Extent, IoError, Pending, Piece};
+use crate::disk::{fetch, span, Crashed, Disk, Extent, Fault, Found, IoError, Pending};
+#[cfg(verus_keep_ghost)]
+use crate::disk::{DiskView, Piece};
 use crate::hash::Hasher;
 #[cfg(verus_keep_ghost)]
 use crate::model::FILE_MAX;
@@ -647,17 +647,17 @@ impl<D: Disk> Store<D> {
     }
 
     /// where a read's bytes are. no device access
-    pub fn locate(&self, vol: Vol, ino: Ino, off: u64, len: usize) -> (pieces: Result<Vec<Piece>, StoreError>)
+    pub fn locate(&self, vol: Vol, ino: Ino, off: u64, len: usize) -> (found: Result<Found, StoreError>)
         requires
             self.inv(),
         ensures
-            match (pieces, tree_of(self@, vol)) {
-                (Ok(pieces), Ok(tree)) => {
+            match (found, tree_of(self@, vol)) {
+                (Ok(found), Ok(tree)) => {
                     let body = self.device().body;
-                    &&& read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(gathered(pieces@, body))
-                    &&& fits(pieces@, body.len())
-                    &&& gathered(pieces@, body).len() <= len
-                    &&& drawn_from(pieces@, self.names())
+                    &&& read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(gathered(found.pieces@, body))
+                    &&& fits(found.pieces@, body.len())
+                    &&& gathered(found.pieces@, body).len() <= len
+                    &&& drawn_from(found.pieces@, self.names())
                 },
                 (Ok(_), Err(_)) => false,
                 (Err(StoreError::Fs(e)), Ok(tree)) => !self.failed() ==> read(tree, ino, off as nat, len as nat)
@@ -671,16 +671,16 @@ impl<D: Disk> Store<D> {
         }
         let ghost body = self.disk.model().body;
         match self.image.locate(vol, ino, off, len, Ghost(self.all()), Ghost(body)) {
-            Ok(pieces) => {
+            Ok(found) => {
                 proof {
                     self.image.space_is_replay(self.all(), body);
-                    assert forall|i: int, a: int| 0 <= i < pieces@.len() && #[trigger] pieces@[i].holds(a) implies self.names()(
+                    assert forall|i: int, a: int| 0 <= i < found.pieces@.len() && #[trigger] found.pieces@[i].holds(a) implies self.names()(
                         a,
                     ) by {
                         assert(self.image.allowed()(a));
                     }
                 }
-                Ok(pieces)
+                Ok(found)
             },
             Err(e) => Err(StoreError::Fs(e)),
         }
@@ -699,15 +699,16 @@ impl<D: Disk> Store<D> {
                 (Err(_), _) => true,
             },
     {
-        let pieces = self.locate(vol, ino, off, len)?;
-        let len = span(pieces.as_slice(), Ghost(self.disk.model().body));
+        let found = self.locate(vol, ino, off, len)?;
+        let len = span(found.pieces.as_slice(), Ghost(self.disk.model().body));
         let mut data: Vec<u8> = vec![0; len];
-        match fetch(&self.disk, pieces.as_slice(), data.as_mut_slice()) {
+        match fetch(&self.disk, &found, data.as_mut_slice()) {
             Ok(_) => {
                 assert(data@.take(len as int) =~= data@);
                 Ok(data)
             },
-            Err(_) => Err(StoreError::Io),
+            Err(Fault::Device) => Err(StoreError::Io),
+            Err(Fault::Damaged(at)) => Err(StoreError::Damaged(at)),
         }
     }
 
@@ -911,11 +912,9 @@ impl<D: Disk> Store<D> {
         ensures
             !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
-            done is Ok ==> !final(self).failed() && final(self)@ == old(self)@ && final(self).durable() == old(
-                self,
-            ).durable() + old(self).flushing() + old(self).pending() && final(self).pending() == Seq::<
-                SpecOp,
-            >::empty(),
+            done is Ok ==> !final(self).failed() && final(self).idle() && final(self)@ == old(self)@
+                && final(self).durable() == old(self).durable() + old(self).flushing() + old(self).pending()
+                && final(self).pending() == Seq::<SpecOp>::empty(),
     {
         let ghost (durable, flushing) = (self.durable(), self.flushing());
         let ghost (carried, pending) = (self.carried(), self.pending());

@@ -11,11 +11,13 @@ use vstd::set_lib::{range_set_properties, set_int_range};
 mod file;
 mod piece;
 mod stage;
+mod sum;
 
-pub use file::{FileDisk, Reader};
+pub use file::{image_offset, FileDisk, Reader};
 #[cfg(verus_keep_ghost)]
 pub use piece::{drawn_from, fits, gathered, gathered_push, gathered_reads_drawn};
-pub use piece::{fetch, read_vec, span, Piece};
+pub use piece::{fetch, read_vec, span, Fault, Found, Piece};
+pub use sum::sums_of;
 
 /// waiting needs no device access
 pub struct Pending {

@@ -1,11 +1,11 @@
 #[cfg(verus_keep_ghost)]
 use super::blocks::{alike, stored};
-use super::blocks::{Blocks, CHUNK};
+use super::blocks::{Block, Blocks, CHUNK};
 #[cfg(verus_keep_ghost)]
 use crate::disk::below;
 #[cfg(verus_keep_ghost)]
 use crate::disk::{drawn_from, fits, gathered, gathered_push};
-use crate::disk::{Extent, Piece};
+use crate::disk::{Extent, Found, Piece};
 use crate::model::BLOCK;
 #[cfg(verus_keep_ghost)]
 use crate::model::FILE_MAX;
@@ -333,8 +333,7 @@ impl File {
                 k += CHUNK;
                 continue ;
             }
-            let (mine, theirs) = (self.blocks.stored(k), other.blocks.stored(k));
-            if mine.len != theirs.len || (mine.len > 0 && mine.addr != theirs.addr) {
+            if !self.blocks.stored(k).same(&other.blocks.stored(k)) {
                 return false;
             }
             k += 1;
@@ -363,8 +362,8 @@ impl File {
         self.size
     }
 
-    /// runs end to end from `off`
-    pub fn write(&mut self, off: u64, runs: &[Extent], Ghost(body): Ghost<Seq<u8>>)
+    /// runs end to end from `off`. `sums`: of their blocks, in order
+    pub fn write(&mut self, off: u64, runs: &[Extent], sums: &[u32], Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
             forall|r: int| 0 <= r < runs@.len() ==> (#[trigger] runs@[r]).within(body.len()),
@@ -392,7 +391,7 @@ impl File {
             assert(none.of(body) =~= Seq::<u8>::empty());
         }
         // a write of nothing still reaches `off`
-        self.lay(off, none, Ghost(body));
+        self.lay(off, none, sums, off, Ghost(body));
         let (mut k, mut at): (usize, u64) = (0, off);
         while k < runs.len()
             invariant
@@ -437,7 +436,7 @@ impl File {
                     assert(runs@.take(k + 1) =~= runs@);
                 }
             }
-            self.lay(at, run, Ghost(body));
+            self.lay(at, run, sums, off, Ghost(body));
             proof {
                 spliced_in_pieces(was, off as nat, joined(head, body), run.of(body));
                 assert forall|allowed: spec_fn(int) -> bool|
@@ -458,10 +457,12 @@ impl File {
         assert(runs@.take(k as int) =~= runs@);
     }
 
+    /// one run of the write from `start`
     #[verifier::loop_isolation(false)]
-    fn lay(&mut self, off: u64, at: Extent, Ghost(body): Ghost<Seq<u8>>)
+    fn lay(&mut self, off: u64, at: Extent, sums: &[u32], start: u64, Ghost(body): Ghost<Seq<u8>>)
         requires
             old(self).inv(),
+            start <= off,
             at.within(body.len()),
             body.len() <= u64::MAX,
             off + at.len <= FILE_MAX,
@@ -488,7 +489,7 @@ impl File {
                 forall|k: int| before.len() <= k < self.blocks@.len() ==> (#[trigger] self.blocks@[k]).len == 0,
             decreases first - self.blocks@.len(),
         {
-            self.blocks.push(Extent { addr: 0, len: 0 });
+            self.blocks.push(Block { addr: 0, len: 0, sum: 0 });
         }
         let ghost padded = self.blocks@;
         assert(self.blocks@ =~= laid(padded, first as int, at, 0));
@@ -513,8 +514,14 @@ impl File {
             } else {
                 BLOCK
             };
-            let block = Extent { addr: at.addr + done, len };
             let k = first + i as usize;
+            let nth = k - (start / BLOCK) as usize;
+            let sum = if nth < sums.len() {
+                sums[nth]
+            } else {
+                0
+            };
+            let block = Block { addr: at.addr + done, len: len as u32, sum };
             if k < self.blocks.len() {
                 self.blocks.set(k, block);
             } else {
@@ -558,8 +565,8 @@ impl File {
             } else {
                 self.blocks.truncate(keep + 1);
                 let last = self.blocks.get(keep);
-                if last.len > rest {
-                    self.blocks.set(keep, Extent { addr: last.addr, len: rest });
+                if last.len as u64 > rest {
+                    self.blocks.set(keep, Block { len: rest as u32, ..last });
                 }
             }
         }
@@ -622,16 +629,16 @@ impl File {
         len: usize,
         Ghost(body): Ghost<Seq<u8>>,
         Ghost(allowed): Ghost<spec_fn(int) -> bool>,
-    ) -> (pieces: Vec<Piece>)
+    ) -> (found: Found)
         requires
             self.inv(),
             self.confined(allowed),
             body.len() <= u64::MAX,
             forall|a: int| #[trigger] allowed(a) ==> 0 <= a < body.len(),
         ensures
-            fits(pieces@, body.len()),
-            drawn_from(pieces@, allowed),
-            gathered(pieces@, body).len() <= len,
+            fits(found.pieces@, body.len()),
+            drawn_from(found.pieces@, allowed),
+            gathered(found.pieces@, body).len() <= len,
             ({
                 let all = self.bytes(body);
                 let start = if off < all.len() {
@@ -644,7 +651,7 @@ impl File {
                 } else {
                     all.len() as int
                 };
-                gathered(pieces@, body) == all.subrange(start, end)
+                gathered(found.pieces@, body) == all.subrange(start, end)
             }),
     {
         let ghost all = self.bytes(body);
@@ -666,6 +673,7 @@ impl File {
             self.size
         };
         let mut out: Vec<Piece> = Vec::new();
+        let mut sums: Vec<u32> = Vec::new();
         let mut at = start;
         proof {
             assert(gathered(out@, body) =~= all.subrange(start as int, at as int));
@@ -686,16 +694,20 @@ impl File {
             let k = (at / BLOCK) as usize;
             let r = at % BLOCK;
             let ghost before = out@;
-            if k < self.blocks.len() && r < self.blocks.get(k).len {
+            if k < self.blocks.len() && r < self.blocks.get(k).len as u64 {
                 let first = self.blocks.get(k);
-                let mut run = if end - at < first.len - r {
+                sums.push(first.sum);
+                let mut run = if end - at < first.len as u64 - r {
                     end - at
                 } else {
-                    first.len - r
+                    first.len as u64 - r
                 };
                 let mut next = k + 1;
                 proof {
+                    assert(first.extent() == self.blocks@[k as int]);
+                    assert(below(body.len())(self.blocks@[k as int].addr + r));
                     assert(below(body.len())(first.addr + r));
+                    assert(below(body.len())(self.blocks@[k as int].addr + (r + run - 1)));
                     assert(below(body.len())(first.addr + (r + run - 1)));
                 }
                 while at + run < end && (at + run) % BLOCK == 0 && next < self.blocks.len() && self.blocks.get(next).len
@@ -706,7 +718,7 @@ impl File {
                         body.len() <= u64::MAX,
                         k == at / BLOCK,
                         r == at % BLOCK,
-                        first == self.blocks@[k as int],
+                        first.extent() == self.blocks@[k as int],
                         k < next <= self.blocks@.len(),
                         0 < run <= end - at,
                         at <= end <= self.size <= FILE_MAX,
@@ -722,12 +734,16 @@ impl File {
                     decreases end - at - run,
                 {
                     let block = self.blocks.get(next);
-                    let more = if end - at - run < block.len {
+                    sums.push(block.sum);
+                    let more = if end - at - run < block.len as u64 {
                         end - at - run
                     } else {
-                        block.len
+                        block.len as u64
                     };
                     proof {
+                        assert(block.extent() == self.blocks@[next as int]);
+                        assert(below(body.len())(self.blocks@[next as int].addr + 0));
+                        assert(below(body.len())(self.blocks@[next as int].addr + (more - 1)));
                         assert(below(body.len())(block.addr + 0));
                         assert(below(body.len())(block.addr + (more - 1)));
                         assert(at + run == next * BLOCK) by (nonlinear_arith)
@@ -815,17 +831,17 @@ impl File {
                 at = stop;
             }
         }
-        out
+        Found { pieces: out, sums }
     }
 }
 
 } // verus!
 impl File {
-    pub fn extents(&self, first: usize) -> impl Iterator<Item = &Extent> {
+    pub fn blocks(&self, first: usize) -> impl Iterator<Item = &Block> {
         self.blocks.from(first)
     }
 
-    pub fn changed<'a>(&'a self, old: &'a File) -> impl Iterator<Item = (usize, Extent)> + 'a {
+    pub fn changed<'a>(&'a self, old: &'a File) -> impl Iterator<Item = (usize, Block)> + 'a {
         self.blocks.changed(&old.blocks)
     }
 }

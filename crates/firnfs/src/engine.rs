@@ -2,7 +2,7 @@
 
 use crate::handles::{Handles, Key};
 use crate::log::say;
-use firn_core::disk::{FileDisk, Reader};
+use firn_core::disk::{image_offset, Fault, FileDisk, Reader};
 use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, BLOCK, ROOT};
 use firn_core::store::{Store, StoreError, REMOVAL_KEEPS};
 use firn_core::stored::{StoredEdit, StoredOp};
@@ -96,6 +96,21 @@ fn spin<G>(mut attempt: impl FnMut() -> TryLockResult<G>) -> Option<LockResult<G
     }
 }
 
+/// says which file a damaged block is in, once for each block
+fn told(vol: Vol, ino: Ino, error: StoreError) -> StoreError {
+    static BEFORE: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+    if let StoreError::Damaged(at) = error {
+        let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+        if before.insert(at) {
+            say(&format!(
+                "volume {vol}, inode {ino}: the block at byte {} of the image is damaged, reads of it fail",
+                image_offset(at)
+            ));
+        }
+    }
+    error
+}
+
 /// log a checkpoint may leave uncompacted, as bounds on a quarter of
 /// a log half. every request waits for a checkpoint, and a mount only
 /// replays what one left: about 12 ms per MiB
@@ -180,13 +195,16 @@ impl Engine {
     /// writers do not wait for it
     pub fn read(&self, vol: Vol, ino: Ino, off: u64, out: &mut [u8]) -> Result<usize, StoreError> {
         let state = self.view();
-        let pieces = state.store.locate(vol, ino, off, out.len())?;
+        let found = state.store.locate(vol, ino, off, out.len())?;
         // no checkpoint waits here: it would hold `state`
         let epoch = self.epoch.read();
         drop(state);
-        let len = (self.reader.fetch(&pieces, out)).map_err(|_| StoreError::Io);
+        let len = self.reader.fetch(&found, out);
         drop(epoch);
-        len
+        len.map_err(|fault| match fault {
+            Fault::Device => StoreError::Io,
+            Fault::Damaged(at) => told(vol, ino, StoreError::Damaged(at)),
+        })
     }
 
     /// shared file: (owner, ino), one kernel inode for all forks
@@ -354,12 +372,12 @@ impl State {
             return 0;
         };
         let first = blocks.start as usize;
-        let own = (own.extents(first)).take((blocks.end - blocks.start) as usize);
+        let own = (own.blocks(first)).take((blocks.end - blocks.start) as usize);
         let below = self.volume(vol).and_then(|volume| file(volume.parent));
         match below {
             None => own.filter(|block| block.len > 0).count() as u64,
             Some(below) => {
-                let below = below.extents(first).map(|block| block.addr);
+                let below = below.blocks(first).map(|block| block.addr);
                 (own.zip(below.map(Some).chain(std::iter::repeat(None))))
                     .filter(|(own, below)| own.len > 0 && *below != Some(own.addr))
                     .count() as u64
@@ -394,7 +412,7 @@ impl State {
     }
 
     pub fn read(&self, vol: Vol, ino: Ino, off: u64, len: usize) -> Result<Vec<u8>, StoreError> {
-        self.store.read(vol, ino, off, len)
+        (self.store.read(vol, ino, off, len)).map_err(|e| told(vol, ino, e))
     }
 
     pub fn write(
@@ -416,7 +434,8 @@ impl State {
         if freed < taken && self.spare_blocks() < taken + self.kept_blocks() {
             return Err(StoreError::NoSpace);
         }
-        self.retrying(|state| state.store.pwrite(vol, ino, off, data, time, fsetid))?;
+        self.retrying(|state| state.store.pwrite(vol, ino, off, data, time, fsetid))
+            .map_err(|e| told(vol, ino, e))?;
         self.released += freed;
         Ok(())
     }

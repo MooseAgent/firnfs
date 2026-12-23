@@ -6,13 +6,14 @@ use super::recovered::recovered;
 #[cfg(verus_keep_ghost)]
 use super::store::whole_blocks;
 use super::store::Store;
-use crate::disk::{Crashed, Disk, Extent};
+use crate::disk::{sums_of, Crashed, Disk, Extent};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
     block_aligned, file_at, pwrite_by, pwrite_in, spliced, truncate_by, widened,
     widened_is_aligned_and_same, with_data, with_tree, zeros, Space,
 };
 use crate::model::{Edit, Error, Ino, Op, Vol, BLOCK, FILE_MAX};
+use crate::stored::Placed;
 #[cfg(verus_keep_ghost)]
 use crate::stored::{joined, shaped};
 use vstd::prelude::*;
@@ -300,7 +301,8 @@ impl<D: Disk> Store<D> {
         let ghost before = self@;
         let (runs, Ghost(starts)) = self.place_all(whole, Ghost(allowed))?;
         let ghost body = self.disk.model().body;
-        let op = Op::Edit { vol, edit: Edit::Write { ino, off: start, data: runs, time } };
+        let data = Placed { runs, sums: sums_of(whole) };
+        let op = Op::Edit { vol, edit: Edit::Write { ino, off: start, data, time } };
         proof {
             staged_joins(runs@, starts, whole@, body, runs@.len() as int);
             assert(runs@.take(runs@.len() as int) =~= runs@);

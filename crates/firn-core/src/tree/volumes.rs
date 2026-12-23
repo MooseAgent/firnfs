@@ -5,7 +5,7 @@ use super::fs::refines;
 use super::fs::Fs;
 #[cfg(verus_keep_ghost)]
 use crate::disk::below;
-use crate::disk::Piece;
+use crate::disk::Found;
 #[cfg(verus_keep_ghost)]
 use crate::disk::{drawn_from, fits, gathered};
 #[cfg(verus_keep_ghost)]
@@ -217,21 +217,21 @@ impl Volumes {
         len: usize,
         Ghost(body): Ghost<Seq<u8>>,
         Ghost(allowed): Ghost<spec_fn(int) -> bool>,
-    ) -> (pieces: Result<Vec<Piece>, Error>)
+    ) -> (found: Result<Found, Error>)
         requires
             self.inv(body),
             self.confined(allowed),
             body.len() <= u64::MAX,
             forall|a: int| #[trigger] allowed(a) ==> 0 <= a < body.len(),
         ensures
-            match (pieces, tree_of(self.space(body), vol)) {
-                (Ok(pieces), Ok(tree)) => {
+            match (found, tree_of(self.space(body), vol)) {
+                (Ok(found), Ok(tree)) => {
                     &&& model::read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(
-                        gathered(pieces@, body),
+                        gathered(found.pieces@, body),
                     )
-                    &&& fits(pieces@, body.len())
-                    &&& gathered(pieces@, body).len() <= len
-                    &&& drawn_from(pieces@, allowed)
+                    &&& fits(found.pieces@, body.len())
+                    &&& gathered(found.pieces@, body).len() <= len
+                    &&& drawn_from(found.pieces@, allowed)
                 },
                 (Err(e), Ok(tree)) => model::read(tree, ino, off as nat, len as nat) == Err::<Seq<u8>, Error>(e),
                 (Err(e), Err(gone)) => e == gone,

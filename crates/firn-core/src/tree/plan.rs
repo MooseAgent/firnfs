@@ -1,5 +1,6 @@
 //! checkpoint planner. unverified: store replays its plan and compares
 
+use super::blocks::Block;
 use super::file::File;
 use super::fs::Fs;
 use super::node::{copy, same, Body, Node};
@@ -7,7 +8,7 @@ use super::volumes::{Volume, Volumes};
 use super::xattrs::Xattrs;
 use crate::disk::Extent;
 use crate::model::{born, Edit, Ino, Link, Meta, Op, Vol, BLOCK, ROOT, SCRATCH};
-use crate::stored::{StoredEdit, StoredOp};
+use crate::stored::{Placed, StoredEdit, StoredOp};
 use std::collections::{HashMap, HashSet};
 use vstd::prelude::*;
 
@@ -58,8 +59,8 @@ fn restate(edits: &mut Vec<StoredEdit>, ino: Ino, old: Option<&Xattrs>, new: &Xa
 const RUNS: usize = 4096;
 
 /// one write per stretch. hole or short block ends it
-fn writes(ino: Ino, time: u64, blocks: impl Iterator<Item = (usize, Extent)>) -> Vec<StoredEdit> {
-    let mut all: Vec<(u64, Vec<Extent>)> = Vec::new();
+fn writes(ino: Ino, time: u64, blocks: impl Iterator<Item = (usize, Block)>) -> Vec<StoredEdit> {
+    let mut all: Vec<(u64, Placed)> = Vec::new();
     let mut end = None;
     for (k, block) in blocks {
         let off = k as u64 * BLOCK;
@@ -67,13 +68,23 @@ fn writes(ino: Ino, time: u64, blocks: impl Iterator<Item = (usize, Extent)>) ->
             continue;
         }
         let joins = end == Some(off);
-        end = (block.len == BLOCK).then_some(off + BLOCK);
+        let (addr, len) = (block.addr, block.len as u64);
+        end = (len == BLOCK).then_some(off + BLOCK);
         match all.last_mut() {
-            Some((_, runs)) if joins && runs.len() < RUNS => match runs.last_mut() {
-                Some(run) if run.addr + run.len == block.addr => run.len += block.len,
-                _ => runs.push(block),
-            },
-            _ => all.push((off, vec![block])),
+            Some((_, data)) if joins && data.runs.len() < RUNS => {
+                match data.runs.last_mut() {
+                    Some(run) if run.addr + run.len == addr => run.len += len,
+                    _ => data.runs.push(Extent { addr, len }),
+                }
+                data.sums.push(block.sum);
+            }
+            _ => all.push((
+                off,
+                Placed {
+                    runs: vec![Extent { addr, len }],
+                    sums: vec![block.sum],
+                },
+            )),
         }
     }
     let write = |(off, data)| Edit::Write {
@@ -87,14 +98,16 @@ fn writes(ino: Ino, time: u64, blocks: impl Iterator<Item = (usize, Extent)>) ->
 
 fn end(edits: &[StoredEdit]) -> u64 {
     match edits.last() {
-        Some(Edit::Write { off, data, .. }) => off + data.iter().map(|run| run.len).sum::<u64>(),
+        Some(Edit::Write { off, data, .. }) => {
+            off + data.runs.iter().map(|run| run.len).sum::<u64>()
+        }
         _ => 0,
     }
 }
 
 /// blocks before `first` in place
 fn refill(edits: &mut Vec<StoredEdit>, ino: Ino, file: &File, first: usize, size: u64, time: u64) {
-    let rest = writes(ino, time, (first..).zip(file.extents(first).copied()));
+    let rest = writes(ino, time, (first..).zip(file.blocks(first).copied()));
     let size = size.max(end(&rest));
     edits.extend(rest);
     if file.len() != size {
@@ -112,7 +125,7 @@ fn repoint(edits: &mut Vec<StoredEdit>, ino: Ino, old: &File, new: &File) {
         if cut.is_some_and(|cut| k >= cut) {
             break;
         }
-        if block.len == BLOCK && k < whole {
+        if block.len as u64 == BLOCK && k < whole {
             over.push((k, block));
         } else {
             cut = Some(k);

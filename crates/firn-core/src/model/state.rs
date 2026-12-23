@@ -30,6 +30,8 @@ pub struct Meta {
     pub mtime: u64,
     /// anything changed
     pub ctime: u64,
+    /// as set. reading does not move it
+    pub atime: u64,
 }
 
 /// B: Vec<u8> in code, Seq<u8> in specs
@@ -122,7 +124,7 @@ pub open spec fn wf(t: Tree) -> bool {
 }
 
 pub open spec fn root_meta() -> Meta {
-    Meta { mode: 0o40755, rdev: 0, uid: 0, gid: 0, mtime: 0, ctime: 0 }
+    Meta { mode: 0o40755, rdev: 0, uid: 0, gid: 0, mtime: 0, ctime: 0, atime: 0 }
 }
 
 pub open spec fn bare() -> Tree {

@@ -5,7 +5,9 @@ use super::put_in;
 use super::{Disk, IoError};
 #[cfg(verus_keep_ghost)]
 use crate::model::zeros;
+use crate::model::BLOCK;
 use vstd::prelude::*;
+use vstd::slice::slice_subrange;
 
 verus! {
 
@@ -31,6 +33,21 @@ impl Piece {
     pub open spec fn within(self, size: nat) -> bool {
         self.at matches Some(at) ==> at + self.len <= size
     }
+}
+
+/// where a read's bytes are
+pub struct Found {
+    pub pieces: Vec<Piece>,
+    /// of each device block the pieces touch, in order
+    pub sums: Vec<u32>,
+}
+
+/// why a read has no bytes
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fault {
+    Device,
+    /// the block at this address is not what was written there
+    Damaged(u64),
 }
 
 pub open spec fn gathered(pieces: Seq<Piece>, body: Seq<u8>) -> Seq<u8>
@@ -150,26 +167,66 @@ pub fn span(pieces: &[Piece], Ghost(body): Ghost<Seq<u8>>) -> (len: usize)
     len
 }
 
-/// into the start of `out`, one device read per piece. how many bytes
-pub fn fetch<D: Disk>(disk: &D, pieces: &[Piece], out: &mut [u8]) -> (len: Result<usize, IoError>)
+/// `data` over `out` from `at`
+#[verifier::external_body]
+fn put(out: &mut [u8], at: usize, data: &[u8])
     requires
-        fits(pieces@, disk.model().body.len()),
-        gathered(pieces@, disk.model().body).len() <= old(out)@.len() <= usize::MAX,
+        at + data@.len() <= old(out)@.len(),
+    ensures
+        final(out)@.len() == old(out)@.len(),
+        final(out)@ == put_in(old(out)@, at as int, data@),
+{
+    out[at..at + data.len()].copy_from_slice(data);
+}
+
+/// Some(k): the k-th block from `at` differs from its sum. a wrong
+/// answer refuses a read, or lets damage by. it changes no byte
+#[verifier::external_body]
+fn damaged(blocks: &[u8], at: usize, len: usize, sums: &[u32], first: usize) -> (which: Option<usize>)
+    requires
+        at + len <= blocks@.len(),
+{
+    let expected = sums.get(first..).unwrap_or_default().iter().copied();
+    let expected = expected.map(Some).chain(std::iter::repeat(None));
+    super::sum::sums(&blocks[at..at + len]).zip(expected).position(|(sum, expected)| Some(sum) != expected)
+}
+
+fn checked(blocks: &[u8], at: usize, len: usize, from: u64, sums: &[u32], first: usize) -> (done: Result<(), Fault>)
+    requires
+        at + len <= blocks@.len(),
+{
+    match damaged(blocks, at, len, sums, first) {
+        None => Ok(()),
+        Some(k) => Err(Fault::Damaged(from.wrapping_add((k as u64).wrapping_mul(BLOCK)))),
+    }
+}
+
+/// into the start of `out`, one device read per piece. how many bytes.
+/// a block is read and checked whole, `out` past the end may change
+pub fn fetch<D: Disk>(disk: &D, found: &Found, out: &mut [u8]) -> (len: Result<usize, Fault>)
+    requires
+        fits(found.pieces@, disk.model().body.len()),
+        gathered(found.pieces@, disk.model().body).len() <= old(out)@.len() <= usize::MAX,
     ensures
         final(out)@.len() == old(out)@.len(),
         len matches Ok(len) ==> {
-            let data = gathered(pieces@, disk.model().body);
+            let data = gathered(found.pieces@, disk.model().body);
             len == data.len() && final(out)@.take(len as int) == data
         },
 {
     let ghost body = disk.model().body;
+    let cap = disk.capacity();
+    let (pieces, sums) = (found.pieces.as_slice(), found.sums.as_slice());
     let mut at: usize = 0;
+    // sums used
+    let mut seen: usize = 0;
     let mut i = 0;
     assert(out@.take(0) =~= gathered(pieces@.subrange(0, 0), body));
     while i < pieces.len()
         invariant
             i <= pieces@.len(),
             body == disk.model().body,
+            cap == body.len(),
             fits(pieces@, body.len()),
             gathered(pieces@, body).len() <= out@.len() <= usize::MAX,
             out@.len() == old(out)@.len(),
@@ -189,7 +246,35 @@ pub fn fetch<D: Disk>(disk: &D, pieces: &[Piece], out: &mut [u8]) -> (len: Resul
         }
         let len = piece.len as usize;
         match piece.at {
-            Some(from) => disk.read(from, len, out, at)?,
+            Some(addr) => {
+                let lead = addr % BLOCK;
+                let from = addr - lead;
+                let count = (lead + piece.len) / BLOCK + if (lead + piece.len) % BLOCK == 0 {
+                    0
+                } else {
+                    1
+                };
+                // data blocks are whole: this never refuses one
+                if count > (cap - from) / BLOCK {
+                    return Err(Fault::Device);
+                }
+                let whole = (count * BLOCK) as usize;
+                if lead == 0 && whole <= out.len() - at {
+                    if disk.read(from, whole, out, at).is_err() {
+                        return Err(Fault::Device);
+                    }
+                    checked(out, at, whole, from, sums, seen)?;
+                } else {
+                    let Ok(blocks) = read_vec(disk, from, whole) else {
+                        return Err(Fault::Device);
+                    };
+                    checked(blocks.as_slice(), 0, whole, from, sums, seen)?;
+                    let part = slice_subrange(blocks.as_slice(), lead as usize, lead as usize + len);
+                    assert(part@ =~= piece.of(body));
+                    put(out, at, part);
+                }
+                seen = seen.saturating_add(count as usize);
+            },
             None => blank(out, at, len),
         }
         assert(out@.take(at + len) =~= before.take(at as int) + piece.of(body));

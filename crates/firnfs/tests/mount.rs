@@ -6,7 +6,7 @@ mod bench;
 
 use bench::{Bench, Rng};
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, FileTimes, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -14,7 +14,7 @@ use std::os::unix::fs::{chown, symlink, FileExt, MetadataExt, OpenOptionsExt, Pe
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// outcome in a form both filesystems agree on
 fn step(rng: &mut Rng, root: &Path) -> String {
@@ -834,6 +834,35 @@ fn times_follow_changes() {
     bench.mount();
     assert_eq!((times(&dir), times(&file)), (kept_dir, kept));
     assert_eq!((times(&forked_dir), times(&forked)), now);
+}
+
+/// reading does not move it, as on a noatime mount
+#[test]
+fn an_access_time_stays_as_set() {
+    let Some(mut bench) = Bench::new("atime") else {
+        return;
+    };
+    bench.mount();
+    let path = bench.mnt().join("f");
+    fs::write(&path, "x").unwrap();
+    let (read, changed) = (
+        UNIX_EPOCH + Duration::new(1_000_000_000, 5),
+        UNIX_EPOCH + Duration::new(1_100_000_000, 7),
+    );
+    let set = FileTimes::new().set_accessed(read).set_modified(changed);
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_times(set).unwrap();
+    drop(file);
+    let kept = || {
+        assert_eq!(fs::read_to_string(&path).unwrap(), "x");
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.accessed().unwrap(), read);
+        assert_eq!(meta.modified().unwrap(), changed);
+    };
+    kept();
+    bench.unmount();
+    bench.mount();
+    kept();
 }
 
 fn served(bench: &Bench, kind: &str) -> u64 {

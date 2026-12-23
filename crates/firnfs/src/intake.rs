@@ -115,6 +115,7 @@ impl Work {
                     gid: 0,
                     mtime: time,
                     ctime: time,
+                    atime: time,
                 };
                 trail.push(self.create(state, dir, &part, true, meta)?);
                 continue;
@@ -293,6 +294,7 @@ impl Work {
             gid: entry.gid,
             mtime: entry.mtime,
             ctime: now(),
+            atime: entry.mtime,
         };
         let ino = match merged {
             Some(ino) => ino,

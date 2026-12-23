@@ -155,13 +155,15 @@ fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
         Store::format(disk).map_err(|e| format!("cannot format {}: {e}", image.display()))?;
     // root to whoever made the image
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let now = attr::now();
     let meta = Meta {
         mode: libc::S_IFDIR | 0o755,
         rdev: 0,
         uid,
         gid,
-        mtime: attr::now(),
-        ctime: attr::now(),
+        mtime: now,
+        ctime: now,
+        atime: now,
     };
     let fork = Op::Fork {
         from: SCRATCH,

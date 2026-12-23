@@ -87,8 +87,9 @@ pub fn attr(ino: Ino, node: &Node) -> Attr {
         gid,
         mtime,
         ctime,
+        atime,
     } = node.meta;
-    let ((secs, nsec), (csecs, cnsec)) = (split(mtime), split(ctime));
+    let ((asecs, ansec), (secs, nsec), (csecs, cnsec)) = (split(atime), split(mtime), split(ctime));
     let (size, nlink) = match &node.body {
         Body::File(file) => (file.len(), node.links.len() as u32),
         // 1, as btrfs: says nothing of subdirectory count
@@ -98,10 +99,10 @@ pub fn attr(ino: Ino, node: &Node) -> Attr {
         ino,
         size,
         blocks: size.div_ceil(512),
-        atime: secs,
+        atime: asecs,
         mtime: secs,
         ctime: csecs,
-        atimensec: nsec,
+        atimensec: ansec,
         mtimensec: nsec,
         ctimensec: cnsec,
         mode: file_type(node) | mode & PERM_MASK,
@@ -129,6 +130,7 @@ pub fn errno(error: StoreError) -> Errno {
         StoreError::Fs(Error::Privileged) => libc::ETXTBSY,
         StoreError::NoSpace | StoreError::LogFull => libc::ENOSPC,
         StoreError::Io
+        | StoreError::Damaged(_)
         | StoreError::Corrupt
         | StoreError::Resized
         | StoreError::Unsupported

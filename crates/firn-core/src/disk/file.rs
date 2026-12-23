@@ -1,4 +1,4 @@
-use super::piece::{fetch, Piece};
+use super::piece::{fetch, Fault, Found};
 #[cfg(verus_keep_ghost)]
 use super::piece::{fits, gathered};
 use super::stage::{Stage, Writer};
@@ -16,6 +16,11 @@ use vstd::prelude::*;
 const SLOT: u64 = 4096;
 
 const BODY_AT: u64 = 2 * SLOT;
+
+/// byte of the image an address stands for
+pub fn image_offset(addr: u64) -> u64 {
+    BODY_AT + addr
+}
 
 verus! {
 
@@ -113,18 +118,18 @@ impl Reader {
     }
 
     /// see `fetch`
-    pub fn fetch(&self, pieces: &[Piece], out: &mut [u8]) -> (len: Result<usize, IoError>)
+    pub fn fetch(&self, found: &Found, out: &mut [u8]) -> (len: Result<usize, Fault>)
         requires
-            fits(pieces@, self.body().len()),
-            gathered(pieces@, self.body()).len() <= old(out)@.len() <= usize::MAX,
+            fits(found.pieces@, self.body().len()),
+            gathered(found.pieces@, self.body()).len() <= old(out)@.len() <= usize::MAX,
         ensures
             final(out)@.len() == old(out)@.len(),
             len matches Ok(len) ==> {
-                let data = gathered(pieces@, self.body());
+                let data = gathered(found.pieces@, self.body());
                 len == data.len() && final(out)@.take(len as int) == data
             },
     {
-        fetch(&self.disk, pieces, out)
+        fetch(&self.disk, found, out)
     }
 }
 

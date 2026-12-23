@@ -329,6 +329,7 @@ fn edit(
         gid: rng.below(2) as u32,
         mtime: rng.next(),
         ctime: rng.next(),
+        atime: rng.next(),
     };
     let time = rng.next();
     // block edges about half the time
@@ -435,7 +436,7 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
             let outcome = match rng.below(6) {
                 0 => match store.checkpoint() {
                     Ok(()) => Ok(true),
-                    Err(StoreError::NoSpace) => Ok(false),
+                    Err(StoreError::LogFull) => Ok(false),
                     Err(e) => Err(io(e)),
                 },
                 1 | 2 => store.commit().map(|()| true).map_err(io),
@@ -607,6 +608,7 @@ fn a_failed_operation_changes_nothing() {
         gid: 0,
         mtime: 0,
         ctime: 0,
+        atime: 0,
     };
     let (vol, kept, fill) = (1, 2, 3);
     let fork = Op::Fork {
@@ -695,6 +697,7 @@ fn a_fork_with_far_larger_inodes_checkpoints() {
         gid: 0,
         mtime: 0,
         ctime: 0,
+        atime: 0,
     };
     let create = |store: &mut Store<SimDisk>, vol, ino: u64| {
         let at = Link {
@@ -740,6 +743,7 @@ fn a_write_into_scattered_blocks_is_one_record() {
         gid: 0,
         mtime: 0,
         ctime: 0,
+        atime: 0,
     };
     let (vol, odd, even, big) = (1, 2, 3, 4);
     let fork = Op::Fork {
@@ -777,7 +781,7 @@ fn a_write_into_scattered_blocks_is_one_record() {
         .collect();
     store.pwrite(vol, big, 0, &data, 0, true).unwrap();
     store.commit().unwrap();
-    assert_eq!(store.committed() - log, 73 + 16 * 17);
+    assert_eq!(store.committed() - log, 41 + (16 + 4) * 17);
 
     // a short block, a hole, then more: three stretches to restate
     store.truncate(vol, big, 6000, 0, true).unwrap();
@@ -804,6 +808,7 @@ fn a_checkpoint_restates_a_big_file_by_what_changed() {
             gid: 0,
             mtime: 0,
             ctime: 0,
+            atime: 0,
         };
         let at = Link {
             dir: ROOT,
@@ -870,6 +875,92 @@ fn a_checkpoint_restates_a_big_file_by_what_changed() {
         drop(store);
         let recovered = Store::recover(disk.crash(&mut rng)).unwrap();
         assert!(dump(&recovered) == before, "seed {seed}");
+    }
+}
+
+/// a block that changed on the device is refused, wherever its record is
+#[test]
+fn a_damaged_block_is_never_read() {
+    let mut rng = Rng(7);
+    let disk = SimDisk::new(8 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let (vol, file) = (1, 2);
+    let fork = Op::Fork {
+        from: SCRATCH,
+        to: vol,
+    };
+    store.mutate(&fork).unwrap();
+    let edit = Edit::Create {
+        at: Link {
+            dir: ROOT,
+            name: b"file".to_vec(),
+        },
+        ino: file,
+        dir: false,
+        meta: Meta {
+            mode: 0o100644,
+            rdev: 0,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            ctime: 0,
+            atime: 0,
+        },
+    };
+    store.mutate(&Op::Edit { vol, edit }).unwrap();
+    // block 2 cut short, 3 a hole
+    let data: Vec<u8> = (0..3 * BLOCK).map(|i| (i % 253) as u8).collect();
+    store.pwrite(vol, file, 0, &data, 0, true).unwrap();
+    store.truncate(vol, file, 2 * BLOCK + 100, 0, true).unwrap();
+    store.truncate(vol, file, 4 * BLOCK, 0, true).unwrap();
+    store.commit().unwrap();
+
+    let whole = |store: &Store<SimDisk>| store.read(vol, file, 0, 4 * BLOCK as usize);
+    let good = whole(&store).unwrap();
+    assert_eq!(
+        good[..2 * BLOCK as usize + 100],
+        data[..2 * BLOCK as usize + 100]
+    );
+    assert!(good[2 * BLOCK as usize + 100..]
+        .iter()
+        .all(|byte| *byte == 0));
+    let place = |store: &Store<SimDisk>, k: usize| {
+        let node = store.vols().volume(vol).unwrap().fs.nodes().get(file);
+        match &node.unwrap().body {
+            Body::File(file) => file.blocks(k).next().unwrap().addr,
+            Body::Dir(_) => unreachable!(),
+        }
+    };
+    let part = |store: &Store<SimDisk>, off, len| store.read(vol, file, off, len);
+    for round in 0..3 {
+        for k in 0..3 {
+            let at = place(&store, k);
+            // in the short block: past what the file has of it
+            let bit = at as usize + BLOCK as usize - 1;
+            disk.rot(|sim| &mut sim.body[bit]);
+            let off = k as u64 * BLOCK;
+            assert_eq!(whole(&store), Err(StoreError::Damaged(at)));
+            assert_eq!(part(&store, off + 50, 10), Err(StoreError::Damaged(at)));
+            // filling up a block reads the rest of it: damage must not pass for good
+            assert_eq!(
+                store.pwrite(vol, file, off + 5, &[1], 0, true),
+                Err(StoreError::Damaged(at))
+            );
+            let other = (off + BLOCK) % (3 * BLOCK);
+            let len = 100;
+            let there = other as usize..other as usize + len;
+            assert_eq!(part(&store, other, len).unwrap(), good[there]);
+            disk.rot(|sim| &mut sim.body[bit]);
+            assert_eq!(whole(&store).unwrap(), good);
+        }
+        // sums from the log's tail, from a checkpoint, from a recovery
+        match round {
+            0 => store.checkpoint().unwrap(),
+            _ => {
+                drop(store);
+                store = Store::recover(disk.clone()).unwrap();
+            }
+        }
     }
 }
 

@@ -248,7 +248,8 @@ impl<D: Disk> Store<D> {
                 assert(new.take(k + 1).last() == new[k as int]);
             }
             let ghost front = batch_data(new.take(k as int), body);
-            if let Op::Edit { edit: Edit::Write { data: named, .. }, .. } = &batch[k] {
+            if let Op::Edit { edit: Edit::Write { data: placed, .. }, .. } = &batch[k] {
+                let named = &placed.runs;
                 let mut r: usize = 0;
                 assert(named@.take(0) =~= Seq::<crate::disk::Extent>::empty());
                 assert(front + Seq::<u8>::empty() =~= front);

@@ -4,26 +4,27 @@ use crate::disk::Extent;
 #[cfg(verus_keep_ghost)]
 use crate::model::Vol;
 use crate::model::{Edit, Link, Meta, Op};
-use crate::stored::StoredOp;
+use crate::stored::{Placed, StoredOp};
 #[cfg(verus_keep_ghost)]
-use crate::stored::{SpecStoredEdit, SpecStoredOp};
+use crate::stored::{SpecPlaced, SpecStoredEdit, SpecStoredOp};
 use vstd::prelude::*;
 
 verus! {
 
+// up to 3: a whole `Meta` follows, see `whole`
 pub const CREATE_FILE: u8 = 1;
 
 pub const CREATE_DIR: u8 = 2;
 
-pub const UNLINK: u8 = 3;
+pub const SET_META: u8 = 3;
 
-pub const RENAME: u8 = 4;
+pub const UNLINK: u8 = 4;
 
-pub const WRITE: u8 = 5;
+pub const RENAME: u8 = 5;
 
-pub const TRUNCATE: u8 = 6;
+pub const WRITE: u8 = 6;
 
-pub const SET_META: u8 = 7;
+pub const TRUNCATE: u8 = 7;
 
 pub const REAP: u8 = 8;
 
@@ -38,10 +39,6 @@ pub const LINK: u8 = 12;
 pub const SET_XATTR: u8 = 13;
 
 pub const DROP_XATTR: u8 = 14;
-
-pub open spec fn stamp(time: u64) -> Meta {
-    Meta { mode: 0, rdev: 0, uid: 0, gid: 0, mtime: time, ctime: 0 }
-}
 
 pub open spec fn enc_extent(at: Extent) -> Seq<u8> {
     le64(at.addr) + le64(at.len)
@@ -106,6 +103,51 @@ proof fn dec_runs_inverts_enc(runs: Seq<Extent>)
     }
 }
 
+pub open spec fn enc_sums(sums: Seq<u32>) -> Seq<u8>
+    decreases sums.len(),
+{
+    if sums.len() == 0 {
+        Seq::empty()
+    } else {
+        enc_sums(sums.drop_last()) + le32(sums.last())
+    }
+}
+
+pub open spec fn dec_sums(b: Seq<u8>) -> Option<Seq<u32>> {
+    if b.len() % 4 == 0 {
+        Some(Seq::new(b.len() / 4, |k: int| u32_at(b, 4 * k)))
+    } else {
+        None
+    }
+}
+
+proof fn dec_sums_inverts_enc(sums: Seq<u32>)
+    ensures
+        dec_sums(enc_sums(sums)) == Some(sums),
+        enc_sums(sums).len() == 4 * sums.len(),
+    decreases sums.len(),
+{
+    le32_inverts();
+    if sums.len() > 0 {
+        let (front, last) = (sums.drop_last(), sums.last());
+        dec_sums_inverts_enc(front);
+        let x = enc_sums(front);
+        let b = enc_sums(sums);
+        let got = dec_sums(b).unwrap();
+        assert forall|k: int| 0 <= k < sums.len() implies got[k] == sums[k] by {
+            if k < front.len() {
+                assert(b.subrange(4 * k, 4 * k + 4) =~= x.subrange(4 * k, 4 * k + 4));
+                assert(dec_sums(x).unwrap()[k] == front[k]);
+            } else {
+                assert(b.subrange(4 * k, 4 * k + 4) =~= le32(last));
+            }
+        }
+        assert(got =~= sums);
+    } else {
+        assert(dec_sums(enc_sums(sums)).unwrap() =~= sums);
+    }
+}
+
 proof fn dec_extent_inverts_enc(at: Extent)
     ensures
         dec_extent(enc_extent(at)) == Some(at),
@@ -150,8 +192,8 @@ pub open spec fn edit_frame(vol: Vol, e: SpecStoredEdit) -> SpecFrame {
             a: ino,
             b: off,
             meta: stamp(time),
-            s: enc_runs(data),
-            t: none,
+            s: enc_runs(data.runs),
+            t: enc_sums(data.sums),
         },
         Edit::Truncate { ino, len, time } => Frame {
             tag: TRUNCATE,
@@ -193,9 +235,11 @@ pub open spec fn edit_of(f: SpecFrame) -> Option<SpecStoredEdit> {
     } else if f.tag == LINK {
         Some(Edit::Link { ino: f.b, at, time: f.meta.mtime })
     } else if f.tag == WRITE {
-        match dec_runs(f.s) {
-            Some(data) => Some(Edit::Write { ino: f.a, off: f.b, data, time: f.meta.mtime }),
-            None => None,
+        match (dec_runs(f.s), dec_sums(f.t)) {
+            (Some(runs), Some(sums)) => Some(
+                Edit::Write { ino: f.a, off: f.b, data: SpecPlaced { runs, sums }, time: f.meta.mtime },
+            ),
+            _ => None,
         }
     } else if f.tag == TRUNCATE {
         Some(Edit::Truncate { ino: f.a, len: f.b, time: f.meta.mtime })
@@ -250,44 +294,61 @@ pub proof fn dec_inverts_enc_op(op: SpecStoredOp, rest: Seq<u8>)
         encodable(op),
     ensures
         dec_op(enc_op(op) + rest) == Some((op, enc_op(op).len() as int)),
-        enc_op(op).len() >= FIXED,
+        enc_op(op).len() >= SHORT,
 {
     dec_inverts_enc(to_frame(op), rest);
     if let Op::Edit { edit: Edit::Write { data, .. }, .. } = op {
-        dec_runs_inverts_enc(data);
+        dec_runs_inverts_enc(data.runs);
+        dec_sums_inverts_enc(data.sums);
     }
     assert(of_frame(to_frame(op)) == Some(op));
 }
 
-/// a write of one run
-pub const WRITE_LEN: usize = 89;
+/// a write of one block
+pub const WRITE_LEN: usize = 61;
 
 pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
+    requires
+        encodable(op@),
     ensures
         final(out)@ == old(out)@ + enc_op(op@),
 {
     let none: &[u8] = &[];
     assert(none@ =~= Seq::<u8>::empty());
     let mut named: Vec<u8> = Vec::new();
+    let mut summed: Vec<u8> = Vec::new();
     if let Op::Edit { edit: Edit::Write { data, .. }, .. } = op {
+        let (runs, sums) = (&data.runs, &data.sums);
         let mut k: usize = 0;
-        while k < data.len()
+        while k < runs.len()
             invariant
-                k <= data@.len(),
-                named@ == enc_runs(data@.take(k as int)),
-            decreases data@.len() - k,
+                k <= runs@.len(),
+                named@ == enc_runs(runs@.take(k as int)),
+            decreases runs@.len() - k,
         {
-            put_u64(&mut named, data[k].addr);
-            put_u64(&mut named, data[k].len);
+            put_u64(&mut named, runs[k].addr);
+            put_u64(&mut named, runs[k].len);
             proof {
-                assert(data@.take(k + 1).drop_last() =~= data@.take(k as int));
-                assert(named@ =~= enc_runs(data@.take(k as int)) + enc_extent(data@[k as int]));
+                assert(runs@.take(k + 1).drop_last() =~= runs@.take(k as int));
+                assert(named@ =~= enc_runs(runs@.take(k as int)) + enc_extent(runs@[k as int]));
             }
             k += 1;
         }
-        assert(data@.take(k as int) =~= data@);
+        assert(runs@.take(k as int) =~= runs@);
+        k = 0;
+        while k < sums.len()
+            invariant
+                k <= sums@.len(),
+                summed@ == enc_sums(sums@.take(k as int)),
+            decreases sums@.len() - k,
+        {
+            put_u32(&mut summed, sums[k]);
+            assert(sums@.take(k + 1).drop_last() =~= sums@.take(k as int));
+            k += 1;
+        }
+        assert(sums@.take(k as int) =~= sums@);
     }
-    let zero = Meta { mode: 0, rdev: 0, uid: 0, gid: 0, mtime: 0, ctime: 0 };
+    let zero = Meta { mode: 0, rdev: 0, uid: 0, gid: 0, mtime: 0, ctime: 0, atime: 0 };
     let f = match op {
         Op::Fork { from, to } => Frame { tag: FORK, vol: *to, a: *from, b: 0, meta: zero, s: none, t: none },
         Op::Seal { vol } => Frame { tag: SEAL, vol: *vol, a: 0, b: 0, meta: zero, s: none, t: none },
@@ -342,7 +403,7 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
                     b: *off,
                     meta: Meta { mtime: *time, ..zero },
                     s: named.as_slice(),
-                    t: none,
+                    t: summed.as_slice(),
                 },
                 Edit::Truncate { ino, len, time } => Frame {
                     tag: TRUNCATE,
@@ -382,33 +443,43 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
     put_frame(out, &f)
 }
 
-/// None on usize overflow
+/// None: longer than a record can be
 pub fn op_len(op: &StoredOp) -> (len: Option<usize>)
     ensures
         len matches Some(len) ==> len == enc_op(op@).len() && encodable(op@),
 {
-    let (s, t) = match op {
-        Op::Edit { edit: Edit::Create { at, .. }, .. } => (at.name.len(), 0),
-        Op::Edit { edit: Edit::Unlink { at, .. }, .. } => (at.name.len(), 0),
-        Op::Edit { edit: Edit::Link { at, .. }, .. } => (at.name.len(), 0),
-        Op::Edit { edit: Edit::Rename { from, to, .. }, .. } => (from.name.len(), to.name.len()),
-        Op::Edit { edit: Edit::Write { data, .. }, .. } => (data.len().checked_mul(16)?, 0),
+    let (head, s, t) = match op {
+        Op::Edit { edit: Edit::Create { at, .. }, .. } => (LONG, at.name.len(), 0),
+        Op::Edit { edit: Edit::SetMeta { .. }, .. } => (LONG, 0, 0),
+        Op::Edit { edit: Edit::Unlink { at, .. }, .. } => (SHORT, at.name.len(), 0),
+        Op::Edit { edit: Edit::Link { at, .. }, .. } => (SHORT, at.name.len(), 0),
+        Op::Edit { edit: Edit::Rename { from, to, .. }, .. } => (SHORT, from.name.len(), to.name.len()),
+        Op::Edit { edit: Edit::Write { data, .. }, .. } => (
+            SHORT,
+            data.runs.len().checked_mul(16)?,
+            data.sums.len().checked_mul(4)?,
+        ),
         Op::Edit { edit: Edit::SetXattr { name, value, .. }, .. } => (
+            SHORT,
             name.len(),
             match value {
                 Some(value) => value.len(),
                 None => 0,
             },
         ),
-        _ => (0, 0),
+        _ => (SHORT, 0, 0),
     };
+    if s > u32::MAX as usize || t > u32::MAX as usize {
+        return None;
+    }
     proof {
         if let Op::Edit { edit: Edit::Write { data, .. }, .. } = op@ {
-            dec_runs_inverts_enc(data);
+            dec_runs_inverts_enc(data.runs);
+            dec_sums_inverts_enc(data.sums);
         }
         dec_inverts_enc(to_frame(op@), Seq::empty());
     }
-    FIXED.checked_add(s)?.checked_add(t)
+    head.checked_add(s)?.checked_add(t)
 }
 
 fn op_of(f: Frame<Vec<u8>>) -> (op: Option<StoredOp>)
@@ -442,22 +513,39 @@ fn op_of(f: Frame<Vec<u8>>) -> (op: Option<StoredOp>)
         }
         assert(f.s@.skip(0) =~= f.s@);
         let count = f.s.len() / 16;
-        let mut data: Vec<Extent> = Vec::new();
-        while data.len() < count
+        let mut runs: Vec<Extent> = Vec::new();
+        while runs.len() < count
             invariant
                 count == f.s@.len() / 16,
                 f.s@.len() % 16 == 0,
                 f.s@.skip(0) == f.s@,
-                data@.len() <= count,
+                runs@.len() <= count,
                 16 * count == f.s@.len() <= usize::MAX,
-                forall|k: int| 0 <= k < data@.len() ==> data@[k] == run_at(f.s@, k),
-            decreases count - data@.len(),
+                forall|k: int| 0 <= k < runs@.len() ==> runs@[k] == run_at(f.s@, k),
+            decreases count - runs@.len(),
         {
-            let at = 16 * data.len();
-            data.push(Extent { addr: get_u64(f.s.as_slice(), 0, at), len: get_u64(f.s.as_slice(), 0, at + 8) });
+            let at = 16 * runs.len();
+            runs.push(Extent { addr: get_u64(f.s.as_slice(), 0, at), len: get_u64(f.s.as_slice(), 0, at + 8) });
         }
-        assert(data@ =~= dec_runs(f.s@).unwrap());
-        Edit::Write { ino: f.a, off: f.b, data, time: f.meta.mtime }
+        assert(runs@ =~= dec_runs(f.s@).unwrap());
+        if f.t.len() % 4 != 0 {
+            return None;
+        }
+        let count = f.t.len() / 4;
+        let mut sums: Vec<u32> = Vec::new();
+        while sums.len() < count
+            invariant
+                count == f.t@.len() / 4,
+                f.t@.len() % 4 == 0,
+                sums@.len() <= count,
+                4 * count == f.t@.len() <= usize::MAX,
+                forall|k: int| 0 <= k < sums@.len() ==> sums@[k] == u32_at(f.t@, 4 * k),
+            decreases count - sums@.len(),
+        {
+            sums.push(get_u32(f.t.as_slice(), 4 * sums.len()));
+        }
+        assert(sums@ =~= dec_sums(f.t@).unwrap());
+        Edit::Write { ino: f.a, off: f.b, data: Placed { runs, sums }, time: f.meta.mtime }
     } else if tag == TRUNCATE {
         Edit::Truncate { ino: f.a, len: f.b, time: f.meta.mtime }
     } else if tag == SET_META {

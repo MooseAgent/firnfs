@@ -8,16 +8,42 @@ verus! {
 /// 2 MiB of file
 pub const CHUNK: usize = 512;
 
+/// where a block of a file is. `len` 0: a hole
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Block {
+    pub addr: u64,
+    /// bytes of the file in it
+    pub len: u32,
+    /// of the whole block, see `disk/sum.rs`
+    pub sum: u32,
+}
+
+const HOLE: Block = Block { addr: 0, len: 0, sum: 0 };
+
+impl Block {
+    pub open spec fn extent(self) -> Extent {
+        Extent { addr: self.addr, len: self.len as u64 }
+    }
+
+    /// holes are one, whatever their address
+    pub fn same(&self, other: &Block) -> (yes: bool)
+        ensures
+            yes ==> alike(self.extent(), other.extent()),
+    {
+        self.len == other.len && (self.len == 0 || (self.addr == other.addr && self.sum == other.sum))
+    }
+}
+
 /// chunks behind Arc: copy shares, change copies one
 pub struct Blocks {
-    chunks: Vec<Arc<Vec<Extent>>>,
+    chunks: Vec<Arc<Vec<Block>>>,
     len: usize,
 }
 
-spec fn at(chunks: Seq<Arc<Vec<Extent>>>, k: int) -> Extent {
+spec fn at(chunks: Seq<Arc<Vec<Block>>>, k: int) -> Extent {
     let (c, r) = (k / CHUNK as int, k % CHUNK as int);
     if c < chunks.len() && r < chunks[c]@.len() {
-        chunks[c]@[r]
+        chunks[c]@[r].extent()
     } else {
         Extent { addr: 0, len: 0 }
     }
@@ -74,33 +100,33 @@ impl Blocks {
         self.len
     }
 
-    pub fn get(&self, k: usize) -> (block: Extent)
+    pub fn get(&self, k: usize) -> (block: Block)
         requires
             k < self@.len(),
         ensures
-            block == self@[k as int],
+            block.extent() == self@[k as int],
     {
         let (c, r) = (k / CHUNK, k % CHUNK);
         if c < self.chunks.len() && r < self.chunks[c].len() {
             self.chunks[c][r]
         } else {
-            Extent { addr: 0, len: 0 }
+            HOLE
         }
     }
 
-    pub fn set(&mut self, k: usize, block: Extent)
+    pub fn set(&mut self, k: usize, block: Block)
         requires
             old(self).inv(),
             k < old(self)@.len(),
         ensures
             final(self).inv(),
-            final(self)@ == old(self)@.update(k as int, block),
+            final(self)@ == old(self)@.update(k as int, block.extent()),
     {
         let (c, r) = (k / CHUNK, k % CHUNK);
         let chunk = edit(&mut self.chunks[c]);
         chunk.set(r, block);
-        assert(self@ =~= old(self)@.update(k as int, block)) by {
-            assert forall|j: int| 0 <= j < self.len implies at(self.chunks@, j) == old(self)@.update(k as int, block)[j] by {
+        assert(self@ =~= old(self)@.update(k as int, block.extent())) by {
+            assert forall|j: int| 0 <= j < self.len implies at(self.chunks@, j) == old(self)@.update(k as int, block.extent())[j] by {
                 if j / CHUNK as int != c as int {
                     assert(self.chunks@[j / CHUNK as int] == old(self).chunks@[j / CHUNK as int]);
                 }
@@ -108,13 +134,13 @@ impl Blocks {
         }
     }
 
-    pub fn push(&mut self, block: Extent)
+    pub fn push(&mut self, block: Block)
         requires
             old(self).inv(),
             old(self)@.len() < usize::MAX,
         ensures
             final(self).inv(),
-            final(self)@ == old(self)@.push(block),
+            final(self)@ == old(self)@.push(block.extent()),
     {
         let c = self.len / CHUNK;
         if c == self.chunks.len() {
@@ -126,8 +152,8 @@ impl Blocks {
             chunk.push(block);
         }
         self.len += 1;
-        assert(self@ =~= old(self)@.push(block)) by {
-            assert forall|j: int| 0 <= j < self.len implies at(self.chunks@, j) == old(self)@.push(block)[j] by {
+        assert(self@ =~= old(self)@.push(block.extent())) by {
+            assert forall|j: int| 0 <= j < self.len implies at(self.chunks@, j) == old(self)@.push(block.extent())[j] by {
                 if j / CHUNK as int != c as int {
                     assert(self.chunks@[j / CHUNK as int] == old(self).chunks@[j / CHUNK as int]);
                 }
@@ -168,8 +194,7 @@ impl Blocks {
                 k += CHUNK;
                 continue ;
             }
-            let (mine, theirs) = (self.stored(k), other.stored(k));
-            if mine.len != theirs.len || (mine.len > 0 && mine.addr != theirs.addr) {
+            if !self.stored(k).same(&other.stored(k)) {
                 return false;
             }
             k += 1;
@@ -197,14 +222,14 @@ impl Blocks {
     }
 
     /// hole past end
-    pub fn stored(&self, k: usize) -> (block: Extent)
+    pub fn stored(&self, k: usize) -> (block: Block)
         ensures
-            block == stored(self@, k as int),
+            block.extent() == stored(self@, k as int),
     {
         if k < self.len {
             self.get(k)
         } else {
-            Extent { addr: 0, len: 0 }
+            HOLE
         }
     }
 
@@ -242,22 +267,20 @@ impl Blocks {
 
 } // verus!
 impl Blocks {
-    pub fn from(&self, first: usize) -> impl Iterator<Item = &Extent> {
+    pub fn from(&self, first: usize) -> impl Iterator<Item = &Block> {
         let chunks = self.chunks.get(first / CHUNK..).unwrap_or_default();
         (chunks.iter().flat_map(|chunk| chunk.iter())).skip(first % CHUNK)
     }
 
     /// shared chunks skipped. past end counts as hole
-    pub fn changed<'a>(&'a self, old: &'a Blocks) -> impl Iterator<Item = (usize, Extent)> + 'a {
-        const HOLE: Extent = Extent { addr: 0, len: 0 };
+    pub fn changed<'a>(&'a self, old: &'a Blocks) -> impl Iterator<Item = (usize, Block)> + 'a {
         let chunk = |blocks: &'a Blocks, c: usize| blocks.chunks.get(c);
-        let block = |chunk: Option<&Arc<Vec<Extent>>>, r: usize| {
+        let block = |chunk: Option<&Arc<Vec<Block>>>, r: usize| {
             chunk
                 .and_then(|chunk| chunk.get(r))
                 .copied()
                 .unwrap_or(HOLE)
         };
-        let same = |a: Extent, b: Extent| a.len == b.len && (a.len == 0 || a.addr == b.addr);
         (0..self.chunks.len().max(old.chunks.len()))
             .map(move |c| (c, chunk(self, c), chunk(old, c)))
             .filter(|(_, new, old)| match (new, old) {
@@ -267,7 +290,7 @@ impl Blocks {
             .flat_map(move |(c, new, old)| {
                 (0..CHUNK).map(move |r| (c * CHUNK + r, block(new, r), block(old, r)))
             })
-            .filter(move |(_, new, old)| !same(*new, *old))
+            .filter(|(_, new, old)| !new.same(old))
             .map(|(k, new, _)| (k, new))
     }
 }

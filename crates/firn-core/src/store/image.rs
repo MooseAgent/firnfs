@@ -5,7 +5,7 @@ use super::marks::Marks;
 use crate::disk::below;
 #[cfg(verus_keep_ghost)]
 use crate::disk::{drawn_from, fits, gathered};
-use crate::disk::{Extent, Piece};
+use crate::disk::{Extent, Found};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
     apply, file_at, init, lends, lookup, open_at, read, replay, tree_of, Link, Space, SpecOp,
@@ -279,16 +279,16 @@ impl Image {
         len: usize,
         Ghost(ops): Ghost<Seq<SpecStoredOp>>,
         Ghost(body): Ghost<Seq<u8>>,
-    ) -> (pieces: Result<Vec<Piece>, Error>)
+    ) -> (found: Result<Found, Error>)
         requires
             self.inv(ops, body),
         ensures
-            match (pieces, tree_of(self.space(body), vol)) {
-                (Ok(pieces), Ok(tree)) => {
-                    &&& read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(gathered(pieces@, body))
-                    &&& fits(pieces@, body.len())
-                    &&& gathered(pieces@, body).len() <= len
-                    &&& drawn_from(pieces@, self.allowed())
+            match (found, tree_of(self.space(body), vol)) {
+                (Ok(found), Ok(tree)) => {
+                    &&& read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(gathered(found.pieces@, body))
+                    &&& fits(found.pieces@, body.len())
+                    &&& gathered(found.pieces@, body).len() <= len
+                    &&& drawn_from(found.pieces@, self.allowed())
                 },
                 (Err(e), Ok(tree)) => read(tree, ino, off as nat, len as nat) == Err::<Seq<u8>, Error>(e),
                 (Err(e), Err(gone)) => e == gone,
@@ -409,7 +409,7 @@ fn runs_of(op: &StoredOp) -> (named: &[Extent])
         named@ == runs(op@),
 {
     match op {
-        crate::model::Op::Edit { edit: crate::model::Edit::Write { data, .. }, .. } => data.as_slice(),
+        crate::model::Op::Edit { edit: crate::model::Edit::Write { data, .. }, .. } => data.runs.as_slice(),
         _ => {
             let none: &[Extent] = &[];
             assert(none@ =~= Seq::<Extent>::empty());

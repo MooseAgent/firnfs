@@ -1,12 +1,14 @@
 //! store behind one lock, plus inode, volume and kernel bookkeeping
 
 use crate::handles::{Handles, Key};
+use crate::log::say;
 use firn_core::disk::{FileDisk, Reader};
-use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, ROOT};
-use firn_core::store::{Store, StoreError};
+use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, BLOCK, ROOT};
+use firn_core::store::{Store, StoreError, REMOVAL_KEEPS};
 use firn_core::stored::{StoredEdit, StoredOp};
 use firn_core::tree::{Body, File, Node, Volume};
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::{
     Arc, LockResult, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
     TryLockResult,
@@ -14,9 +16,10 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Durability {
     /// fsync waits for the device
+    #[default]
     Strict,
     /// fsync returns at once: crash loses one commit interval
     Relaxed,
@@ -46,6 +49,10 @@ pub struct State {
     dropped: BTreeSet<Vol>,
     /// log size when a checkpoint last found no room
     stuck: u64,
+    /// blocks no file names any more: a checkpoint frees them
+    released: u64,
+    /// nodes of volumes dropped since: it leaves their records out
+    unlogged: u64,
     /// checkpoints, and nanoseconds every request waited for them
     paused: [u64; 2],
     epoch: Arc<Epoch>,
@@ -117,6 +124,8 @@ impl Engine {
             next_vol,
             dropped: BTreeSet::new(),
             stuck: 0,
+            released: 0,
+            unlogged: 0,
             paused: [0; 2],
             epoch: epoch.clone(),
         };
@@ -259,7 +268,9 @@ impl Engine {
                 return;
             };
             if let Err(e) = engine.commit() {
-                eprintln!("firnfs: background commit stopped: {e:?}");
+                say(&format!(
+                    "no more commits, every change from here on fails: {e}"
+                ));
                 return;
             }
         });
@@ -283,18 +294,61 @@ impl State {
         self.volume(vol)?.fs.nodes().get(ino)
     }
 
-    /// full may be garbage: checkpoint, retry. failed attempt changed nothing
+    /// full may be garbage: checkpoint, retry. failed attempt changed
+    /// nothing. every request waits: only if it gives something back
     fn retrying<T>(
         &mut self,
         mut attempt: impl FnMut(&mut Self) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         match attempt(self) {
-            Err(StoreError::NoSpace) => {
-                self.checkpoint()?;
-                attempt(self)
-            }
-            done => done,
+            Err(StoreError::NoSpace) if self.released > 0 => {}
+            Err(StoreError::LogFull) if self.grown() > self.store.log_room() / REMOVAL_KEEPS => {}
+            done => return done,
         }
+        self.checkpoint()?;
+        attempt(self)
+    }
+
+    /// log bytes since it was last compact, and what a dropped volume's
+    /// nodes take in it at least
+    fn grown(&self) -> u64 {
+        let used = self.store.log_room() - self.store.log_free();
+        used.saturating_sub(self.store.compacted().max(self.stuck)) + 64 * self.unlogged
+    }
+
+    /// blocks a change to these of the file's lets go. a parent's stay
+    fn letting_go(&self, vol: Vol, ino: Ino, blocks: Range<u64>) -> u64 {
+        let file = |vol| match self.node(vol, ino).map(|node| &node.body) {
+            Some(Body::File(file)) if file.len() > blocks.start * BLOCK => Some(file),
+            _ => None,
+        };
+        let Some(own) = file(vol) else {
+            return 0;
+        };
+        let first = blocks.start as usize;
+        let own = (own.extents(first)).take((blocks.end - blocks.start) as usize);
+        let below = self.volume(vol).and_then(|volume| file(volume.parent));
+        match below {
+            None => own.filter(|block| block.len > 0).count() as u64,
+            Some(below) => {
+                let below = below.extents(first).map(|block| block.addr);
+                (own.zip(below.map(Some).chain(std::iter::repeat(None))))
+                    .filter(|(own, below)| own.len > 0 && *below != Some(own.addr))
+                    .count() as u64
+            }
+        }
+    }
+
+    /// blocks a write can still get, by a checkpoint or without
+    pub fn spare_blocks(&self) -> u64 {
+        self.store.free_blocks() + self.released
+    }
+
+    /// of them, what only a write over a volume's own data may take:
+    /// that never fails for space, and a checkpoint for space frees as
+    /// many blocks as this
+    pub fn kept_blocks(&self) -> u64 {
+        (self.store.data_blocks() / 256).min(1 << 16)
     }
 
     fn mutate(&mut self, op: StoredOp) -> Result<(), StoreError> {
@@ -302,7 +356,13 @@ impl State {
     }
 
     pub fn edit(&mut self, vol: Vol, edit: StoredEdit) -> Result<(), StoreError> {
-        self.mutate(Op::Edit { vol, edit })
+        let freed = match edit {
+            Edit::Reap { ino } => self.letting_go(vol, ino, 0..u64::MAX),
+            _ => 0,
+        };
+        self.mutate(Op::Edit { vol, edit })?;
+        self.released += freed;
+        Ok(())
     }
 
     pub fn read(&self, vol: Vol, ino: Ino, off: u64, len: usize) -> Result<Vec<u8>, StoreError> {
@@ -321,7 +381,16 @@ impl State {
         if data.is_empty() {
             return Ok(());
         }
-        self.retrying(|state| state.store.pwrite(vol, ino, off, data, time, fsetid))
+        let end = off.saturating_add(data.len() as u64);
+        let blocks = off / BLOCK..end.div_ceil(BLOCK);
+        let taken = blocks.end - blocks.start;
+        let freed = self.letting_go(vol, ino, blocks);
+        if freed < taken && self.spare_blocks() < taken + self.kept_blocks() {
+            return Err(StoreError::NoSpace);
+        }
+        self.retrying(|state| state.store.pwrite(vol, ino, off, data, time, fsetid))?;
+        self.released += freed;
+        Ok(())
     }
 
     pub fn truncate(
@@ -332,7 +401,10 @@ impl State {
         time: u64,
         fsetid: bool,
     ) -> Result<(), StoreError> {
-        self.retrying(|state| state.store.truncate(vol, ino, len, time, fsetid))
+        let freed = self.letting_go(vol, ino, len.div_ceil(BLOCK)..u64::MAX);
+        self.retrying(|state| state.store.truncate(vol, ino, len, time, fsetid))?;
+        self.released += freed;
+        Ok(())
     }
 
     pub fn fork(&mut self, from: Vol, wanted: Option<Vol>) -> Result<Vol, StoreError> {
@@ -352,17 +424,29 @@ impl State {
     }
 
     pub fn discard(&mut self, vol: Vol) -> Result<(), StoreError> {
+        let (_, blocks) = self.usage(vol).unwrap_or_default();
+        let nodes = self.changes(vol).count() as u64;
         self.mutate(Op::Drop { vol })?;
+        self.released += blocks;
+        self.unlogged += nodes;
         self.dropped.insert(vol);
         Ok(())
     }
 
+    /// nodes that differ from the parent's. None: not there
+    fn changes(&self, vol: Vol) -> impl Iterator<Item = (Ino, Option<&Node>, Option<&Node>)> + '_ {
+        let pair = self
+            .volume(vol)
+            .and_then(|volume| Some((self.volume(volume.parent)?, volume)));
+        pair.into_iter()
+            .flat_map(|(parent, volume)| parent.fs.nodes().diff(volume.fs.nodes()))
+    }
+
     /// changed since fork: nodes, blocks. time in the difference
     pub fn usage(&self, vol: Vol) -> Option<(u64, u64)> {
-        let volume = self.volume(vol)?;
-        let parent = self.volume(volume.parent)?;
+        self.volume(vol)?;
         let (mut nodes, mut blocks) = (0, 0);
-        for (_, was, now) in parent.fs.nodes().diff(volume.fs.nodes()) {
+        for (_, was, now) in self.changes(vol) {
             let Some(now) = now else { continue };
             nodes += 1;
             if let Body::File(file) = &now.body {
@@ -397,10 +481,10 @@ impl State {
             self.store.checkpoint()
         };
         match done {
-            Ok(()) => {}
-            Err(e @ (StoreError::NoSpace | StoreError::BadPlan)) => {
+            Ok(()) => (self.released, self.unlogged) = (0, 0),
+            Err(e @ (StoreError::LogFull | StoreError::BadPlan)) => {
                 if e == StoreError::BadPlan {
-                    eprintln!("firnfs: checkpoint planner bug: log not compacted, data is safe");
+                    say("the log could not be compacted, a bug in the checkpoint planner: no data is lost, but writes fail once the log is full");
                 }
                 self.stuck = self.store.committed();
             }
@@ -429,13 +513,7 @@ impl State {
 
     /// sealed parent has no orphans: all are among changed nodes
     fn reap_orphans(&mut self, vol: Vol) -> Result<(), StoreError> {
-        let Some(volume) = self.volume(vol) else {
-            return Ok(());
-        };
-        let Some(parent) = self.volume(volume.parent) else {
-            return Ok(());
-        };
-        let orphans: Vec<Ino> = (parent.fs.nodes().diff(volume.fs.nodes()).into_iter())
+        let orphans: Vec<Ino> = (self.changes(vol))
             .filter(|(ino, _, node)| *ino != ROOT && node.is_some_and(|node| node.links.is_empty()))
             .map(|(ino, _, _)| ino)
             .collect();

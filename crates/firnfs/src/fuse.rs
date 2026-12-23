@@ -100,6 +100,12 @@ fn stamps_only(set: &SetattrIn) -> bool {
     set.valid & !FATTR_FH == FATTR_MTIME | FATTR_CTIME
 }
 
+/// for a change of a file's bytes. kernel stamps it, and sends the stamp
+/// if it is another: one of ours would be news to it
+fn kept_time(state: &State, vol: Vol, ino: Ino) -> u64 {
+    state.node(vol, ino).map_or(0, |node| node.meta.mtime)
+}
+
 /// an empty file, and no block to give it
 fn starved(state: &State, key: Key) -> bool {
     let Key::Node { vol, ino } = key else {
@@ -649,11 +655,12 @@ impl Mount {
                 0 => end,
                 _ => end.min(len),
             };
+            let time = kept_time(state, vol, ino);
             if zeroed {
-                state.punch(vol, ino, (range.offset, end), now(), false)?;
+                state.punch(vol, ino, (range.offset, end), time, false)?;
             }
             if kept && range.offset < last {
-                state.keep(vol, ino, (range.offset, last), now(), false)?;
+                state.keep(vol, ino, (range.offset, last), time, false)?;
             }
             Ok(())
         });
@@ -1008,11 +1015,7 @@ impl Serve for Mount {
                 };
                 let fsetid = args.io_flags & WRITE_KILL_SUIDGID == 0;
                 let written = self.engine.with_space(|state| {
-                    // from the page cache: kernel stamped, sends the stamp itself
-                    let time = match args.io_flags & WRITE_CACHE {
-                        0 => now(),
-                        _ => state.node(vol, ino).map_or(0, |node| node.meta.mtime),
-                    };
+                    let time = kept_time(state, vol, ino);
                     state.write(vol, ino, args.offset, data, time, fsetid)
                 });
                 if let Err(e) = written {

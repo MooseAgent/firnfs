@@ -879,6 +879,45 @@ fn served(bench: &Bench, kind: &str) -> u64 {
     })
 }
 
+/// the kernel keeps a file's times. what it shows has to be what is stored
+#[test]
+fn times_of_direct_writes_stay_after_a_remount() {
+    let Some(mut bench) = Bench::new("direct-times") else {
+        return;
+    };
+    bench.mount();
+    #[repr(align(4096))]
+    struct Page([u8; 4096]);
+    let path = |i: usize| bench_file(&bench, i);
+    for i in 0..4000 {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path(i))
+            .unwrap();
+        file.write_all_at(&Page([1; 4096]).0, 0).unwrap();
+        file.write_all_at(&Page([2; 4096]).0, 0).unwrap();
+    }
+    let times = |bench: &Bench| -> Vec<(i64, i64, i64)> {
+        (0..4000)
+            .map(|i| fs::metadata(bench_file(bench, i)).unwrap())
+            .map(|meta| (meta.mtime(), meta.mtime_nsec(), meta.ctime_nsec()))
+            .collect()
+    };
+    let shown = times(&bench);
+    bench.unmount();
+    bench.mount();
+    let stored = times(&bench);
+    let moved = shown.iter().zip(&stored).filter(|(a, b)| a != b).count();
+    assert_eq!(moved, 0);
+}
+
+fn bench_file(bench: &Bench, i: usize) -> PathBuf {
+    bench.mnt().join(format!("f{i}"))
+}
+
 #[test]
 fn fallocate_moves_the_end_of_a_file() {
     let Some(mut bench) = Bench::new("fallocate") else {

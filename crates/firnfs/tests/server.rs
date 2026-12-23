@@ -51,6 +51,27 @@ fn sigterm_unmounts_and_keeps_what_was_written() {
     );
 }
 
+/// their reader is gone, or the disk with the log is full
+#[test]
+fn messages_that_cannot_go_out_do_not_stop_it() {
+    let Some(mut bench) = Bench::new("unheard") else {
+        return;
+    };
+    bench.said = Some("/dev/full".into());
+    bench.mount();
+    fs::write(bench.mnt().join("f"), "there").unwrap();
+    let mut open = File::open(bench.mnt().join("f")).unwrap();
+    let mut server = bench.server.take().unwrap();
+    // SAFETY: plain call on our own child. it says that it was asked to stop
+    unsafe { libc::kill(server.id() as i32, libc::SIGTERM) };
+    eventually("still mounted", || !mounted(&bench.top()));
+    let mut there = String::new();
+    open.read_to_string(&mut there).unwrap();
+    assert_eq!(there, "there");
+    drop(open);
+    assert!(server.wait().unwrap().success());
+}
+
 /// as mount(8) calls it for a line in fstab
 #[test]
 fn one_volume_mounts_as_a_filesystem_of_its_own() {

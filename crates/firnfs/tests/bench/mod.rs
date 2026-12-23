@@ -35,6 +35,8 @@ pub struct Bench {
     pub image: PathBuf,
     pub server: Option<Child>,
     pub options: &'static [&'static str],
+    /// where the server's messages go, if not to a file beside the image
+    pub said: Option<PathBuf>,
 }
 
 impl Bench {
@@ -61,6 +63,7 @@ impl Bench {
             root,
             server: None,
             options: &[],
+            said: None,
         })
     }
 
@@ -108,7 +111,7 @@ impl Bench {
         let said = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.root.join("said"))
+            .open(self.said.as_deref().unwrap_or(&self.root.join("said")))
             .unwrap();
         let mut server = Command::new(env!("CARGO_BIN_EXE_firnfs"));
         server

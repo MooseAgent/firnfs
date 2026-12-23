@@ -123,13 +123,41 @@ fn refill(edits: &mut Vec<StoredEdit>, ino: Ino, file: &File, first: usize, size
         let len = file.len();
         edits.push(Edit::Truncate { ino, len, time });
     }
+    let kept = (first..)
+        .zip(file.blocks(first))
+        .filter(|(_, block)| block.is_kept());
+    edits.extend(reserves(ino, file, kept.map(|(k, _)| k), time));
+}
+
+/// one per run of blocks. ends with the file at the latest
+fn reserves(
+    ino: Ino,
+    file: &File,
+    blocks: impl Iterator<Item = usize>,
+    time: u64,
+) -> Vec<StoredEdit> {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for k in blocks {
+        let (start, end) = (k as u64 * BLOCK, (k as u64 + 1) * BLOCK);
+        match runs.last_mut() {
+            Some((_, last)) if *last == start => *last = end,
+            _ => runs.push((start, end)),
+        }
+    }
+    let edit = |(off, end): (u64, u64)| Edit::Reserve {
+        ino,
+        off,
+        len: end.min(file.len()) - off,
+        time,
+    };
+    runs.into_iter().map(edit).collect()
 }
 
 /// overwrite and punch changed blocks. else cut and refill from there
 fn repoint(edits: &mut Vec<StoredEdit>, ino: Ino, old: &File, new: &File) {
     let whole = (old.len() / BLOCK) as usize;
     let mut cut = (new.len() < old.len()).then_some((new.len() / BLOCK) as usize);
-    let (mut over, mut holes) = (Vec::new(), Vec::<(u64, u64)>::new());
+    let (mut over, mut holes, mut kept) = (Vec::new(), Vec::<(u64, u64)>::new(), Vec::new());
     for (k, block) in new.changed(old, 0) {
         if cut.is_some_and(|cut| k >= cut) {
             break;
@@ -140,6 +168,9 @@ fn repoint(edits: &mut Vec<StoredEdit>, ino: Ino, old: &File, new: &File) {
         }
         let (start, end) = (k as u64 * BLOCK, (k as u64 + 1) * BLOCK);
         let hole = start + block.len as u64;
+        if block.is_kept() {
+            kept.push(k);
+        }
         if block.len > 0 {
             let len = block.of;
             over.push((k, Block { len, ..block }));
@@ -157,6 +188,7 @@ fn repoint(edits: &mut Vec<StoredEdit>, ino: Ino, old: &File, new: &File) {
         len: end - off,
         time: 0,
     }));
+    edits.extend(reserves(ino, new, kept.into_iter(), 0));
     let Some(cut) = cut else {
         if new.len() != old.len() {
             let len = new.len();

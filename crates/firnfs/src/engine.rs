@@ -65,6 +65,8 @@ pub struct State {
     stuck: u64,
     /// blocks no file names any more: a checkpoint frees them
     released: u64,
+    /// blocks `fallocate` was promised and no write has taken yet
+    promised: u64,
     /// nodes of volumes dropped since: it leaves their records out
     unlogged: u64,
     /// removed, and the kernel has not let go of them yet
@@ -189,6 +191,7 @@ impl Engine {
             dropped: BTreeSet::new(),
             stuck: 0,
             released: 0,
+            promised: 0,
             unlogged: 0,
             lingering: 0,
             paused: [0; 2],
@@ -200,6 +203,7 @@ impl Engine {
             .collect();
         for vol in open {
             state.reap_orphans(vol)?;
+            state.promised += state.own_blocks(vol).1;
         }
         // log replays as found: checkpoint only when due
         if state.due() {
@@ -373,32 +377,62 @@ impl State {
         used.saturating_sub(self.store.compacted().max(self.stuck)) + 64 * self.unlogged
     }
 
-    /// blocks a change to these of the file's lets go. a parent's stay
-    fn letting_go(&self, vol: Vol, ino: Ino, blocks: Range<u64>) -> u64 {
+    /// what a change to these of the file's blocks lets go: written
+    /// ones and kept ones. a parent's stay
+    fn letting_go(&self, vol: Vol, ino: Ino, blocks: Range<u64>) -> (u64, u64) {
         let file = |vol| match self.node(vol, ino).map(|node| &node.body) {
             Some(Body::File(file)) if file.len() > blocks.start * BLOCK => Some(file),
             _ => None,
         };
         let Some(own) = file(vol) else {
-            return 0;
+            return (0, 0);
         };
         let first = blocks.start as usize;
         let own = (own.blocks(first)).take((blocks.end - blocks.start) as usize);
         let below = self.volume(vol).and_then(|volume| file(volume.parent));
-        match below {
-            None => own.filter(|block| block.len > 0).count() as u64,
-            Some(below) => {
-                let below = below.blocks(first).map(|block| block.addr);
-                (own.zip(below.map(Some).chain(std::iter::repeat(None))))
-                    .filter(|(own, below)| own.len > 0 && *below != Some(own.addr))
-                    .count() as u64
+        let below = below.into_iter().flat_map(|below| below.blocks(first));
+        let mut gone = (0, 0);
+        for (own, below) in own.zip(below.map(Some).chain(std::iter::repeat(None))) {
+            if own.is_hole() || below.is_some_and(|below| own.same(below)) {
+                continue;
+            }
+            match own.is_kept() {
+                true => gone.1 += 1,
+                // cut in the fork, or not
+                false => gone.0 += below.is_none_or(|below| below.addr != own.addr) as u64,
             }
         }
+        gone
+    }
+
+    fn gone(&mut self, (written, kept): (u64, u64)) {
+        self.released += written;
+        self.promised = self.promised.saturating_sub(kept);
+    }
+
+    /// blocks of the volume's own: written and kept
+    fn own_blocks(&self, vol: Vol) -> (u64, u64) {
+        let empty = File::new();
+        let (mut written, mut kept) = (0, 0);
+        for (_, was, now) in self.changes(vol) {
+            let Some(Body::File(file)) = now.map(|now| &now.body) else {
+                continue;
+            };
+            let was = match was.map(|was| &was.body) {
+                Some(Body::File(was)) => was,
+                _ => &empty,
+            };
+            for (_, block) in file.changed(was, 0) {
+                written += (block.len > 0) as u64;
+                kept += block.is_kept() as u64;
+            }
+        }
+        (written, kept)
     }
 
     /// blocks a write can still get, by a checkpoint or without
     pub fn spare_blocks(&self) -> u64 {
-        self.store.free_blocks() + self.released
+        (self.store.free_blocks() + self.released).saturating_sub(self.promised)
     }
 
     /// of them, what only a write over a volume's own data may take:
@@ -424,10 +458,10 @@ impl State {
     pub fn edit(&mut self, vol: Vol, edit: StoredEdit) -> Result<(), StoreError> {
         let freed = match edit {
             Edit::Reap { ino } => self.letting_go(vol, ino, 0..u64::MAX),
-            _ => 0,
+            _ => (0, 0),
         };
         self.mutate(Op::Edit { vol, edit })?;
-        self.released += freed;
+        self.gone(freed);
         Ok(())
     }
 
@@ -451,12 +485,12 @@ impl State {
         let blocks = off / BLOCK..end.div_ceil(BLOCK);
         let taken = blocks.end - blocks.start;
         let freed = self.letting_go(vol, ino, blocks);
-        if freed < taken && self.spare_blocks() < taken + self.kept_blocks() {
+        if freed.0 + freed.1 < taken && self.spare_blocks() < taken + self.kept_blocks() {
             return Err(StoreError::NoSpace);
         }
         self.retrying(|state| state.store.pwrite(vol, ino, off, data, time, fsetid))
             .map_err(|e| told(vol, ino, e))?;
-        self.released += freed;
+        self.gone(freed);
         Ok(())
     }
 
@@ -470,7 +504,7 @@ impl State {
     ) -> Result<(), StoreError> {
         let freed = self.letting_go(vol, ino, len.div_ceil(BLOCK)..u64::MAX);
         self.retrying(|state| state.store.truncate(vol, ino, len, time, fsetid))?;
-        self.released += freed;
+        self.gone(freed);
         Ok(())
     }
 
@@ -500,7 +534,35 @@ impl State {
         }
         let freed = self.letting_go(vol, ino, from.div_ceil(BLOCK)..edge.div_ceil(BLOCK));
         self.retrying(|state| (state.store).punch(vol, ino, from, edge - from, time, fsetid))?;
-        self.released += freed;
+        self.gone(freed);
+        Ok(())
+    }
+
+    /// room for the holes in a range, up to `to` or the end. a write
+    /// there does not fail for space, in this volume
+    pub fn keep(
+        &mut self,
+        vol: Vol,
+        ino: Ino,
+        (from, to): (u64, u64),
+        time: u64,
+        fsetid: bool,
+    ) -> Result<(), StoreError> {
+        let Some(Body::File(file)) = self.node(vol, ino).map(|node| &node.body) else {
+            return Err(StoreError::Fs(Error::NotFound));
+        };
+        let blocks = from / BLOCK..to.div_ceil(BLOCK);
+        let taken = blocks.end - blocks.start;
+        let held = (file.blocks(blocks.start as usize).take(taken as usize))
+            .filter(|block| !block.is_hole())
+            .count() as u64;
+        if taken > held && self.spare_blocks() < taken - held + self.kept_blocks() {
+            return Err(StoreError::NoSpace);
+        }
+        // one that is as in the parent is not the volume's own
+        let before = self.letting_go(vol, ino, blocks.clone()).1;
+        self.retrying(|state| (state.store).reserve(vol, ino, from, to - from, time, fsetid))?;
+        self.promised += self.letting_go(vol, ino, blocks).1 - before;
         Ok(())
     }
 
@@ -517,14 +579,22 @@ impl State {
     /// orphans go first: sealed volume could never drop them
     pub fn seal(&mut self, vol: Vol) -> Result<(), StoreError> {
         self.reap_orphans(vol)?;
-        self.mutate(Op::Seal { vol })
+        // nobody writes there again
+        let kept = match self.promised {
+            0 => 0,
+            _ => self.own_blocks(vol).1,
+        };
+        self.mutate(Op::Seal { vol })?;
+        self.gone((0, kept));
+        Ok(())
     }
 
     pub fn discard(&mut self, vol: Vol) -> Result<(), StoreError> {
-        let (_, blocks) = self.usage(vol).unwrap_or_default();
+        let (written, kept) = self.own_blocks(vol);
+        let open = self.volume(vol).is_some_and(|volume| !volume.sealed);
         let nodes = self.changes(vol).count() as u64;
         self.mutate(Op::Drop { vol })?;
-        self.released += blocks;
+        self.gone((written, if open { kept } else { 0 }));
         self.unlogged += nodes;
         self.dropped.insert(vol);
         Ok(())
@@ -542,18 +612,8 @@ impl State {
     /// changed since fork: nodes, blocks. time in the difference
     pub fn usage(&self, vol: Vol) -> Option<(u64, u64)> {
         self.volume(vol)?;
-        let (mut nodes, mut blocks) = (0, 0);
-        for (_, was, now) in self.changes(vol) {
-            let Some(now) = now else { continue };
-            nodes += 1;
-            if let Body::File(file) = &now.body {
-                blocks += match was.map(|was| &was.body) {
-                    Some(Body::File(was)) => file.changed(was, 0).count(),
-                    _ => file.changed(&File::new(), 0).count(),
-                } as u64;
-            }
-        }
-        Some((nodes, blocks))
+        let nodes = self.changes(vol).filter(|(_, _, now)| now.is_some());
+        Some((nodes.count() as u64, self.own_blocks(vol).0))
     }
 
     /// log doubled since it was last compact, and then some, or is half

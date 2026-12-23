@@ -629,6 +629,31 @@ impl Fs {
         Ok(())
     }
 
+    fn reserve(&mut self, by: Vol, ino: Ino, off: u64, len: u64, time: u64, Ghost(body): Ghost<Seq<u8>>) -> (done:
+        Result<(), Error>)
+        requires
+            old(self).inv(body),
+        ensures
+            final(self).sound(),
+            Self::keeps(old(self), final(self)),
+            refines(
+                old(self).tree(body),
+                final(self).tree(body),
+                done,
+                model::reserve(old(self).tree(body), by, ino, off, len, time),
+            ),
+    {
+        self.size_of(ino, Ghost(body))?;
+        if off > FILE_MAX || len > FILE_MAX - off {
+            return Err(Error::TooBig);
+        }
+        let mut node = self.take(ino, Ghost(body));
+        node.reserve(off, len, time, by, Ghost(body));
+        self.put(ino, node, Ghost(body));
+        assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
+        Ok(())
+    }
+
     fn set_meta(&mut self, by: Vol, ino: Ino, meta: Meta, Ghost(body): Ghost<Seq<u8>>) -> (done: Result<(), Error>)
         requires
             old(self).inv(body),
@@ -873,6 +898,7 @@ impl Fs {
             Edit::Write { ino, off, data, time } => self.write(by, *ino, *off, data, *time, Ghost(body)),
             Edit::Truncate { ino, len, time } => self.truncate(by, *ino, *len, *time, Ghost(body)),
             Edit::Punch { ino, off, len, time } => self.punch(by, *ino, *off, *len, *time, Ghost(body)),
+            Edit::Reserve { ino, off, len, time } => self.reserve(by, *ino, *off, *len, *time, Ghost(body)),
             Edit::SetMeta { ino, meta } => self.set_meta(by, *ino, *meta, Ghost(body)),
             Edit::SetXattr { ino, name, value, time } => self.set_xattr(by, *ino, name, value, *time, Ghost(body)),
             Edit::Reap { ino } => self.reap(*ino, Ghost(body)),

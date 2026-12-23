@@ -625,30 +625,39 @@ impl Mount {
         self.attr_out(&state, key)
     }
 
-    /// reserves nothing. wire has no caller flag: plain caller. kernel
-    /// has sent the pages in the range first
+    /// wire has no caller flag: plain caller. kernel has sent the pages
+    /// of a range to be zeroed first
     fn fallocate(&self, header: &InHeader, range: &FallocateIn) -> Result<(), Errno> {
         let end = (range.offset.checked_add(range.length)).ok_or(libc::EFBIG)?;
         let key = self.key(header.nodeid)?;
-        let mut state = self.engine.lock();
-        self.changeable(&state, header, key)?;
+        self.changeable(&self.engine.view(), header, key)?;
         let (vol, ino) = within(key)?;
-        let Body::File(file) = &state.node(vol, ino).ok_or(libc::ENOENT)?.body else {
-            return Err(libc::EISDIR);
-        };
         let mode = range.mode as i32;
-        let grows = mode & libc::FALLOC_FL_KEEP_SIZE == 0 && end > file.len();
-        match mode & !libc::FALLOC_FL_KEEP_SIZE {
-            0 => {}
-            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_ZERO_RANGE => {
-                (state.punch(vol, ino, (range.offset, end), now(), false)).map_err(errno)?;
-            }
+        let (zeroed, kept) = match mode & !libc::FALLOC_FL_KEEP_SIZE {
+            0 => (false, true),
+            libc::FALLOC_FL_PUNCH_HOLE => (true, false),
+            libc::FALLOC_FL_ZERO_RANGE => (true, true),
             _ => return Err(libc::EOPNOTSUPP),
-        }
-        if grows {
-            (state.truncate(vol, ino, end, now(), false)).map_err(errno)?;
-        }
-        Ok(())
+        };
+        let done = self.engine.with_space(|state| {
+            let len = match state.node(vol, ino).map(|node| &node.body) {
+                Some(Body::File(file)) => file.len(),
+                _ => return Err(StoreError::Fs(Error::IsDir)),
+            };
+            // nothing is kept past the end
+            let last = match mode & libc::FALLOC_FL_KEEP_SIZE {
+                0 => end,
+                _ => end.min(len),
+            };
+            if zeroed {
+                state.punch(vol, ino, (range.offset, end), now(), false)?;
+            }
+            if kept && range.offset < last {
+                state.keep(vol, ino, (range.offset, last), now(), false)?;
+            }
+            Ok(())
+        });
+        done.map_err(errno)
     }
 
     /// None: top directory

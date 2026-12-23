@@ -8,7 +8,7 @@ verus! {
 /// 2 MiB of file
 pub const CHUNK: usize = 512;
 
-/// where a block of a file is. `len` 0: a hole
+/// where a block of a file is. `len` 0: a hole, or space kept for one
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Block {
     pub addr: u64,
@@ -22,6 +22,9 @@ pub struct Block {
 
 pub const HOLE: Block = Block { addr: 0, crc: 0, of: 0, len: 0 };
 
+/// a hole that a write will find room for
+pub const KEPT: Block = Block { addr: 0, crc: 0, of: 1, len: 0 };
+
 impl Block {
     pub open spec fn extent(self) -> Extent {
         Extent { addr: self.addr, len: self.len as u64 }
@@ -29,11 +32,22 @@ impl Block {
 
     /// 1, or 0 for a hole
     fn held(&self) -> u32 {
-        if self.len == 0 {
+        if self.of == 0 {
             0
         } else {
             1
         }
+    }
+
+    pub fn is_hole(&self) -> (yes: bool)
+        ensures
+            yes ==> self.len == 0,
+    {
+        self.len == 0 && self.of == 0
+    }
+
+    pub fn is_kept(&self) -> bool {
+        self.len == 0 && self.of > 0
     }
 
     pub fn sum(&self) -> Sum {
@@ -45,7 +59,7 @@ impl Block {
         ensures
             yes ==> alike(self.extent(), other.extent()),
     {
-        self.len == other.len && (self.len == 0 || (self.addr == other.addr && self.of == other.of && self.crc == other.crc))
+        self.len == other.len && self.of == other.of && (self.len == 0 || (self.addr == other.addr && self.crc == other.crc))
     }
 }
 

@@ -888,34 +888,36 @@ fn fallocate_moves_the_end_of_a_file() {
     let path = bench.mnt().join("f");
     fs::write(&path, "abc").unwrap();
     let file = OpenOptions::new().write(true).open(&path).unwrap();
-    let fallocate = |mode, offset, len| {
-        // SAFETY: open descriptor
-        match unsafe { libc::fallocate(file.as_raw_fd(), mode, offset, len) } {
-            0 => Ok(()),
-            _ => Err(io::Error::last_os_error().raw_os_error().unwrap()),
-        }
+    let shape = || {
+        let meta = fs::metadata(&path).unwrap();
+        (meta.len(), meta.blocks() / 8)
     };
-    let len = || fs::metadata(&path).unwrap().len();
 
-    assert_eq!(fallocate(libc::FALLOC_FL_KEEP_SIZE, 0, 1 << 20), Ok(()));
-    assert_eq!(len(), 3);
+    allocate(&file, libc::FALLOC_FL_KEEP_SIZE, 0, 1 << 20).unwrap();
+    assert_eq!(shape(), (3, 1));
     // libc's way. refused, it writes a byte per block
     let writes = served(&bench, "write");
     // SAFETY: open descriptor
-    assert_eq!(
-        unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, 1 << 20) },
-        0
-    );
+    let done = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, 1 << 20) };
+    assert_eq!(done, 0);
     assert_eq!(served(&bench, "write"), writes);
-    assert_eq!(len(), 1 << 20);
+    assert_eq!(shape(), (1 << 20, 256));
     let mut expected = vec![0u8; 1 << 20];
     expected[..3].copy_from_slice(b"abc");
     assert_eq!(fs::read(&path).unwrap(), expected);
-    assert_eq!(fallocate(0, 4096, 4096), Ok(()));
-    assert_eq!(len(), 1 << 20);
-    let shift = libc::FALLOC_FL_COLLAPSE_RANGE;
-    assert_eq!(fallocate(shift, 0, 4096), Err(libc::EOPNOTSUPP));
+    allocate(&file, 0, 4096, 4096).unwrap();
+    assert_eq!(shape(), (1 << 20, 256));
+    let shift = allocate(&file, libc::FALLOC_FL_COLLAPSE_RANGE, 0, 4096);
+    assert_eq!(shift.unwrap_err().raw_os_error(), Some(libc::EOPNOTSUPP));
     assert_eq!(fs::read(&path).unwrap(), expected);
+}
+
+fn allocate(file: &File, mode: i32, from: u64, len: u64) -> io::Result<()> {
+    // SAFETY: open descriptor
+    match unsafe { libc::fallocate(file.as_raw_fd(), mode, from as i64, len as i64) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 #[test]
@@ -933,10 +935,7 @@ fn punched_ranges_read_zero_and_hold_no_blocks() {
     let copy = bench.vol(bench.fork(1)).join("f");
     let file = OpenOptions::new().write(true).open(&copy).unwrap();
     let zero = |mode, from: usize, to: usize, expected: &mut Vec<u8>| {
-        // SAFETY: open descriptor
-        let done =
-            unsafe { libc::fallocate(file.as_raw_fd(), mode, from as i64, (to - from) as i64) };
-        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+        allocate(&file, mode, from as u64, (to - from) as u64).unwrap();
         if mode & libc::FALLOC_FL_KEEP_SIZE == 0 && to > expected.len() {
             expected.resize(to, 0);
         }
@@ -954,15 +953,16 @@ fn punched_ranges_read_zero_and_hold_no_blocks() {
     assert_eq!(held(&copy), 7);
     zero(punch, 36000, 50_000, &mut expected);
     assert_eq!(held(&copy), 6);
+    // zeroed, and room kept for all of it
     zero(libc::FALLOC_FL_ZERO_RANGE, 30_000, 60_000, &mut expected);
-    assert_eq!(held(&copy), 5);
+    assert_eq!(held(&copy), 12);
     // parent keeps its data
     assert_eq!(held(&path), 10);
     drop(file);
     bench.unmount();
     bench.mount();
     assert!(fs::read(&copy).unwrap() == expected);
-    assert_eq!(held(&copy), 5);
+    assert_eq!(held(&copy), 12);
 }
 
 /// kernel caches listings: every change must show

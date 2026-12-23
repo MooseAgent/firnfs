@@ -479,6 +479,36 @@ impl Node {
         self.meta.ctime = time;
         self.owner = by;
     }
+
+    pub fn reserve(&mut self, off: u64, len: u64, time: u64, by: Vol, Ghost(body): Ghost<Seq<u8>>)
+        requires
+            old(self).inv(),
+            old(self).body is File,
+            off + len <= FILE_MAX,
+        ensures
+            final(self).inv(),
+            final(self).model(body) == with_data(
+                old(self).model(body),
+                model::stretched(old(self).model(body).data(), (off + len) as nat),
+                time,
+                by,
+            ),
+            forall|allowed: spec_fn(int) -> bool|
+                old(self).confined(allowed) ==> #[trigger] final(self).confined(allowed),
+    {
+        match &mut self.body {
+            Body::File(file) => {
+                proof {
+                    file.size_is_len(body);
+                }
+                file.reserve(off, len, Ghost(body))
+            },
+            Body::Dir(_) => {},
+        }
+        self.meta.mtime = time;
+        self.meta.ctime = time;
+        self.owner = by;
+    }
 }
 
 } // verus!

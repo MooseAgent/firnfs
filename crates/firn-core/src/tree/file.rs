@@ -1,6 +1,6 @@
 #[cfg(verus_keep_ghost)]
 use super::blocks::{alike, stored};
-use super::blocks::{Block, Blocks, CHUNK, HOLE};
+use super::blocks::{Block, Blocks, CHUNK, HOLE, KEPT};
 #[cfg(verus_keep_ghost)]
 use crate::disk::below;
 #[cfg(verus_keep_ghost)]
@@ -10,7 +10,7 @@ use crate::model::BLOCK;
 #[cfg(verus_keep_ghost)]
 use crate::model::FILE_MAX;
 #[cfg(verus_keep_ghost)]
-use crate::model::{block_aligned, punched, resized, spliced, spliced_in_pieces};
+use crate::model::{block_aligned, punched, resized, spliced, spliced_in_pieces, stretched};
 #[cfg(verus_keep_ghost)]
 use crate::stored::{joined, joined_len, shaped, total, total_grows};
 use vstd::prelude::*;
@@ -210,10 +210,10 @@ proof fn punching_zeroes(size: nat, before: Seq<Extent>, now: Seq<Extent>, off: 
             (off + len) / BLOCK as int
         },
         forall|i: int|
-            0 <= i < before.len() ==> #[trigger] now[i] == if off / BLOCK as int <= i < stop {
-                cut(before[i], i, off)
+            0 <= i < before.len() ==> if off / BLOCK as int <= i < stop {
+                alike(#[trigger] now[i], cut(before[i], i, off))
             } else {
-                before[i]
+                now[i] == before[i]
             },
     ensures
         tidy(size, now),
@@ -227,7 +227,7 @@ proof fn punching_zeroes(size: nat, before: Seq<Extent>, now: Seq<Extent>, off: 
         let (k, r) = (j / BLOCK as int, j % BLOCK as int);
         assert(content(size, before, body)[j] == byte(before, body, j));
         if k < before.len() {
-            assert(now[k].len <= before[k].len && now[k].addr == before[k].addr);
+            assert(now[k].len <= before[k].len && (now[k].len > 0 ==> now[k].addr == before[k].addr));
         }
     }
     assert(content(size, now, body) =~= want);
@@ -705,21 +705,20 @@ impl File {
                 self.blocks.inv(),
                 stop <= self.blocks@.len() == before.len(),
                 forall|i: int|
-                    0 <= i < before.len() ==> #[trigger] self.blocks@[i] == if first <= i < k {
-                        cut(before[i], i, off as int)
+                    0 <= i < before.len() ==> if first <= i < k {
+                        alike(#[trigger] self.blocks@[i], cut(before[i], i, off as int))
                     } else {
-                        before[i]
+                        self.blocks@[i] == before[i]
                     },
             decreases stop - k,
         {
             let block = self.blocks.get(k);
-            let stays = if k == first {
-                keep as u16
-            } else {
-                0
-            };
-            if stays < block.len {
-                self.blocks.set(k, Block { len: stays, ..block });
+            if k > first || keep == 0 {
+                if !block.is_hole() {
+                    self.blocks.set(k, HOLE);
+                }
+            } else if keep < block.len as u64 {
+                self.blocks.set(k, Block { len: keep as u16, ..block });
             }
             k += 1;
         }
@@ -729,6 +728,96 @@ impl File {
                 allowed,
             ) by {
                 let now = self.blocks@;
+                assert forall|k: int, r: int| 0 <= k < now.len() && 0 <= r < (#[trigger] now[k]).len implies allowed(
+                    #[trigger] (now[k].addr + r),
+                ) by {
+                    assert(allowed(before[k].addr + r));
+                }
+            }
+        }
+    }
+
+    /// holes in the range become kept ones. it ends in the file
+    pub fn reserve(&mut self, off: u64, len: u64, Ghost(body): Ghost<Seq<u8>>)
+        requires
+            old(self).inv(),
+            off + len <= FILE_MAX,
+        ensures
+            final(self).inv(),
+            final(self).bytes(body) == stretched(old(self).bytes(body), (off + len) as nat),
+            forall|allowed: spec_fn(int) -> bool|
+                old(self).confined(allowed) ==> #[trigger] final(self).confined(allowed),
+    {
+        let ghost before = self.blocks@;
+        let end = off + len;
+        let first = (off / BLOCK) as usize;
+        let stop = (end / BLOCK) as usize + if end % BLOCK != 0 {
+            1
+        } else {
+            0
+        };
+        let there = if self.blocks.len() < stop {
+            self.blocks.len()
+        } else {
+            stop
+        };
+        let mut k = first;
+        while k < there
+            invariant
+                there <= self.blocks@.len() == before.len(),
+                self.size == old(self).size,
+                self.blocks.inv(),
+                forall|i: int| 0 <= i < before.len() ==> alike(#[trigger] self.blocks@[i], before[i]),
+            decreases there - k,
+        {
+            if self.blocks.get(k).is_hole() {
+                self.blocks.set(k, KEPT);
+            }
+            k += 1;
+        }
+        while self.blocks.len() < stop
+            invariant
+                stop <= FILE_MAX / BLOCK,
+                stop * BLOCK < end + BLOCK,
+                before.len() <= self.blocks@.len(),
+                self.blocks@.len() <= stop || self.blocks@.len() == before.len(),
+                self.size == old(self).size,
+                self.blocks.inv(),
+                forall|i: int| 0 <= i < before.len() ==> alike(#[trigger] self.blocks@[i], before[i]),
+                forall|i: int| before.len() <= i < self.blocks@.len() ==> (#[trigger] self.blocks@[i]).len == 0,
+            decreases stop - self.blocks@.len(),
+        {
+            let block = if self.blocks.len() < first {
+                HOLE
+            } else {
+                KEPT
+            };
+            self.blocks.push(block);
+        }
+        if self.size < end {
+            self.size = end;
+        }
+        proof {
+            let now = self.blocks@;
+            let (was, size) = (old(self).size as nat, self.size as nat);
+            assert forall|k: int| 0 <= k < now.len() implies (#[trigger] now[k]).len <= BLOCK && k * BLOCK + now[k].len <= size by {
+                if k < before.len() {
+                    assert(before[k].len <= BLOCK && k * BLOCK + before[k].len <= was);
+                }
+            }
+            let want = stretched(old(self).bytes(body), end as nat);
+            assert forall|j: int| 0 <= j < size implies byte(now, body, j) == want[j] by {
+                let k = j / BLOCK as int;
+                if j < was {
+                    assert(old(self).bytes(body)[j] == byte(before, body, j));
+                } else if k < before.len() {
+                    assert(k * BLOCK + before[k].len <= was);
+                }
+            }
+            assert(self.bytes(body) =~= want);
+            assert forall|allowed: spec_fn(int) -> bool| old(self).confined(allowed) implies #[trigger] self.confined(
+                allowed,
+            ) by {
                 assert forall|k: int, r: int| 0 <= k < now.len() && 0 <= r < (#[trigger] now[k]).len implies allowed(
                     #[trigger] (now[k].addr + r),
                 ) by {

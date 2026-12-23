@@ -34,6 +34,8 @@ pub enum Edit<N, D> {
     Truncate { ino: Ino, len: u64, time: u64 },
     /// zeros that take no space
     Punch { ino: Ino, off: u64, len: u64, time: u64 },
+    /// zeros past the end up to `off + len`. space held is not in model
+    Reserve { ino: Ino, off: u64, len: u64, time: u64 },
     SetMeta { ino: Ino, meta: Meta },
     /// value None removes
     SetXattr { ino: Ino, name: N, value: Option<N>, time: u64 },
@@ -115,6 +117,14 @@ pub open spec fn punched(data: Seq<u8>, off: nat, len: nat) -> Seq<u8> {
                 data[i]
             },
     )
+}
+
+pub open spec fn stretched(data: Seq<u8>, len: nat) -> Seq<u8> {
+    if len <= data.len() {
+        data
+    } else {
+        resized(data, len)
+    }
 }
 
 pub open spec fn changed(n: Node, time: u64, by: Vol) -> Node {
@@ -296,6 +306,16 @@ pub open spec fn punch(t: Tree, by: Vol, ino: Ino, off: u64, len: u64, time: u64
     }
 }
 
+pub open spec fn reserve(t: Tree, by: Vol, ino: Ino, off: u64, len: u64, time: u64) -> Result<Tree, Error> {
+    if let Err(e) = file_at(t, ino) {
+        Err(e)
+    } else if off + len > FILE_MAX {
+        Err(Error::TooBig)
+    } else {
+        Ok(t.insert(ino, with_data(t[ino], stretched(t[ino].data(), (off + len) as nat), time, by)))
+    }
+}
+
 pub open spec fn set_meta(t: Tree, by: Vol, ino: Ino, meta: Meta) -> Result<Tree, Error> {
     if !t.contains_key(ino) {
         Err(Error::NotFound)
@@ -350,6 +370,7 @@ pub open spec fn edit(t: Tree, by: Vol, e: SpecEdit) -> Result<Tree, Error> {
         Edit::Write { ino, off, data, time } => write(t, by, ino, off, data, time),
         Edit::Truncate { ino, len, time } => truncate(t, by, ino, len, time),
         Edit::Punch { ino, off, len, time } => punch(t, by, ino, off, len, time),
+        Edit::Reserve { ino, off, len, time } => reserve(t, by, ino, off, len, time),
         Edit::SetMeta { ino, meta } => set_meta(t, by, ino, meta),
         Edit::SetXattr { ino, name, value, time } => set_xattr(t, by, ino, name, value, time),
         Edit::Reap { ino } => reap(t, ino),

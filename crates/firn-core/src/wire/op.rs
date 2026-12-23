@@ -42,6 +42,8 @@ pub const DROP_XATTR: u8 = 14;
 
 pub const PUNCH: u8 = 15;
 
+pub const RESERVE: u8 = 16;
+
 pub open spec fn enc_extent(at: Extent) -> Seq<u8> {
     le64(at.addr) + le64(at.len)
 }
@@ -215,6 +217,15 @@ pub open spec fn edit_frame(vol: Vol, e: SpecStoredEdit) -> SpecFrame {
             s: le64(len),
             t: none,
         },
+        Edit::Reserve { ino, off, len, time } => Frame {
+            tag: RESERVE,
+            vol,
+            a: ino,
+            b: off,
+            meta: stamp(time),
+            s: le64(len),
+            t: none,
+        },
         Edit::SetMeta { ino, meta } => Frame { tag: SET_META, vol, a: ino, b: 0, meta, s: none, t: none },
         Edit::SetXattr { ino, name, value, time } => match value {
             Some(value) => Frame { tag: SET_XATTR, vol, a: ino, b: 0, meta: stamp(time), s: name, t: value },
@@ -254,11 +265,14 @@ pub open spec fn edit_of(f: SpecFrame) -> Option<SpecStoredEdit> {
         }
     } else if f.tag == TRUNCATE {
         Some(Edit::Truncate { ino: f.a, len: f.b, time: f.meta.mtime })
-    } else if f.tag == PUNCH {
-        if f.s.len() == 8 {
-            Some(Edit::Punch { ino: f.a, off: f.b, len: u64_at(f.s, 0), time: f.meta.mtime })
-        } else {
+    } else if f.tag == PUNCH || f.tag == RESERVE {
+        let (ino, off, len, time) = (f.a, f.b, u64_at(f.s, 0), f.meta.mtime);
+        if f.s.len() != 8 {
             None
+        } else if f.tag == PUNCH {
+            Some(Edit::Punch { ino, off, len, time })
+        } else {
+            Some(Edit::Reserve { ino, off, len, time })
         }
     } else if f.tag == SET_META {
         Some(Edit::SetMeta { ino: f.a, meta: f.meta })
@@ -318,7 +332,7 @@ pub proof fn dec_inverts_enc_op(op: SpecStoredOp, rest: Seq<u8>)
         dec_runs_inverts_enc(data.runs);
         dec_sums_inverts_enc(data.sums);
     }
-    if let Op::Edit { edit: Edit::Punch { len, .. }, .. } = op {
+    if let Op::Edit { edit: Edit::Punch { len, .. } | Edit::Reserve { len, .. }, .. } = op {
         le_inverts();
         assert(le64(len).subrange(0, 8) =~= le64(len));
     }
@@ -369,7 +383,7 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
         }
         assert(sums@.take(k as int) =~= sums@);
     }
-    if let Op::Edit { edit: Edit::Punch { len, .. }, .. } = op {
+    if let Op::Edit { edit: Edit::Punch { len, .. } | Edit::Reserve { len, .. }, .. } = op {
         put_u64(&mut named, *len);
         assert(named@ =~= le64(*len));
     }
@@ -448,6 +462,15 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
                     s: named.as_slice(),
                     t: none,
                 },
+                Edit::Reserve { ino, off, time, .. } => Frame {
+                    tag: RESERVE,
+                    vol,
+                    a: *ino,
+                    b: *off,
+                    meta: Meta { mtime: *time, ..zero },
+                    s: named.as_slice(),
+                    t: none,
+                },
                 Edit::SetMeta { ino, meta } => Frame { tag: SET_META, vol, a: *ino, b: 0, meta: *meta, s: none, t: none },
                 Edit::SetXattr { ino, name, value, time } => match value {
                     Some(value) => Frame {
@@ -501,7 +524,7 @@ pub fn op_len(op: &StoredOp) -> (len: Option<usize>)
                 None => 0,
             },
         ),
-        Op::Edit { edit: Edit::Punch { .. }, .. } => (SHORT, 8, 0),
+        Op::Edit { edit: Edit::Punch { .. } | Edit::Reserve { .. }, .. } => (SHORT, 8, 0),
         _ => (SHORT, 0, 0),
     };
     if s > u32::MAX as usize || t > u32::MAX as usize {
@@ -584,12 +607,17 @@ fn op_of(f: Frame<Vec<u8>>) -> (op: Option<StoredOp>)
         Edit::Write { ino: f.a, off: f.b, data: Placed { runs, sums }, time: f.meta.mtime }
     } else if tag == TRUNCATE {
         Edit::Truncate { ino: f.a, len: f.b, time: f.meta.mtime }
-    } else if tag == PUNCH {
+    } else if tag == PUNCH || tag == RESERVE {
         if f.s.len() != 8 {
             return None;
         }
         assert(f.s@.skip(0) =~= f.s@);
-        Edit::Punch { ino: f.a, off: f.b, len: get_u64(f.s.as_slice(), 0, 0), time: f.meta.mtime }
+        let (ino, off, len, time) = (f.a, f.b, get_u64(f.s.as_slice(), 0, 0), f.meta.mtime);
+        if tag == PUNCH {
+            Edit::Punch { ino, off, len, time }
+        } else {
+            Edit::Reserve { ino, off, len, time }
+        }
     } else if tag == SET_META {
         Edit::SetMeta { ino: f.a, meta: f.meta }
     } else if tag == SET_XATTR {

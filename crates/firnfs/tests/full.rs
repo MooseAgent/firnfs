@@ -5,9 +5,12 @@ mod bench;
 use bench::Bench;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 const PIECE: usize = 64 << 10;
 
@@ -125,6 +128,78 @@ fn data_already_there_can_be_written_over_on_a_full_device() {
     }
     // 6400 blocks went by, the reserve is some 60
     assert!(checkpoints(&bench) - before < 400);
+}
+
+fn free(bench: &Bench) -> u64 {
+    let text = Command::new("stat")
+        .args(["-f", "-c", "%f"])
+        .arg(bench.top())
+        .output()
+        .unwrap()
+        .stdout;
+    String::from_utf8(text).unwrap().trim().parse().unwrap()
+}
+
+/// what `posix_fallocate` is for
+#[test]
+fn an_allocated_range_can_be_written_on_a_full_device() {
+    let Some(mut bench) = Bench::new("allocated") else {
+        return;
+    };
+    bench.mount();
+    let blocks = 2000;
+    let allocate = |path: &Path, blocks: i64| {
+        let file = File::options()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        // SAFETY: open descriptor
+        unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, blocks * 4096) }
+    };
+    let before = free(&bench);
+    let table = bench.mnt().join("table");
+    assert_eq!(allocate(&table, blocks), 0);
+    assert_eq!(before - free(&bench), blocks as u64);
+    // more than there is: refused whole
+    assert_eq!(allocate(&bench.mnt().join("huge"), 1 << 20), libc::ENOSPC);
+    assert_eq!(before - free(&bench), blocks as u64);
+    fill(&bench.mnt().join("fill"));
+
+    // the promise is on the device, and goes with a fork's parent
+    bench.unmount();
+    bench.mount();
+    assert!(free(&bench) < 100);
+    let file = File::options().write(true).open(&table).unwrap();
+    for at in 0..blocks as u64 / 16 {
+        file.write_all_at(&[at as u8; PIECE], at * PIECE as u64)
+            .unwrap();
+        file.sync_all()
+            .expect("no space for a block allocated before");
+    }
+    drop(file);
+    let written = fs::read(&table).unwrap();
+    assert!((written.chunks(PIECE).enumerate()).all(|(at, piece)| piece == [at as u8; PIECE]));
+    fs::remove_file(bench.mnt().join("fill")).unwrap();
+    fs::remove_file(&table).unwrap();
+    let spare = |bench: &Bench| {
+        // removed files give their blocks back a moment later
+        (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            free(bench) == before
+        })
+    };
+    assert!(spare(&bench), "{} of {before} blocks free", free(&bench));
+
+    // sealed: nobody writes there again
+    assert_eq!(allocate(&table, blocks), 0);
+    bench.seal(1);
+    assert_eq!(free(&bench), before);
+    let fork = bench.fork(1);
+    assert_eq!(allocate(&bench.vol(fork).join("own"), blocks), 0);
+    assert_eq!(before - free(&bench), blocks as u64);
+    bench.control("drop", fork).unwrap();
+    assert_eq!(free(&bench), before);
 }
 
 /// the kernel takes a write before anyone knows if there is room

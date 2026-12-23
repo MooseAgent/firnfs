@@ -88,16 +88,19 @@ fn widen(at: &Path) {
     };
     // programs under one memory limit with us can fill it with dirty
     // pages, and then we find no memory to write them back
-    let (cap, value) = match memory_limit() {
-        None => ("max_ratio", "100".to_string()),
-        Some(limit) => ("max_bytes", (limit / 4).to_string()),
-    };
+    let share = memory_limit().map(|limit| limit / 4);
     // the second name is that of a mount backed by a device. not root:
     // both values stay
     for name in [device.clone(), format!("{device}-fuseblk")] {
-        let _ = fs::write(format!("/sys/class/bdi/{name}/{cap}"), &value);
+        let set = |value: &str, to| fs::write(format!("/sys/class/bdi/{name}/{value}"), to);
+        let capped = share.map(|share| set("max_bytes", share.to_string()));
+        // refused as more than the kernel lets all mounts have: no cap
+        // is needed. an older kernel cannot set it: its own stays
+        if capped.is_none_or(|set| set.is_err_and(|e| e.kind() == io::ErrorKind::InvalidInput)) {
+            let _ = set("max_ratio", "100".to_string());
+        }
         let ahead = (crate::MAX_IO / 1024).to_string();
-        let _ = fs::write(format!("/sys/class/bdi/{name}/read_ahead_kb"), ahead);
+        let _ = set("read_ahead_kb", ahead);
     }
 }
 

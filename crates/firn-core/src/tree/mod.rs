@@ -1,10 +1,8 @@
 //! in-memory trees. refines `model`
 
-mod arc;
 mod blocks;
 mod file;
 mod fs;
-
 mod names;
 mod node;
 mod nodes;

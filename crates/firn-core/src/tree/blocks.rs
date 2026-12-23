@@ -1,4 +1,4 @@
-use super::arc::{edit, shared};
+use crate::arc::{edit, shared};
 use crate::disk::{Extent, Sum};
 use std::sync::Arc;
 use vstd::prelude::*;

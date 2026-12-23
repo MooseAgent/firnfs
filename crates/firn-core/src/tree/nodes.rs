@@ -1,7 +1,7 @@
 //! inode map, O(1) copy, deep as its largest inode needs
 
-use super::arc::{edit, own, shared};
 use super::node::Node;
+use crate::arc::{edit, own, shared};
 use crate::model::Ino;
 use std::sync::Arc;
 #[cfg(verus_keep_ghost)]

@@ -125,22 +125,38 @@ fn refill(edits: &mut Vec<StoredEdit>, ino: Ino, file: &File, first: usize, size
     }
 }
 
-/// overwrite changed whole blocks. else cut and refill from there
+/// overwrite and punch changed blocks. else cut and refill from there
 fn repoint(edits: &mut Vec<StoredEdit>, ino: Ino, old: &File, new: &File) {
     let whole = (old.len() / BLOCK) as usize;
     let mut cut = (new.len() < old.len()).then_some((new.len() / BLOCK) as usize);
-    let mut over = Vec::new();
+    let (mut over, mut holes) = (Vec::new(), Vec::<(u64, u64)>::new());
     for (k, block) in new.changed(old, 0) {
         if cut.is_some_and(|cut| k >= cut) {
             break;
         }
-        if block.len as u64 == BLOCK && k < whole {
-            over.push((k, block));
-        } else {
+        if k >= whole || block.len > 0 && (block.of as u64) < BLOCK {
             cut = Some(k);
+            continue;
+        }
+        let (start, end) = (k as u64 * BLOCK, (k as u64 + 1) * BLOCK);
+        let hole = start + block.len as u64;
+        if block.len > 0 {
+            let len = block.of;
+            over.push((k, Block { len, ..block }));
+        }
+        match holes.last_mut() {
+            _ if hole == end => {}
+            Some((_, last)) if *last == hole => *last = end,
+            _ => holes.push((hole, end)),
         }
     }
     edits.extend(writes(ino, 0, over.into_iter()));
+    edits.extend(holes.into_iter().map(|(off, end)| Edit::Punch {
+        ino,
+        off,
+        len: end - off,
+        time: 0,
+    }));
     let Some(cut) = cut else {
         if new.len() != old.len() {
             let len = new.len();

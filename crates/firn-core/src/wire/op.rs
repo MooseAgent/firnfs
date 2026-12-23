@@ -40,6 +40,8 @@ pub const SET_XATTR: u8 = 13;
 
 pub const DROP_XATTR: u8 = 14;
 
+pub const PUNCH: u8 = 15;
+
 pub open spec fn enc_extent(at: Extent) -> Seq<u8> {
     le64(at.addr) + le64(at.len)
 }
@@ -204,6 +206,15 @@ pub open spec fn edit_frame(vol: Vol, e: SpecStoredEdit) -> SpecFrame {
             s: none,
             t: none,
         },
+        Edit::Punch { ino, off, len, time } => Frame {
+            tag: PUNCH,
+            vol,
+            a: ino,
+            b: off,
+            meta: stamp(time),
+            s: le64(len),
+            t: none,
+        },
         Edit::SetMeta { ino, meta } => Frame { tag: SET_META, vol, a: ino, b: 0, meta, s: none, t: none },
         Edit::SetXattr { ino, name, value, time } => match value {
             Some(value) => Frame { tag: SET_XATTR, vol, a: ino, b: 0, meta: stamp(time), s: name, t: value },
@@ -243,6 +254,12 @@ pub open spec fn edit_of(f: SpecFrame) -> Option<SpecStoredEdit> {
         }
     } else if f.tag == TRUNCATE {
         Some(Edit::Truncate { ino: f.a, len: f.b, time: f.meta.mtime })
+    } else if f.tag == PUNCH {
+        if f.s.len() == 8 {
+            Some(Edit::Punch { ino: f.a, off: f.b, len: u64_at(f.s, 0), time: f.meta.mtime })
+        } else {
+            None
+        }
     } else if f.tag == SET_META {
         Some(Edit::SetMeta { ino: f.a, meta: f.meta })
     } else if f.tag == SET_XATTR {
@@ -301,6 +318,10 @@ pub proof fn dec_inverts_enc_op(op: SpecStoredOp, rest: Seq<u8>)
         dec_runs_inverts_enc(data.runs);
         dec_sums_inverts_enc(data.sums);
     }
+    if let Op::Edit { edit: Edit::Punch { len, .. }, .. } = op {
+        le_inverts();
+        assert(le64(len).subrange(0, 8) =~= le64(len));
+    }
     assert(of_frame(to_frame(op)) == Some(op));
 }
 
@@ -347,6 +368,10 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
             k += 1;
         }
         assert(sums@.take(k as int) =~= sums@);
+    }
+    if let Op::Edit { edit: Edit::Punch { len, .. }, .. } = op {
+        put_u64(&mut named, *len);
+        assert(named@ =~= le64(*len));
     }
     let zero = Meta { mode: 0, rdev: 0, uid: 0, gid: 0, mtime: 0, ctime: 0, atime: 0 };
     let f = match op {
@@ -414,6 +439,15 @@ pub fn put_op(out: &mut Vec<u8>, op: &StoredOp)
                     s: none,
                     t: none,
                 },
+                Edit::Punch { ino, off, time, .. } => Frame {
+                    tag: PUNCH,
+                    vol,
+                    a: *ino,
+                    b: *off,
+                    meta: Meta { mtime: *time, ..zero },
+                    s: named.as_slice(),
+                    t: none,
+                },
                 Edit::SetMeta { ino, meta } => Frame { tag: SET_META, vol, a: *ino, b: 0, meta: *meta, s: none, t: none },
                 Edit::SetXattr { ino, name, value, time } => match value {
                     Some(value) => Frame {
@@ -467,6 +501,7 @@ pub fn op_len(op: &StoredOp) -> (len: Option<usize>)
                 None => 0,
             },
         ),
+        Op::Edit { edit: Edit::Punch { .. }, .. } => (SHORT, 8, 0),
         _ => (SHORT, 0, 0),
     };
     if s > u32::MAX as usize || t > u32::MAX as usize {
@@ -477,6 +512,7 @@ pub fn op_len(op: &StoredOp) -> (len: Option<usize>)
             dec_runs_inverts_enc(data.runs);
             dec_sums_inverts_enc(data.sums);
         }
+        le_inverts();
         dec_inverts_enc(to_frame(op@), Seq::empty());
     }
     head.checked_add(s)?.checked_add(t)
@@ -548,6 +584,12 @@ fn op_of(f: Frame<Vec<u8>>) -> (op: Option<StoredOp>)
         Edit::Write { ino: f.a, off: f.b, data: Placed { runs, sums }, time: f.meta.mtime }
     } else if tag == TRUNCATE {
         Edit::Truncate { ino: f.a, len: f.b, time: f.meta.mtime }
+    } else if tag == PUNCH {
+        if f.s.len() != 8 {
+            return None;
+        }
+        assert(f.s@.skip(0) =~= f.s@);
+        Edit::Punch { ino: f.a, off: f.b, len: get_u64(f.s.as_slice(), 0, 0), time: f.meta.mtime }
     } else if tag == SET_META {
         Edit::SetMeta { ino: f.a, meta: f.meta }
     } else if tag == SET_XATTR {

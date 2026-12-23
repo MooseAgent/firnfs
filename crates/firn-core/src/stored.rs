@@ -49,6 +49,7 @@ impl View for StoredEdit {
             Edit::Link { ino, at, time } => Edit::Link { ino, at: at@, time },
             Edit::Write { ino, off, data, time } => Edit::Write { ino, off, data: data@, time },
             Edit::Truncate { ino, len, time } => Edit::Truncate { ino, len, time },
+            Edit::Punch { ino, off, len, time } => Edit::Punch { ino, off, len, time },
             Edit::SetMeta { ino, meta } => Edit::SetMeta { ino, meta },
             Edit::SetXattr { ino, name, value, time } => Edit::SetXattr {
                 ino,
@@ -150,6 +151,7 @@ pub open spec fn resolve_edit(e: SpecStoredEdit, body: Seq<u8>) -> SpecEdit {
         Edit::Link { ino, at, time } => Edit::Link { ino, at, time },
         Edit::Write { ino, off, data, time } => Edit::Write { ino, off, data: joined(data.runs, body), time },
         Edit::Truncate { ino, len, time } => Edit::Truncate { ino, len, time },
+        Edit::Punch { ino, off, len, time } => Edit::Punch { ino, off, len, time },
         Edit::SetMeta { ino, meta } => Edit::SetMeta { ino, meta },
         Edit::SetXattr { ino, name, value, time } => Edit::SetXattr { ino, name, value, time },
         Edit::Reap { ino } => Edit::Reap { ino },

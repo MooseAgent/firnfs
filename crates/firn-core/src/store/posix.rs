@@ -9,7 +9,7 @@ use super::store::Store;
 use crate::disk::{sums_of, Crashed, Disk, Extent};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
-    block_aligned, file_at, pwrite_by, pwrite_in, spliced, truncate_by, widened,
+    block_aligned, file_at, punch_by, pwrite_by, pwrite_in, spliced, truncate_by, widened,
     widened_is_aligned_and_same, with_data, with_tree, zeros, Space,
 };
 use crate::model::{Edit, Error, Ino, Op, Vol, BLOCK, FILE_MAX};
@@ -362,6 +362,27 @@ impl<D: Disk> Store<D> {
             return Err(StoreError::Fs(Error::Privileged));
         }
         self.mutate(&Op::Edit { vol, edit: Edit::Truncate { ino, len, time } })
+    }
+
+    /// zeros from `off`, no data moves. error changes nothing
+    pub fn punch(&mut self, vol: Vol, ino: Ino, off: u64, len: u64, time: u64, fsetid: bool) -> (done: Result<
+        (),
+        StoreError,
+    >)
+        requires
+            old(self).inv(),
+        ensures
+            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).inv(),
+            match done {
+                Ok(()) => punch_by(old(self)@, vol, ino, off, len, time, fsetid) == Ok::<Space, Error>(final(self)@),
+                Err(_) => final(self)@ == old(self)@ && final(self).pending() == old(self).pending(),
+            },
+    {
+        if !fsetid && self.lends(vol, ino)? {
+            return Err(StoreError::Fs(Error::Privileged));
+        }
+        self.mutate(&Op::Edit { vol, edit: Edit::Punch { ino, off, len, time } })
     }
 }
 

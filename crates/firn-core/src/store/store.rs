@@ -150,7 +150,7 @@ fn kept_back(op: &StoredOp, room: u64) -> u64 {
         Op::Drop { .. } => 0,
         Op::Seal { .. } => room / REMOVAL_KEEPS,
         Op::Edit { edit, .. } => match edit {
-            Edit::Unlink { .. } | Edit::Reap { .. } | Edit::Truncate { .. } | Edit::SetMeta { .. } => room / REMOVAL_KEEPS,
+            Edit::Unlink { .. } | Edit::Reap { .. } | Edit::Truncate { .. } | Edit::Punch { .. } | Edit::SetMeta { .. } => room / REMOVAL_KEEPS,
             Edit::SetXattr { value: None, .. } => room / REMOVAL_KEEPS,
             _ => room / GROWTH_KEEPS,
         },

@@ -343,12 +343,13 @@ fn edit(
             }
     };
     let (size, off, dir) = (ragged(rng), ragged(rng), rng.below(3) == 0);
-    let edit = match rng.below(13) {
+    let edit = match rng.below(14) {
         10 => Edit::Link {
             ino: a,
             at: to,
             time,
         },
+        13 => return store.punch(vol, a, off, size, meta.mtime, rng.below(2) == 0),
         11..=12 => Edit::SetXattr {
             ino: a,
             name: key,

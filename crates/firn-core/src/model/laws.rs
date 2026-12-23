@@ -253,6 +253,9 @@ pub proof fn edit_preserves_wf(t: Tree, by: Vol, e: SpecEdit)
         Edit::Truncate { ino, len, time } => if let Ok(u) = truncate(t, by, ino, len, time) {
             content_wf(t, ino, u[ino]);
         },
+        Edit::Punch { ino, off, len, time } => if let Ok(u) = punch(t, by, ino, off, len, time) {
+            content_wf(t, ino, u[ino]);
+        },
         Edit::SetMeta { ino, meta } => if let Ok(u) = set_meta(t, by, ino, meta) {
             content_wf(t, ino, u[ino]);
         },

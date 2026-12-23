@@ -10,7 +10,7 @@ use crate::model::BLOCK;
 #[cfg(verus_keep_ghost)]
 use crate::model::FILE_MAX;
 #[cfg(verus_keep_ghost)]
-use crate::model::{block_aligned, resized, spliced, spliced_in_pieces};
+use crate::model::{block_aligned, punched, resized, spliced, spliced_in_pieces};
 #[cfg(verus_keep_ghost)]
 use crate::stored::{joined, joined_len, shaped, total, total_grows};
 use vstd::prelude::*;
@@ -179,6 +179,58 @@ proof fn laying_keeps_fence(
             assert(allowed(before[k].addr + r));
         }
     }
+}
+
+/// block `k` without what is at or past `off`
+spec fn cut(block: Extent, k: int, off: int) -> Extent {
+    let stays = if k == off / BLOCK as int {
+        off % BLOCK as int
+    } else {
+        0
+    };
+    Extent {
+        len: if stays < block.len {
+            stays as u64
+        } else {
+            block.len
+        },
+        ..block
+    }
+}
+
+proof fn punching_zeroes(size: nat, before: Seq<Extent>, now: Seq<Extent>, off: int, len: int, stop: int, body: Seq<u8>)
+    requires
+        tidy(size, before),
+        0 <= off <= off + len,
+        (off + len) % BLOCK as int == 0 || off + len >= size,
+        now.len() == before.len(),
+        stop == if off + len >= size || (off + len) / BLOCK as int >= before.len() {
+            before.len() as int
+        } else {
+            (off + len) / BLOCK as int
+        },
+        forall|i: int|
+            0 <= i < before.len() ==> #[trigger] now[i] == if off / BLOCK as int <= i < stop {
+                cut(before[i], i, off)
+            } else {
+                before[i]
+            },
+    ensures
+        tidy(size, now),
+        content(size, now, body) == punched(content(size, before, body), off as nat, len as nat),
+{
+    let want = punched(content(size, before, body), off as nat, len as nat);
+    assert forall|k: int| 0 <= k < now.len() implies (#[trigger] now[k]).len <= BLOCK && k * BLOCK + now[k].len <= size by {
+        assert(before[k].len <= BLOCK);
+    }
+    assert forall|j: int| 0 <= j < size implies byte(now, body, j) == want[j] by {
+        let (k, r) = (j / BLOCK as int, j % BLOCK as int);
+        assert(content(size, before, body)[j] == byte(before, body, j));
+        if k < before.len() {
+            assert(now[k].len <= before[k].len && now[k].addr == before[k].addr);
+        }
+    }
+    assert(content(size, now, body) =~= want);
 }
 
 impl File {
@@ -622,6 +674,70 @@ impl File {
         }
     }
 
+    /// blocks become holes. first one keeps what is before `off`
+    pub fn punch(&mut self, off: u64, len: u64, Ghost(body): Ghost<Seq<u8>>)
+        requires
+            old(self).inv(),
+            off + len <= FILE_MAX,
+            (off + len) % BLOCK as int == 0 || off + len >= old(self).size(),
+        ensures
+            final(self).inv(),
+            final(self).bytes(body) == punched(old(self).bytes(body), off as nat, len as nat),
+            forall|allowed: spec_fn(int) -> bool|
+                old(self).confined(allowed) ==> #[trigger] final(self).confined(allowed),
+    {
+        let ghost before = self.blocks@;
+        let (first, keep) = ((off / BLOCK) as usize, off % BLOCK);
+        let to = (off + len) / BLOCK;
+        let stop = if off + len >= self.size || to >= self.blocks.len() as u64 {
+            self.blocks.len()
+        } else {
+            to as usize
+        };
+        let mut k = first;
+        while k < stop
+            invariant
+                first <= k,
+                k <= stop || k == first,
+                first == off / BLOCK,
+                keep == off % BLOCK,
+                self.size == old(self).size,
+                self.blocks.inv(),
+                stop <= self.blocks@.len() == before.len(),
+                forall|i: int|
+                    0 <= i < before.len() ==> #[trigger] self.blocks@[i] == if first <= i < k {
+                        cut(before[i], i, off as int)
+                    } else {
+                        before[i]
+                    },
+            decreases stop - k,
+        {
+            let block = self.blocks.get(k);
+            let stays = if k == first {
+                keep as u16
+            } else {
+                0
+            };
+            if stays < block.len {
+                self.blocks.set(k, Block { len: stays, ..block });
+            }
+            k += 1;
+        }
+        proof {
+            punching_zeroes(old(self).size as nat, before, self.blocks@, off as int, len as int, stop as int, body);
+            assert forall|allowed: spec_fn(int) -> bool| old(self).confined(allowed) implies #[trigger] self.confined(
+                allowed,
+            ) by {
+                let now = self.blocks@;
+                assert forall|k: int, r: int| 0 <= k < now.len() && 0 <= r < (#[trigger] now[k]).len implies allowed(
+                    #[trigger] (now[k].addr + r),
+                ) by {
+                    assert(allowed(before[k].addr + r));
+                }
+            }
+        }
+    }
+
     /// one piece per run of blocks adjacent on the device
     pub fn locate(
         &self,
@@ -837,6 +953,11 @@ impl File {
 
 } // verus!
 impl File {
+    /// blocks it has on the device
+    pub fn held(&self) -> u32 {
+        self.blocks.held()
+    }
+
     pub fn blocks(&self, first: usize) -> impl Iterator<Item = &Block> {
         self.blocks.from(first)
     }

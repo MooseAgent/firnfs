@@ -32,6 +32,8 @@ pub enum Edit<N, D> {
     Link { ino: Ino, at: Link<N>, time: u64 },
     Write { ino: Ino, off: u64, data: D, time: u64 },
     Truncate { ino: Ino, len: u64, time: u64 },
+    /// zeros that take no space
+    Punch { ino: Ino, off: u64, len: u64, time: u64 },
     SetMeta { ino: Ino, meta: Meta },
     /// value None removes
     SetXattr { ino: Ino, name: N, value: Option<N>, time: u64 },
@@ -101,6 +103,18 @@ pub open spec fn spliced(data: Seq<u8>, off: nat, src: Seq<u8>) -> Seq<u8> {
         Seq::empty()
     };
     resized(data, off) + src + tail
+}
+
+pub open spec fn punched(data: Seq<u8>, off: nat, len: nat) -> Seq<u8> {
+    Seq::new(
+        data.len(),
+        |i: int|
+            if off <= i < off + len {
+                0u8
+            } else {
+                data[i]
+            },
+    )
 }
 
 pub open spec fn changed(n: Node, time: u64, by: Vol) -> Node {
@@ -269,6 +283,19 @@ pub open spec fn truncate(t: Tree, by: Vol, ino: Ino, len: u64, time: u64) -> Re
     }
 }
 
+/// up to a block edge or past end: tree never needs old data
+pub open spec fn punch(t: Tree, by: Vol, ino: Ino, off: u64, len: u64, time: u64) -> Result<Tree, Error> {
+    if let Err(e) = file_at(t, ino) {
+        Err(e)
+    } else if off + len > FILE_MAX {
+        Err(Error::TooBig)
+    } else if (off + len) % BLOCK as int != 0 && off + len < t[ino].data().len() {
+        Err(Error::Invalid)
+    } else {
+        Ok(t.insert(ino, with_data(t[ino], punched(t[ino].data(), off as nat, len as nat), time, by)))
+    }
+}
+
 pub open spec fn set_meta(t: Tree, by: Vol, ino: Ino, meta: Meta) -> Result<Tree, Error> {
     if !t.contains_key(ino) {
         Err(Error::NotFound)
@@ -322,6 +349,7 @@ pub open spec fn edit(t: Tree, by: Vol, e: SpecEdit) -> Result<Tree, Error> {
         Edit::Link { ino, at, time } => link(t, by, ino, at, time),
         Edit::Write { ino, off, data, time } => write(t, by, ino, off, data, time),
         Edit::Truncate { ino, len, time } => truncate(t, by, ino, len, time),
+        Edit::Punch { ino, off, len, time } => punch(t, by, ino, off, len, time),
         Edit::SetMeta { ino, meta } => set_meta(t, by, ino, meta),
         Edit::SetXattr { ino, name, value, time } => set_xattr(t, by, ino, name, value, time),
         Edit::Reap { ino } => reap(t, ino),

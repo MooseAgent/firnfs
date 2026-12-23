@@ -119,6 +119,14 @@ pub open spec fn truncate_by(s: Space, vol: Vol, ino: Ino, len: u64, time: u64, 
     }
 }
 
+pub open spec fn punch_by(s: Space, vol: Vol, ino: Ino, off: u64, len: u64, time: u64, fsetid: bool) -> Result<Space, Error> {
+    if !fsetid && lends(s, vol, ino) {
+        Err(Error::Privileged)
+    } else {
+        apply(s, Op::Edit { vol, edit: Edit::Punch { ino, off, len, time } })
+    }
+}
+
 pub proof fn plain_is_plain(mode: u32)
     ensures
         plain(plain(mode)) == plain(mode),
@@ -149,6 +157,7 @@ pub proof fn only_writes_rewrite(t: Tree, by: Vol, e: SpecEdit, i: Ino)
         match e {
             Edit::Write { ino, .. } => ino == i,
             Edit::Truncate { ino, .. } => ino == i,
+            Edit::Punch { ino, .. } => ino == i,
             _ => false,
         },
 {
@@ -177,6 +186,7 @@ pub proof fn set_id_bytes_are_kept(s: Space, vol: Vol, ino: Ino, off: u64, data:
     ensures
         pwrite_by(s, vol, ino, off, data, time, false) is Err,
         truncate_by(s, vol, ino, len, time, false) is Err,
+        punch_by(s, vol, ino, off, len, time, false) is Err,
 {
 }
 

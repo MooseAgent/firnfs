@@ -27,6 +27,15 @@ impl Block {
         Extent { addr: self.addr, len: self.len as u64 }
     }
 
+    /// 1, or 0 for a hole
+    fn held(&self) -> u32 {
+        if self.len == 0 {
+            0
+        } else {
+            1
+        }
+    }
+
     pub fn sum(&self) -> Sum {
         Sum { of: self.of, crc: self.crc }
     }
@@ -43,7 +52,9 @@ impl Block {
 /// chunks behind Arc: copy shares, change copies one
 pub struct Blocks {
     chunks: Vec<Arc<Vec<Block>>>,
-    len: usize,
+    len: u32,
+    /// not holes. nothing proved rests on it
+    held: u32,
 }
 
 spec fn at(chunks: Seq<Arc<Vec<Block>>>, k: int) -> Extent {
@@ -94,7 +105,7 @@ impl Blocks {
             blocks.inv(),
             blocks@ == Seq::<Extent>::empty(),
     {
-        let blocks = Blocks { chunks: Vec::new(), len: 0 };
+        let blocks = Blocks { chunks: Vec::new(), len: 0, held: 0 };
         assert(blocks@ =~= Seq::empty());
         blocks
     }
@@ -103,7 +114,7 @@ impl Blocks {
         ensures
             len == self@.len(),
     {
-        self.len
+        self.len as usize
     }
 
     pub fn get(&self, k: usize) -> (block: Block)
@@ -130,6 +141,7 @@ impl Blocks {
     {
         let (c, r) = (k / CHUNK, k % CHUNK);
         let chunk = edit(&mut self.chunks[c]);
+        self.held = self.held.wrapping_sub(chunk[r].held()).wrapping_add(block.held());
         chunk.set(r, block);
         assert(self@ =~= old(self)@.update(k as int, block.extent())) by {
             assert forall|j: int| 0 <= j < self.len implies at(self.chunks@, j) == old(self)@.update(k as int, block.extent())[j] by {
@@ -143,12 +155,13 @@ impl Blocks {
     pub fn push(&mut self, block: Block)
         requires
             old(self).inv(),
-            old(self)@.len() < usize::MAX,
+            old(self)@.len() < u32::MAX,
         ensures
             final(self).inv(),
             final(self)@ == old(self)@.push(block.extent()),
     {
-        let c = self.len / CHUNK;
+        let c = self.len as usize / CHUNK;
+        self.held = self.held.wrapping_add(block.held());
         if c == self.chunks.len() {
             let mut chunk = Vec::new();
             chunk.push(block);
@@ -173,9 +186,9 @@ impl Blocks {
             eq ==> forall|i: int| 0 <= i ==> alike(#[trigger] stored(self@, i), stored(other@, i)),
     {
         let count = if self.len > other.len {
-            self.len
+            self.len as usize
         } else {
-            other.len
+            other.len as usize
         };
         let even = self.len == other.len;
         let mut k: usize = 0;
@@ -208,13 +221,18 @@ impl Blocks {
         true
     }
 
+    #[verifier::external_body]
+    fn held_from(&self, first: usize) -> u32 {
+        self.from(first).map(Block::held).sum()
+    }
+
     /// chunk whole in both, one allocation
     pub fn shares(&self, other: &Blocks, c: usize) -> (yes: bool)
         ensures
             yes ==> (c + 1) * CHUNK <= self@.len() && (c + 1) * CHUNK <= other@.len() && forall|i: int|
                 c * CHUNK <= i < (c + 1) * CHUNK ==> #[trigger] self@[i] == other@[i],
     {
-        if c >= self.len / CHUNK || c >= other.len / CHUNK || c >= self.chunks.len() || c >= other.chunks.len() {
+        if c >= self.len as usize / CHUNK || c >= other.len as usize / CHUNK || c >= self.chunks.len() || c >= other.chunks.len() {
             return false;
         }
         let yes = shared(&self.chunks[c], &other.chunks[c]);
@@ -232,7 +250,7 @@ impl Blocks {
         ensures
             block.extent() == stored(self@, k as int),
     {
-        if k < self.len {
+        if k < self.len as usize {
             self.get(k)
         } else {
             HOLE
@@ -247,10 +265,11 @@ impl Blocks {
             final(self).inv(),
             final(self)@ == old(self)@.take(len as int),
     {
-        if len == self.len {
+        if len == self.len as usize {
             assert(self@ =~= old(self)@.take(len as int));
             return ;
         }
+        self.held = self.held.wrapping_sub(self.held_from(len));
         let whole = len / CHUNK;
         let rest = len % CHUNK;
         if rest == 0 {
@@ -260,7 +279,7 @@ impl Blocks {
             let chunk = edit(&mut self.chunks[whole]);
             chunk.truncate(rest);
         }
-        self.len = len;
+        self.len = len as u32;
         assert(self@ =~= old(self)@.take(len as int)) by {
             assert forall|j: int| 0 <= j < len implies at(self.chunks@, j) == old(self)@[j] by {
                 if j / CHUNK as int != whole as int {
@@ -273,6 +292,11 @@ impl Blocks {
 
 } // verus!
 impl Blocks {
+    /// of the file, on the device
+    pub fn held(&self) -> u32 {
+        self.held
+    }
+
     pub fn from(&self, first: usize) -> impl Iterator<Item = &Block> {
         let chunks = self.chunks.get(first / CHUNK..).unwrap_or_default();
         (chunks.iter().flat_map(|chunk| chunk.iter())).skip(first % CHUNK)
@@ -311,6 +335,7 @@ impl Clone for Blocks {
         Blocks {
             chunks: self.chunks.clone(),
             len: self.len,
+            held: self.held,
         }
     }
 }

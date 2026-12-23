@@ -58,9 +58,10 @@ fn restate(edits: &mut Vec<StoredEdit>, ino: Ino, old: Option<&Xattrs>, new: &Xa
 /// most runs in one record
 const RUNS: usize = 4096;
 
-/// one write per stretch. hole or short block ends it
+/// one write per stretch. hole or short block ends it. a block cut
+/// short is written as it was and cut again: its sum is of all of it
 fn writes(ino: Ino, time: u64, blocks: impl Iterator<Item = (usize, Block)>) -> Vec<StoredEdit> {
-    let mut all: Vec<(u64, Placed)> = Vec::new();
+    let mut all: Vec<(u64, Placed, Option<u64>)> = Vec::new();
     let mut end = None;
     for (k, block) in blocks {
         let off = k as u64 * BLOCK;
@@ -68,32 +69,39 @@ fn writes(ino: Ino, time: u64, blocks: impl Iterator<Item = (usize, Block)>) -> 
             continue;
         }
         let joins = end == Some(off);
-        let (addr, len) = (block.addr, block.len as u64);
-        end = (len == BLOCK).then_some(off + BLOCK);
+        let (addr, len) = (block.addr, block.of as u64);
+        end = (block.len as u64 == BLOCK).then_some(off + BLOCK);
+        let cut = (block.len < block.of).then_some(off + block.len as u64);
         match all.last_mut() {
-            Some((_, data)) if joins && data.runs.len() < RUNS => {
+            Some((_, data, short)) if joins && data.runs.len() < RUNS => {
                 match data.runs.last_mut() {
                     Some(run) if run.addr + run.len == addr => run.len += len,
                     _ => data.runs.push(Extent { addr, len }),
                 }
-                data.sums.push(block.sum);
+                data.sums.push(block.crc);
+                *short = cut;
             }
             _ => all.push((
                 off,
                 Placed {
                     runs: vec![Extent { addr, len }],
-                    sums: vec![block.sum],
+                    sums: vec![block.crc],
                 },
+                cut,
             )),
         }
     }
-    let write = |(off, data)| Edit::Write {
-        ino,
-        off,
-        data,
-        time,
+    let edits = |(off, data, cut): (u64, Placed, Option<u64>)| {
+        let write = Edit::Write {
+            ino,
+            off,
+            data,
+            time,
+        };
+        let cut = cut.map(|len| Edit::Truncate { ino, len, time });
+        [write].into_iter().chain(cut)
     };
-    all.into_iter().map(write).collect()
+    all.into_iter().flat_map(edits).collect()
 }
 
 fn end(edits: &[StoredEdit]) -> u64 {
@@ -101,6 +109,7 @@ fn end(edits: &[StoredEdit]) -> u64 {
         Some(Edit::Write { off, data, .. }) => {
             off + data.runs.iter().map(|run| run.len).sum::<u64>()
         }
+        Some(Edit::Truncate { len, .. }) => *len,
         _ => 0,
     }
 }

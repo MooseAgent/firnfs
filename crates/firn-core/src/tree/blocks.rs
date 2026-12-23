@@ -1,5 +1,5 @@
 use super::arc::{edit, shared};
-use crate::disk::Extent;
+use crate::disk::{Extent, Sum};
 use std::sync::Arc;
 use vstd::prelude::*;
 
@@ -12,17 +12,23 @@ pub const CHUNK: usize = 512;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Block {
     pub addr: u64,
+    /// of the first `of` bytes: what was written there. a truncation
+    /// leaves them as they are
+    pub crc: u32,
+    pub of: u16,
     /// bytes of the file in it
-    pub len: u32,
-    /// of the whole block, see `disk/sum.rs`
-    pub sum: u32,
+    pub len: u16,
 }
 
-const HOLE: Block = Block { addr: 0, len: 0, sum: 0 };
+pub const HOLE: Block = Block { addr: 0, crc: 0, of: 0, len: 0 };
 
 impl Block {
     pub open spec fn extent(self) -> Extent {
         Extent { addr: self.addr, len: self.len as u64 }
+    }
+
+    pub fn sum(&self) -> Sum {
+        Sum { of: self.of, crc: self.crc }
     }
 
     /// holes are one, whatever their address
@@ -30,7 +36,7 @@ impl Block {
         ensures
             yes ==> alike(self.extent(), other.extent()),
     {
-        self.len == other.len && (self.len == 0 || (self.addr == other.addr && self.sum == other.sum))
+        self.len == other.len && (self.len == 0 || (self.addr == other.addr && self.of == other.of && self.crc == other.crc))
     }
 }
 

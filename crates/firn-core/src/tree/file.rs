@@ -1,11 +1,11 @@
 #[cfg(verus_keep_ghost)]
 use super::blocks::{alike, stored};
-use super::blocks::{Block, Blocks, CHUNK};
+use super::blocks::{Block, Blocks, CHUNK, HOLE};
 #[cfg(verus_keep_ghost)]
 use crate::disk::below;
 #[cfg(verus_keep_ghost)]
 use crate::disk::{drawn_from, fits, gathered, gathered_push};
-use crate::disk::{Extent, Found, Piece};
+use crate::disk::{Extent, Found, Piece, Sum};
 use crate::model::BLOCK;
 #[cfg(verus_keep_ghost)]
 use crate::model::FILE_MAX;
@@ -489,7 +489,7 @@ impl File {
                 forall|k: int| before.len() <= k < self.blocks@.len() ==> (#[trigger] self.blocks@[k]).len == 0,
             decreases first - self.blocks@.len(),
         {
-            self.blocks.push(Block { addr: 0, len: 0, sum: 0 });
+            self.blocks.push(HOLE);
         }
         let ghost padded = self.blocks@;
         assert(self.blocks@ =~= laid(padded, first as int, at, 0));
@@ -516,12 +516,12 @@ impl File {
             };
             let k = first + i as usize;
             let nth = k - (start / BLOCK) as usize;
-            let sum = if nth < sums.len() {
+            let crc = if nth < sums.len() {
                 sums[nth]
             } else {
                 0
             };
-            let block = Block { addr: at.addr + done, len: len as u32, sum };
+            let block = Block { addr: at.addr + done, crc, of: len as u16, len: len as u16 };
             if k < self.blocks.len() {
                 self.blocks.set(k, block);
             } else {
@@ -566,7 +566,7 @@ impl File {
                 self.blocks.truncate(keep + 1);
                 let last = self.blocks.get(keep);
                 if last.len as u64 > rest {
-                    self.blocks.set(keep, Block { len: rest as u32, ..last });
+                    self.blocks.set(keep, Block { len: rest as u16, ..last });
                 }
             }
         }
@@ -673,7 +673,7 @@ impl File {
             self.size
         };
         let mut out: Vec<Piece> = Vec::new();
-        let mut sums: Vec<u32> = Vec::new();
+        let mut sums: Vec<Sum> = Vec::new();
         let mut at = start;
         proof {
             assert(gathered(out@, body) =~= all.subrange(start as int, at as int));
@@ -696,7 +696,7 @@ impl File {
             let ghost before = out@;
             if k < self.blocks.len() && r < self.blocks.get(k).len as u64 {
                 let first = self.blocks.get(k);
-                sums.push(first.sum);
+                sums.push(first.sum());
                 let mut run = if end - at < first.len as u64 - r {
                     end - at
                 } else {
@@ -734,7 +734,7 @@ impl File {
                     decreases end - at - run,
                 {
                     let block = self.blocks.get(next);
-                    sums.push(block.sum);
+                    sums.push(block.sum());
                     let more = if end - at - run < block.len as u64 {
                         end - at - run
                     } else {

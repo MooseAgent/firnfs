@@ -8,8 +8,8 @@ use vstd::prelude::*;
 
 verus! {
 
-/// a write's data: device runs in file order, and a sum of each block
-/// as it went to the device
+/// a write's data: device runs in file order, and a sum of what it
+/// puts in each block
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Placed {
     pub runs: Vec<Extent>,

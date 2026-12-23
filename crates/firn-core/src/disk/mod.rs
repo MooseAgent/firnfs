@@ -17,7 +17,7 @@ pub use file::{image_offset, FileDisk, Reader};
 #[cfg(verus_keep_ghost)]
 pub use piece::{drawn_from, fits, gathered, gathered_push, gathered_reads_drawn};
 pub use piece::{fetch, read_vec, span, Fault, Found, Piece};
-pub use sum::sums_of;
+pub use sum::{sums_of, Sum};
 
 /// waiting needs no device access
 pub struct Pending {

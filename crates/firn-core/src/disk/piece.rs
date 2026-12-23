@@ -2,7 +2,7 @@
 
 #[cfg(verus_keep_ghost)]
 use super::put_in;
-use super::{Disk, IoError};
+use super::{Disk, IoError, Sum};
 #[cfg(verus_keep_ghost)]
 use crate::model::zeros;
 use crate::model::BLOCK;
@@ -39,7 +39,7 @@ impl Piece {
 pub struct Found {
     pub pieces: Vec<Piece>,
     /// of each device block the pieces touch, in order
-    pub sums: Vec<u32>,
+    pub sums: Vec<Sum>,
 }
 
 /// why a read has no bytes
@@ -182,16 +182,16 @@ fn put(out: &mut [u8], at: usize, data: &[u8])
 /// Some(k): the k-th block from `at` differs from its sum. a wrong
 /// answer refuses a read, or lets damage by. it changes no byte
 #[verifier::external_body]
-fn damaged(blocks: &[u8], at: usize, len: usize, sums: &[u32], first: usize) -> (which: Option<usize>)
+fn damaged(blocks: &[u8], at: usize, len: usize, sums: &[Sum], first: usize) -> (which: Option<usize>)
     requires
         at + len <= blocks@.len(),
 {
-    let expected = sums.get(first..).unwrap_or_default().iter().copied();
-    let expected = expected.map(Some).chain(std::iter::repeat(None));
-    super::sum::sums(&blocks[at..at + len]).zip(expected).position(|(sum, expected)| Some(sum) != expected)
+    let mut expected = sums.get(first..).unwrap_or_default().iter();
+    let mut blocks = blocks[at..at + len].chunks(BLOCK as usize);
+    blocks.position(|block| !expected.next().is_some_and(|sum| sum.fits(block)))
 }
 
-fn checked(blocks: &[u8], at: usize, len: usize, from: u64, sums: &[u32], first: usize) -> (done: Result<(), Fault>)
+fn checked(blocks: &[u8], at: usize, len: usize, from: u64, sums: &[Sum], first: usize) -> (done: Result<(), Fault>)
     requires
         at + len <= blocks@.len(),
 {

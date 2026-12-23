@@ -1,4 +1,4 @@
-//! CRC-32C of a block, to tell damage from data. it catches any change
+//! CRC-32C of what was written to a block, to tell damage from data. it catches any change
 //! of up to three bits, any burst of up to 32, and misses one in four
 //! billion of the rest. nothing proved rests on it: a wrong sum fails a
 //! read, it never changes one
@@ -94,13 +94,32 @@ fn word(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"))
 }
 
-fn by_table(block: &[u8; SIZE]) -> u32 {
-    let mut crc = !0u32;
-    for at in (0..SIZE).step_by(8) {
-        let b = (word(block, at) ^ crc as u64).to_le_bytes();
-        crc = (0..8).fold(0, |crc, k| crc ^ TABLE[7 - k][b[k] as usize]);
+/// one stream, any length
+#[inline(always)]
+fn in_order(bytes: &[u8], step: impl Fn(u32, u64) -> u32) -> u32 {
+    let (words, rest) = bytes.split_at(bytes.len() & !7);
+    let crc = (0..words.len())
+        .step_by(8)
+        .fold(!0, |crc, at| step(crc, word(words, at)));
+    !rest.iter().fold(crc, |crc, byte| {
+        TABLE[0][((crc ^ *byte as u32) & 0xff) as usize] ^ (crc >> 8)
+    })
+}
+
+fn by_table(bytes: &[u8]) -> u32 {
+    in_order(bytes, |crc, word| {
+        let b = (word ^ crc as u64).to_le_bytes();
+        (0..8).fold(0, |crc, k| crc ^ TABLE[7 - k][b[k] as usize])
+    })
+}
+
+/// a whole block in three streams, less in one
+#[inline(always)]
+fn stepped(bytes: &[u8], step: impl Fn(u32, u64) -> u32) -> u32 {
+    match bytes.try_into() {
+        Ok(block) => in_lanes(block, step),
+        Err(_) => in_order(bytes, step),
     }
-    !crc
 }
 
 /// `step`: the processor's own instruction, eight bytes. it starts one
@@ -119,49 +138,53 @@ fn in_lanes(block: &[u8; SIZE], step: impl Fn(u32, u64) -> u32) -> u32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
-fn by_processor(block: &[u8; SIZE]) -> u32 {
+fn by_processor(bytes: &[u8]) -> u32 {
     use std::arch::x86_64::_mm_crc32_u64;
-    in_lanes(block, |crc, word| _mm_crc32_u64(crc as u64, word) as u32)
+    stepped(bytes, |crc, word| _mm_crc32_u64(crc as u64, word) as u32)
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "crc")]
-fn by_processor(block: &[u8; SIZE]) -> u32 {
+fn by_processor(bytes: &[u8]) -> u32 {
     use std::arch::aarch64::__crc32cd;
-    in_lanes(block, |crc, word| __crc32cd(crc, word))
+    stepped(bytes, |crc, word| __crc32cd(crc, word))
 }
 
-fn sum(block: &[u8; SIZE]) -> u32 {
+fn sum(bytes: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("sse4.2") {
         // SAFETY: just asked
-        return unsafe { by_processor(block) };
+        return unsafe { by_processor(bytes) };
     }
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("crc") {
         // SAFETY: just asked
-        return unsafe { by_processor(block) };
+        return unsafe { by_processor(bytes) };
     }
-    by_table(block)
+    by_table(bytes)
 }
 
-/// one per block of `data`, zeros completing the last
-pub fn sums(data: &[u8]) -> impl Iterator<Item = u32> + '_ {
-    data.chunks(SIZE).map(|part| match part.try_into() {
-        Ok(block) => sum(block),
-        Err(_) => {
-            let mut block = [0; SIZE];
-            block[..part.len()].copy_from_slice(part);
-            sum(&block)
-        }
-    })
+impl Sum {
+    /// `block`: all of it, as read
+    pub(super) fn fits(&self, block: &[u8]) -> bool {
+        (block.get(..self.of as usize)).is_some_and(|written| sum(written) == self.crc)
+    }
 }
 
 verus! {
 
+/// `crc` of a block's first `of` bytes. the rest is padding, which a
+/// power loss may leave as anything
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Sum {
+    pub of: u16,
+    pub crc: u32,
+}
+
+/// one for each block `data` begins
 #[verifier::external_body]
 pub fn sums_of(data: &[u8]) -> Vec<u32> {
-    sums(data).collect()
+    data.chunks(SIZE).map(sum).collect()
 }
 
 } // verus!
@@ -217,10 +240,18 @@ mod tests {
     }
 
     #[test]
-    fn a_short_block_ends_in_zeros() {
-        let mut whole = [0; SIZE];
-        whole[..100].copy_from_slice(&[9; 100]);
-        assert_eq!(sums(&[9; 100]).collect::<Vec<_>>(), [sum(&whole)]);
-        assert_eq!(sums(&[9; SIZE + 1]).count(), 2);
+    fn a_short_block_is_summed_as_far_as_it_was_written() {
+        let whole = block(3);
+        for of in [1, 7, 8, 100, 4095, 4096] {
+            let crc = sums_of(&whole[..of])[0];
+            assert_eq!(crc, by_table(&whole[..of]));
+            let sum = Sum { of: of as u16, crc };
+            let mut found = whole;
+            found[of..].fill(0xa5);
+            assert!(sum.fits(&found));
+            found[of - 1] ^= 1;
+            assert!(!sum.fits(&found));
+        }
+        assert_eq!(sums_of(&[9; SIZE + 1]).len(), 2);
     }
 }

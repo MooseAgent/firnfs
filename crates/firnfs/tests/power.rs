@@ -30,7 +30,7 @@ fn pages(file: u64, version: u64, len: usize) -> Vec<u8> {
 }
 
 fn length(version: u64) -> usize {
-    (version * 7919 % 30_000) as usize + 1
+    (version * 7919 % 30_000) as usize + 24
 }
 
 /// highest number an fsync confirmed

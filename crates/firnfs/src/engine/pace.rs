@@ -1,7 +1,7 @@
 //! writers held to what the device takes. a commit flushes all that was
 //! written before it, by anyone, so an fsync waits for what piles up
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,6 +35,8 @@ pub struct Pace {
     rate: AtomicU64,
     /// when the device has time for the next write
     next: Mutex<Instant>,
+    /// writes that wait now
+    held: AtomicU32,
     /// one at a time
     under_way: Mutex<Option<Flush>>,
 }
@@ -52,6 +54,7 @@ impl Default for Pace {
             flushed: AtomicU64::new(0),
             rate: AtomicU64::new(GUESS),
             next: Mutex::new(Instant::now()),
+            held: AtomicU32::new(0),
             under_way: Mutex::default(),
         }
     }
@@ -95,7 +98,13 @@ impl Pace {
             *next = turn + taken;
             turn - now
         };
+        self.held.fetch_add(1, Ordering::Relaxed);
         thread::sleep(wait.min(WAIT));
+        self.held.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn holds(&self) -> bool {
+        self.held.load(Ordering::Relaxed) > 0
     }
 
     pub fn flushes(&self) {

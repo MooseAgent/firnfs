@@ -98,6 +98,8 @@ impl Default for Tuning {
 /// how long a removed file may keep its blocks from a writer
 const LINGER: Duration = Duration::from_millis(2);
 const LINGERS: u32 = 10;
+/// while the device is behind
+const HELD: u32 = 500;
 
 /// a holder is done in microseconds, a sleeper wakes across cores
 const SPIN: Duration = Duration::from_micros(50);
@@ -328,16 +330,18 @@ impl Engine {
         &self,
         mut change: impl FnMut(&mut State) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        for _ in 0..LINGERS {
+        for round in 0..=HELD {
+            // its last writes may be held
+            let longest = if self.pace.holds() { HELD } else { LINGERS };
             let mut state = self.lock();
             match change(&mut state) {
-                Err(StoreError::NoSpace) if state.lingering > 0 => {}
+                Err(StoreError::NoSpace) if state.lingering > 0 && round < longest => {}
                 done => return done,
             }
             drop(state);
             thread::sleep(LINGER);
         }
-        change(&mut self.lock())
+        unreachable!("ends in its last round")
     }
 
     /// before a write of `len`, with no lock held

@@ -1,0 +1,18 @@
+# test       why. docs/limits.md has more on each
+generic/015  # dd is told of the full device at the write, and again at close
+generic/193  # a write to a set-id file is refused, its bits are not cleared
+generic/355  # the same, direct I/O
+generic/683  # the same, fallocate
+generic/684  # the same, punch hole
+generic/685  # the same, zero range
+generic/361  # mounts with type "fuse", which names no filesystem
+generic/409  # the same
+generic/410  # the same
+generic/411  # the same
+generic/426  # no file handles that outlive the kernel's cache
+generic/467  # the same
+generic/477  # the same
+generic/756  # the same
+generic/777  # the same
+generic/634  # times end in 2262
+generic/732  # mounts one device twice

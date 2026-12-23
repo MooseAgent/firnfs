@@ -399,6 +399,17 @@ fn watch(posts: Vec<Arc<Post>>) {
     }
 }
 
+/// unmounted. what a command returns then depends on how far that is
+fn gone(dev: RawFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd: dev,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one live entry
+    unsafe { libc::poll(&mut poll, 1, 0) == 1 && poll.revents & libc::POLLERR != 0 }
+}
+
 /// returns when connection is gone: count, and error if any
 fn work<S: Serve>(
     dev: RawFd,
@@ -438,7 +449,7 @@ fn work<S: Serve>(
             while let Some(cqe) = ring.pop() {
                 match -cqe.res {
                     0 => {}
-                    libc::ENOTCONN | libc::ECANCELED => return Ok(()),
+                    _ if gone(dev) => return Ok(()),
                     errno => return Err(io::Error::from_raw_os_error(errno)),
                 }
                 let entry = &mut entries[cqe.user_data as usize];
@@ -484,18 +495,23 @@ fn possible_cpus() -> usize {
     )
 }
 
-/// kernel uses `/dev/fuse` until every queue registers.
-/// set once a request came by a queue
-pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) -> Arc<AtomicBool> {
-    let carries = Arc::new(AtomicBool::new(false));
+/// kernel uses `/dev/fuse` until every queue registers. `carries`: set
+/// once a request came by a queue. `queues` end with the connection
+pub(crate) fn spawn<'a, S: Serve>(
+    queues: &'a thread::Scope<'a, '_>,
+    dev: RawFd,
+    server: &'a S,
+    carries: &'a AtomicBool,
+    required: bool,
+) {
     let posts: Vec<Arc<Post>> = (0..LANES * possible_cpus())
         .map(|_| Arc::default())
         .collect();
     for (lane, post) in posts.iter().enumerate() {
-        let (server, carries, post) = (Arc::clone(server), Arc::clone(&carries), Arc::clone(post));
+        let post = Arc::clone(post);
         let qid = (lane / LANES) as u16;
-        thread::spawn(move || {
-            let done = work(dev, qid, &*server, &carries, &post);
+        queues.spawn(move || {
+            let done = work(dev, qid, server, carries, &post);
             post.gone.store(true, Ordering::Relaxed);
             match done {
                 (_, Ok(())) => {}
@@ -515,5 +531,4 @@ pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) -> Ar
         });
     }
     thread::spawn(move || watch(posts));
-    carries
 }

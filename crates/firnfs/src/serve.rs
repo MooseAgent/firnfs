@@ -181,9 +181,9 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
     signals.watch(engine.clone(), at);
     ready(starter);
     let mount = Mount::new(engine.clone(), options.volume);
-    firn_fuse::serve(dev, Arc::new(mount), options.transport)?;
+    let served = firn_fuse::serve(dev, Arc::new(mount), options.transport);
     (engine.rest()).map_err(|e| format!("last commit of {}: {e}", image.display()))?;
-    Ok(())
+    Ok(served?)
 }
 
 /// umount(8) returns before the server's last commit

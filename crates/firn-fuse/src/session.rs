@@ -220,18 +220,16 @@ fn buffer() -> Vec<u8> {
 const LINGER: Duration = Duration::from_millis(1);
 
 /// under queues `/dev/fuse` brings only forgets: read lazily
+#[derive(Default)]
 struct Leftovers {
-    carries: Option<Arc<AtomicBool>>,
+    carries: AtomicBool,
     turn: Mutex<()>,
 }
 
 fn read_and_answer<S: Serve>(dev: RawFd, server: &S, rest: &Leftovers) -> io::Result<()> {
     let (mut request, mut reply) = (buffer(), vec![0u8; MAX_IO]);
     loop {
-        let queued = rest
-            .carries
-            .as_ref()
-            .is_some_and(|carries| carries.load(Ordering::Relaxed));
+        let queued = rest.carries.load(Ordering::Relaxed);
         // one reader, pausing between reads: forgets batch
         let turn = queued.then(|| {
             rest.turn
@@ -251,8 +249,10 @@ fn read_and_answer<S: Serve>(dev: RawFd, server: &S, rest: &Leftovers) -> io::Re
     }
 }
 
-pub fn serve<S: Serve>(dev: OwnedFd, server: Arc<S>, options: Options) -> io::Result<()> {
-    let dev = dev.as_raw_fd();
+/// until unmounted. no request is being answered after it, and `device`
+/// was open for the last of them
+pub fn serve<S: Serve>(device: OwnedFd, server: Arc<S>, options: Options) -> io::Result<()> {
+    let dev = device.as_raw_fd();
     server.attach(Kernel(dev));
     // kernel sends INIT first
     let mut request = buffer();
@@ -264,19 +264,19 @@ pub fn serve<S: Serve>(dev: OwnedFd, server: Arc<S>, options: Options) -> io::Re
         return Err(io::Error::other("the kernel did not start with INIT"));
     }
     let offered = init(dev, &first, body, options)?;
-    let carries = offered.then(|| uring::spawn(dev, &server, options.require_io_uring));
     if !offered {
         server.say("requests go over /dev/fuse, which makes small files several times slower than io_uring; on Linux 6.14 or later, before mounting: echo Y > /sys/module/fuse/parameters/enable_uring");
     }
-    let rest = Leftovers {
-        carries,
-        turn: Mutex::default(),
-    };
+    let rest = Leftovers::default();
     drop(request);
-    // what io_uring does not carry still comes here
-    thread::scope(|readers| {
+    thread::scope(|threads| {
+        if offered {
+            let required = options.require_io_uring;
+            uring::spawn(threads, dev, &*server, &rest.carries, required);
+        }
+        // what io_uring does not carry still comes here
         let readers: Vec<_> = (0..READERS)
-            .map(|_| readers.spawn(|| read_and_answer(dev, &*server, &rest)))
+            .map(|_| threads.spawn(|| read_and_answer(dev, &*server, &rest)))
             .collect();
         (readers.into_iter())
             .map(|reader| reader.join().expect("reader panicked"))

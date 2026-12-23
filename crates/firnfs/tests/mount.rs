@@ -913,9 +913,56 @@ fn fallocate_moves_the_end_of_a_file() {
     assert_eq!(fs::read(&path).unwrap(), expected);
     assert_eq!(fallocate(0, 4096, 4096), Ok(()));
     assert_eq!(len(), 1 << 20);
-    let punch = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
-    assert_eq!(fallocate(punch, 0, 4096), Err(libc::EOPNOTSUPP));
+    let shift = libc::FALLOC_FL_COLLAPSE_RANGE;
+    assert_eq!(fallocate(shift, 0, 4096), Err(libc::EOPNOTSUPP));
     assert_eq!(fs::read(&path).unwrap(), expected);
+}
+
+#[test]
+fn punched_ranges_read_zero_and_hold_no_blocks() {
+    let Some(mut bench) = Bench::new("punch") else {
+        return;
+    };
+    bench.mount();
+    let path = bench.mnt().join("f");
+    let mut expected: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8 + 1).collect();
+    fs::write(&path, &expected).unwrap();
+    let held = |path: &Path| fs::metadata(path).unwrap().blocks() / 8;
+    assert_eq!(held(&path), 10);
+    bench.seal(1);
+    let copy = bench.vol(bench.fork(1)).join("f");
+    let file = OpenOptions::new().write(true).open(&copy).unwrap();
+    let zero = |mode, from: usize, to: usize, expected: &mut Vec<u8>| {
+        // SAFETY: open descriptor
+        let done =
+            unsafe { libc::fallocate(file.as_raw_fd(), mode, from as i64, (to - from) as i64) };
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+        if mode & libc::FALLOC_FL_KEEP_SIZE == 0 && to > expected.len() {
+            expected.resize(to, 0);
+        }
+        let end = to.min(expected.len());
+        expected[from.min(end)..end].fill(0);
+        assert!(fs::read(&copy).unwrap() == *expected, "{from}..{to}");
+    };
+    let punch = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+    // whole blocks, inside one, across edges, over the end
+    zero(punch, 4096, 12288, &mut expected);
+    assert_eq!(held(&copy), 8);
+    zero(punch, 13000, 13100, &mut expected);
+    assert_eq!(held(&copy), 8);
+    zero(punch, 17000, 25000, &mut expected);
+    assert_eq!(held(&copy), 7);
+    zero(punch, 36000, 50_000, &mut expected);
+    assert_eq!(held(&copy), 6);
+    zero(libc::FALLOC_FL_ZERO_RANGE, 30_000, 60_000, &mut expected);
+    assert_eq!(held(&copy), 5);
+    // parent keeps its data
+    assert_eq!(held(&path), 10);
+    drop(file);
+    bench.unmount();
+    bench.mount();
+    assert!(fs::read(&copy).unwrap() == expected);
+    assert_eq!(held(&copy), 5);
 }
 
 /// kernel caches listings: every change must show

@@ -90,15 +90,20 @@ pub fn attr(ino: Ino, node: &Node) -> Attr {
         atime,
     } = node.meta;
     let ((asecs, ansec), (secs, nsec), (csecs, cnsec)) = (split(atime), split(mtime), split(ctime));
-    let (size, nlink) = match &node.body {
-        Body::File(file) => (file.len(), node.links.len() as u32),
+    let (size, blocks, nlink) = match &node.body {
+        // never 0: `tar -S` reads no data then, and the kernel may hold
+        // some it has not sent
+        Body::File(file) => {
+            let sectors = file.held() as u64 * (BLOCK / 512);
+            (file.len(), sectors.max(1), node.links.len() as u32)
+        }
         // 1, as btrfs: says nothing of subdirectory count
-        Body::Dir(_) => (0, (ino == ROOT || !node.links.is_empty()) as u32),
+        Body::Dir(_) => (0, 0, (ino == ROOT || !node.links.is_empty()) as u32),
     };
     Attr {
         ino,
         size,
-        blocks: size.div_ceil(512),
+        blocks,
         atime: asecs,
         mtime: secs,
         ctime: csecs,

@@ -465,6 +465,36 @@ impl State {
         Ok(())
     }
 
+    /// zeros from `from` to `to` or the end, as holes where whole blocks are
+    pub fn punch(
+        &mut self,
+        vol: Vol,
+        ino: Ino,
+        (from, to): (u64, u64),
+        time: u64,
+        fsetid: bool,
+    ) -> Result<(), StoreError> {
+        let Some(Body::File(file)) = self.node(vol, ino).map(|node| &node.body) else {
+            return Err(StoreError::Fs(Error::NotFound));
+        };
+        let edge = match to < file.len() {
+            true => (to - to % BLOCK).max(from),
+            false => to,
+        };
+        // the block `to` is in keeps what is after it
+        if edge < to {
+            let zeros = vec![0; (to - edge) as usize];
+            self.write(vol, ino, edge, &zeros, time, fsetid)?;
+        }
+        if edge == from {
+            return Ok(());
+        }
+        let freed = self.letting_go(vol, ino, from.div_ceil(BLOCK)..edge.div_ceil(BLOCK));
+        self.retrying(|state| (state.store).punch(vol, ino, from, edge - from, time, fsetid))?;
+        self.released += freed;
+        Ok(())
+    }
+
     pub fn fork(&mut self, from: Vol, wanted: Option<Vol>) -> Result<Vol, StoreError> {
         let to = wanted.unwrap_or(self.next_vol);
         if self.dropped.contains(&to) {

@@ -575,7 +575,8 @@ impl Mount {
         self.attr_out(&state, key)
     }
 
-    /// reserves nothing. wire has no caller flag: plain caller
+    /// reserves nothing. wire has no caller flag: plain caller. kernel
+    /// has sent the pages in the range first
     fn fallocate(&self, header: &InHeader, range: &FallocateIn) -> Result<(), Errno> {
         let end = (range.offset.checked_add(range.length)).ok_or(libc::EFBIG)?;
         let key = self.key(header.nodeid)?;
@@ -585,11 +586,19 @@ impl Mount {
         let Body::File(file) = &state.node(vol, ino).ok_or(libc::ENOENT)?.body else {
             return Err(libc::EISDIR);
         };
-        match range.mode as i32 {
-            0 if end > file.len() => state.truncate(vol, ino, end, now(), false).map_err(errno),
-            0 | libc::FALLOC_FL_KEEP_SIZE => Ok(()),
-            _ => Err(libc::EOPNOTSUPP),
+        let mode = range.mode as i32;
+        let grows = mode & libc::FALLOC_FL_KEEP_SIZE == 0 && end > file.len();
+        match mode & !libc::FALLOC_FL_KEEP_SIZE {
+            0 => {}
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_ZERO_RANGE => {
+                (state.punch(vol, ino, (range.offset, end), now(), false)).map_err(errno)?;
+            }
+            _ => return Err(libc::EOPNOTSUPP),
         }
+        if grows {
+            (state.truncate(vol, ino, end, now(), false)).map_err(errno)?;
+        }
+        Ok(())
     }
 
     /// None: top directory

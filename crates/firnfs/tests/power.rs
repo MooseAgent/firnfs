@@ -5,8 +5,10 @@ mod bench;
 
 use bench::device::{Attached, Broken};
 use bench::{Bench, Rng};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -171,8 +173,26 @@ fn what_an_fsync_confirmed_survives_a_power_cut_at_any_time() {
     drop(attached);
 }
 
-/// an fsync that did not reach the device never says it did, and the
-/// image keeps what earlier ones confirmed
+/// past the kernel's cache
+fn read_direct(path: &Path) -> Vec<u8> {
+    let layout = Layout::from_size_align(1 << 20, PAGE).unwrap();
+    let mut file = (OpenOptions::new().read(true))
+        .custom_flags(libc::O_DIRECT)
+        .open(path)
+        .unwrap();
+    // SAFETY: size is not 0. zeroed bytes, freed below, used in between
+    unsafe {
+        let start = alloc_zeroed(layout);
+        let len = file.read(std::slice::from_raw_parts_mut(start, layout.size()));
+        let got = std::slice::from_raw_parts(start, *len.as_ref().unwrap_or(&0)).to_vec();
+        dealloc(start, layout);
+        len.unwrap();
+        got
+    }
+}
+
+/// an fsync that did not reach the device never says it did, every file
+/// can still be read, and the image keeps what earlier ones confirmed
 #[test]
 fn a_device_that_breaks_confirms_nothing_more() {
     for (kind, broken) in [
@@ -210,11 +230,24 @@ fn a_device_that_breaks_confirms_nothing_more() {
         for n in 20..25 {
             assert!(save(n).is_err(), "{kind} fail, and an fsync succeeds");
         }
-        // what is in memory still reads
-        assert_eq!(fs::read(file(3)).unwrap(), pages(3, 3, length(3)));
+        let readable = || {
+            for n in 0..20 {
+                assert_eq!(read_direct(&file(n)), pages(n, n, length(n)));
+            }
+            assert!(fs::read_dir(bench.mnt()).unwrap().count() >= 20);
+        };
+        readable();
         // the device works again. what it missed is unknown: no more changes
         attached.device.breaks(Broken::default());
         assert!(save(25).is_err());
+        readable();
+        // the interval's thread says so
+        let start = Instant::now();
+        let said = || fs::read_to_string(bench.root.join("said")).unwrap();
+        while !said().contains("Input/output error") {
+            assert!(start.elapsed() < Duration::from_secs(10), "{}", said());
+            thread::sleep(Duration::from_millis(10));
+        }
         let start = Instant::now();
         bench.kill();
         assert!(start.elapsed() < Duration::from_secs(5));

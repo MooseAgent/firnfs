@@ -52,7 +52,8 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
+            final(self)@ == old(self)@,
             final(self).inv(),
             done is Ok ==> {
                 &&& !final(self).failed()
@@ -101,6 +102,9 @@ impl<D: Disk> Store<D> {
             let ghost before = *self;
             if self.disk.write(to, piece.as_slice(), Ghost(|c: Crashed| recovered(c) == Some(sure))).is_err() {
                 self.failed = true;
+                proof {
+                    self.log_write_failed(&before, to as int, piece@.len());
+                }
                 return Err(StoreError::Io);
             }
             self.loose = true;
@@ -124,7 +128,8 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
+            final(self)@ == old(self)@,
             final(self).inv(),
             ticket is Ok ==> {
                 &&& !final(self).failed()

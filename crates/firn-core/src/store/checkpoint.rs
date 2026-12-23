@@ -132,7 +132,7 @@ impl<D: Disk> Store<D> {
                     &&& final(self).durable() == old(self).durable() + old(self).flushing()
                     &&& final(self).pending() == old(self).pending()
                 },
-                Err(_) => final(self).failed(),
+                Err(_) => final(self).failed() && final(self).leaves(old(self)) && final(self)@ == old(self)@,
             },
     {
         if self.drain().is_err() {
@@ -171,7 +171,7 @@ impl<D: Disk> Store<D> {
                     &&& final(self).flushing() == old(self).flushing()
                     &&& final(self).pending() == old(self).pending()
                 },
-                Err(_) => final(self).failed(),
+                Err(_) => final(self).failed() && final(self).leaves(old(self)) && final(self)@ == old(self)@,
             },
     {
         // whatever is being built beside: this comes first
@@ -183,6 +183,7 @@ impl<D: Disk> Store<D> {
             self.image.space_is_replay(self.all(), body);
         }
         let (image, log, Ghost(ops)) = restate(self.image.volumes(Ghost(self.all()), Ghost(body)), self.layout, Ghost(body))?;
+        assert(self.image.inv(self.all(), body));
         if self.head.seq >= u64::MAX - 1 {
             self.failed = true;
             return Err(StoreError::Io);
@@ -244,12 +245,13 @@ impl<D: Disk> Store<D> {
                     &&& forall|k: int| 0 <= k < from ==> #[trigger] now[at + k] == was[at + k]
                     &&& forall|k: int| 0 <= k < bytes@.len() ==> #[trigger] now[at + from + k] == bytes@[k]
                 },
-                Err(_) => final(self).failed,
+                Err(_) => final(self).failed && final(self).leaves(old(self)) && final(self)@ == old(self)@,
             },
     {
         let ghost idle = self.disk.model();
         self.lay_beside(bytes, from, Ghost(allowed))?;
         let ghost written = self.disk.model();
+        assert(self.image.inv(self.all(), written.body));
         if self.disk.sync().is_err() {
             self.failed = true;
             return Err(StoreError::Io);
@@ -308,7 +310,7 @@ impl<D: Disk> Store<D> {
                     &&& final(self).flushing() == Seq::<SpecOp>::empty()
                     &&& final(self).pending() == Seq::<SpecOp>::empty()
                 },
-                Err(_) => final(self).failed(),
+                Err(_) => final(self).failed() && final(self).leaves(old(self)) && final(self)@ == old(self)@,
             },
     {
         let other = 1 - self.head.half;
@@ -350,6 +352,7 @@ impl<D: Disk> Store<D> {
                 crash_keeps_or_takes(moved, c, self.slot, self.head, self.base@, self.last@, Some((next, ops, none)));
             }
         }
+        assert(self.image.inv(self.all(), body));
         if self.disk.write_head(1 - self.slot, bytes.as_slice(), Ghost(allowed)).is_err() {
             self.failed = true;
             return Err(StoreError::Io);

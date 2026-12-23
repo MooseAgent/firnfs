@@ -91,7 +91,7 @@ impl<D: Disk> Store<D> {
                     old(self).durable() + old(self).flushing(),
                 )) ==> #[trigger] allowed(c),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             final(self).inv(),
             !final(self).failed() ==> final(self).durable() == old(self).durable() && final(self).flushing() == old(
                 self,
@@ -101,11 +101,13 @@ impl<D: Disk> Store<D> {
                     Space,
                     Error,
                 >(final(self)@),
-                Err(_) => final(self).failed() || (final(self)@ == old(self)@ && final(self).pending() == old(
+                Err(_) => final(self)@ == old(self)@ && (final(self).failed() || final(self).pending() == old(
                     self,
                 ).pending()),
             },
     {
+        // contracts say enough
+        hide(Store::inv);
         self.open(vol)?;
         let size = self.size(vol, ino)?;
         if data.len() as u64 > FILE_MAX || off > FILE_MAX - data.len() as u64 {
@@ -176,11 +178,12 @@ impl<D: Disk> Store<D> {
                     old(self).durable() + old(self).flushing(),
                 )) ==> #[trigger] allowed(c),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             final(self).inv(),
-            !final(self).failed() ==> final(self)@ == old(self)@ && final(self).durable() == old(self).durable()
-                && final(self).flushing() == old(self).flushing() && final(self).pending() == old(self).pending()
-                && final(self).room() == old(self).room(),
+            final(self)@ == old(self)@,
+            !final(self).failed() ==> final(self).durable() == old(self).durable() && final(self).flushing() == old(
+                self,
+            ).flushing() && final(self).pending() == old(self).pending() && final(self).room() == old(self).room(),
             out matches Ok((runs, starts)) ==> {
                 &&& !final(self).failed()
                 &&& staged(runs@, starts@, data@, final(self).disk.model().body)
@@ -279,7 +282,7 @@ impl<D: Disk> Store<D> {
                     old(self).durable() + old(self).flushing(),
                 )) ==> #[trigger] allowed(c),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             final(self).inv(),
             !final(self).failed() ==> final(self).durable() == old(self).durable() && final(self).flushing() == old(
                 self,
@@ -293,7 +296,7 @@ impl<D: Disk> Store<D> {
                     whole@,
                     time,
                 ),
-                Err(_) => final(self).failed() || (final(self)@ == old(self)@ && final(self).pending() == old(
+                Err(_) => final(self)@ == old(self)@ && (final(self).failed() || final(self).pending() == old(
                     self,
                 ).pending()),
             },
@@ -323,11 +326,11 @@ impl<D: Disk> Store<D> {
             old(self).inv(),
             data.len() > 0,
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             final(self).inv(),
             match done {
                 Ok(()) => pwrite_by(old(self)@, vol, ino, off, data@, time, fsetid) == Ok::<Space, Error>(final(self)@),
-                Err(_) => final(self).failed() || (final(self)@ == old(self)@ && final(self).pending() == old(
+                Err(_) => final(self)@ == old(self)@ && (final(self).failed() || final(self).pending() == old(
                     self,
                 ).pending()),
             },
@@ -351,7 +354,7 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             final(self).inv(),
             match done {
                 Ok(()) => truncate_by(old(self)@, vol, ino, len, time, fsetid) == Ok::<Space, Error>(final(self)@),
@@ -372,7 +375,7 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             final(self).inv(),
             match done {
                 Ok(()) => punch_by(old(self)@, vol, ino, off, len, time, fsetid) == Ok::<Space, Error>(final(self)@),
@@ -393,7 +396,7 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             final(self).inv(),
             match done {
                 Ok(()) => reserve_by(old(self)@, vol, ino, off, len, time, fsetid) == Ok::<Space, Error>(final(self)@),

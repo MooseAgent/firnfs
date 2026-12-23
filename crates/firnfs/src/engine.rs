@@ -275,6 +275,14 @@ impl Engine {
         })
     }
 
+    /// what went wrong, in the device's words if it was the device
+    pub fn cause(&self, e: &StoreError) -> String {
+        match (e, self.reader.trouble()) {
+            (StoreError::Io, Some(trouble)) => format!("{e}: {trouble}"),
+            _ => e.to_string(),
+        }
+    }
+
     /// shared file: (owner, ino), one kernel inode for all forks
     pub fn key(&self, state: &State, vol: Vol, ino: Ino) -> Option<Key> {
         let node = state.node(vol, ino)?;

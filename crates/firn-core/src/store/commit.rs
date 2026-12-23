@@ -68,7 +68,7 @@ impl<D: Disk> Store<D> {
                     || recovered(c) == Some(old(self).durable() + old(self).flushing() + old(self).pending()))
                     ==> #[trigger] allowed(c),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             final(self).inv(),
             match ticket {
                 Ok(Some(_)) => {
@@ -91,7 +91,7 @@ impl<D: Disk> Store<D> {
                     &&& final(self).idle() == old(self).idle()
                     &&& old(self).idle() ==> old(self).pending() == Seq::<SpecOp>::empty()
                 },
-                Err(_) => final(self).failed(),
+                Err(_) => final(self).failed() && final(self)@ == old(self)@,
             },
     {
         if self.failed {
@@ -195,7 +195,7 @@ impl<D: Disk> Store<D> {
                     old(self).durable() + old(self).carried(),
                 ) || recovered(c) == Some(old(self).durable() + old(self).pending())) ==> #[trigger] allowed(c),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             match done {
                 Ok(()) => {
                     &&& !final(self).failed
@@ -221,14 +221,15 @@ impl<D: Disk> Store<D> {
                     &&& final(self).flushing() + final(self).pending() == old(self).pending()
                     &&& !whole ==> final(self).flushing() == old(self).carried()
                 },
-                Err(_) => final(self).failed && final(self).inv(),
+                Err(_) => final(self).failed && final(self).inv() && final(self)@ == old(self)@,
             },
     {
+        let ghost idle = self.disk.model();
+        assert(self.image.inv(self.all(), idle.body));
         if self.head.seq >= u64::MAX - 1 {
             self.failed = true;
             return Err(StoreError::Io);
         }
-        let ghost idle = self.disk.model();
         let ghost none = Seq::<SpecStoredOp>::empty();
         let ghost (kept, mid, fresh) = (self.kept(), self.held_ops@, self.pend_ops@);
         let mut tail: Vec<u8> = Vec::with_capacity(self.held.len() + self.pend.len());
@@ -257,6 +258,9 @@ impl<D: Disk> Store<D> {
         }
         if self.disk.write(at, tail.as_slice(), Ghost(allowed)).is_err() {
             self.failed = true;
+            proof {
+                self.log_write_failed(old(self), at as int, tail@.len());
+            }
             return Err(StoreError::Io);
         }
         let ghost logged = *self;
@@ -303,7 +307,7 @@ impl<D: Disk> Store<D> {
                     old(self).durable() + old(self).carried(),
                 ) || recovered(c) == Some(old(self).durable() + old(self).pending())) ==> #[trigger] allowed(c),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             match done {
                 Ok(()) => {
                     &&& !final(self).failed
@@ -327,7 +331,7 @@ impl<D: Disk> Store<D> {
                         old(self).pend_ops@
                     }
                 },
-                Err(_) => final(self).failed && final(self).inv(),
+                Err(_) => final(self).failed && final(self).inv() && final(self)@ == old(self)@,
             },
     {
         let ghost written = self.disk.model();
@@ -364,6 +368,7 @@ impl<D: Disk> Store<D> {
             self.staged(written, next, tip);
             self.crash_takes(moved, next, tip, allowed);
         }
+        assert(self.image.inv(self.all(), body));
         if self.disk.write_head(1 - self.slot, bytes.as_slice(), Ghost(allowed)).is_err() {
             self.failed = true;
             return Err(StoreError::Io);
@@ -642,7 +647,7 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             final(self).inv(),
             match done {
                 Ok(()) => {
@@ -651,7 +656,7 @@ impl<D: Disk> Store<D> {
                     &&& final(self).pending() == old(self).pending()
                     &&& final(self).durable() + final(self).flushing() == old(self).durable() + old(self).flushing()
                 },
-                Err(_) => final(self).failed(),
+                Err(_) => final(self).failed() && final(self)@ == old(self)@,
             },
     {
         if self.failed {
@@ -660,6 +665,7 @@ impl<D: Disk> Store<D> {
         if !self.waiting || flushed.store != self.id || flushed.serial != self.serial {
             return Ok(());
         }
+        assert(self.image.inv(self.all(), self.disk.model().body));
         if flushed.done.is_err() {
             self.failed = true;
             return Err(StoreError::Io);
@@ -686,7 +692,7 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             final(self).inv(),
             match done {
                 Ok(()) => {
@@ -699,7 +705,7 @@ impl<D: Disk> Store<D> {
                     &&& old(self).idle() ==> final(self).carried() == old(self).carried()
                     &&& !old(self).idle() ==> final(self).ripe() && final(self).carried() == final(self).pending()
                 },
-                Err(_) => final(self).failed(),
+                Err(_) => final(self).failed() && final(self)@ == old(self)@,
             },
     {
         if self.failed {
@@ -715,6 +721,7 @@ impl<D: Disk> Store<D> {
         }
         let ghost d = self.disk.model();
         let ghost (kept, batch) = (self.kept(), self.batch());
+        assert(self.image.inv(self.all(), d.body));
         if self.disk.sync().is_err() {
             self.failed = true;
             return Err(StoreError::Io);
@@ -745,7 +752,7 @@ impl<D: Disk> Store<D> {
                     || recovered(c) == Some(old(self).durable() + old(self).flushing() + old(self).pending()))
                     ==> #[trigger] allowed(c),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             final(self).inv(),
             match done {
                 Ok(()) => {
@@ -756,7 +763,7 @@ impl<D: Disk> Store<D> {
                     &&& final(self).flushing() == Seq::<SpecOp>::empty()
                     &&& final(self).pending() == Seq::<SpecOp>::empty()
                 },
-                Err(_) => final(self).failed(),
+                Err(_) => final(self).failed() && final(self)@ == old(self)@,
             },
     {
         // contracts say enough

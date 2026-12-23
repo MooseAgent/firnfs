@@ -282,7 +282,8 @@ pub open spec fn put_in(old: Seq<u8>, at: int, data: Seq<u8>) -> Seq<u8> {
     old.subrange(0, at) + data + old.subrange(at + data.len(), old.len() as int)
 }
 
-/// write must prove its crash states are in `allowed`
+/// write must prove its crash states are in `allowed`. an error leaves
+/// what is read as it was, but for the bytes that were to be written
 pub trait Disk: Sized {
     spec fn model(&self) -> DiskView;
 
@@ -321,6 +322,11 @@ pub trait Disk: Sized {
                 old(self).model().write(off as int, data@).may_crash_to(c) ==> #[trigger] allowed(c),
         ensures
             done is Ok ==> final(self).model() == old(self).model().write(off as int, data@),
+            done is Err ==> exists|found: Seq<u8>|
+                found.len() == data@.len() && final(self).model().body == #[trigger] old(self).model().write(
+                    off as int,
+                    found,
+                ).body,
     ;
 
     /// `data`, then `pad` zeros, as one write: a whole block needs no read first
@@ -341,6 +347,11 @@ pub trait Disk: Sized {
                 off as int,
                 data@ + Seq::new(pad as nat, |i: int| 0u8),
             ),
+            done is Err ==> exists|found: Seq<u8>|
+                found.len() == data@.len() + pad && final(self).model().body == #[trigger] old(self).model().write(
+                    off as int,
+                    found,
+                ).body,
     ;
 
     /// one write per slot between flushes, none during
@@ -355,11 +366,13 @@ pub trait Disk: Sized {
                 old(self).model().write_head(slot as int, head@).may_crash_to(c) ==> #[trigger] allowed(c),
         ensures
             done is Ok ==> final(self).model() == old(self).model().write_head(slot as int, head@),
+            final(self).model().body == old(self).model().body,
     ;
 
     fn sync(&mut self) -> (done: Result<(), IoError>)
         ensures
             done is Ok ==> final(self).model() == old(self).model().sync(),
+            final(self).model().body == old(self).model().body,
     ;
 
     /// trusted: `pending` returns Ok only once the flush is done

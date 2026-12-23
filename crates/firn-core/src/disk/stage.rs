@@ -60,8 +60,11 @@ struct Pieces {
     spare: Vec<Vec<u8>>,
     /// threads that wait for a piece to leave
     waiters: usize,
-    /// a write failed: every later flush says so
-    failed: bool,
+    /// refused by the device: every later write and flush fails, and
+    /// reads find them here
+    lost: Vec<Arc<Chunk>>,
+    /// what the device said last when it failed something
+    trouble: Option<i32>,
     closed: bool,
 }
 
@@ -78,6 +81,13 @@ impl Pieces {
     fn worth_a_thread(&self) -> bool {
         let large = |chunk: &Arc<Chunk>| chunk.bytes.len() >= PIECE / 2;
         self.ready.front().is_some_and(large) || self.ready.len() > WAITING / 8
+    }
+
+    fn intact(&self) -> io::Result<()> {
+        match self.lost.is_empty() {
+            true => Ok(()),
+            false => Err(failed()),
+        }
     }
 
     /// a chunk up to `serial` is still on its way
@@ -126,9 +136,7 @@ impl Stage {
         while pieces.closed_ones().any(|chunk| chunk.touches(at, len)) {
             pieces = self.write_one(pieces, u64::MAX);
         }
-        if pieces.failed {
-            return Err(failed());
-        }
+        pieces.intact()?;
         // a copy would buy nothing
         if len >= PIECE / 2 && pad == 0 {
             if (pieces.open.as_ref()).is_some_and(|open| open.touches(at, len)) {
@@ -138,7 +146,7 @@ impl Stage {
             } else {
                 drop(pieces);
             }
-            return self.file.write_all_at(data, at);
+            return self.note(self.file.write_all_at(data, at));
         }
         let grows = (pieces.open.as_ref())
             .is_some_and(|open| open.end() == at && open.bytes.len() + len <= PIECE);
@@ -171,10 +179,7 @@ impl Stage {
         // before the file: a piece that leaves meanwhile is there by then
         let staged: Vec<Arc<Chunk>> = {
             let pieces = self.pieces();
-            if pieces.failed {
-                return Err(failed());
-            }
-            let mut staged: Vec<_> = (pieces.closed_ones())
+            let mut staged: Vec<_> = (pieces.closed_ones().chain(&pieces.lost))
                 .filter(|chunk| chunk.touches(at, len))
                 .cloned()
                 .collect();
@@ -191,7 +196,7 @@ impl Stage {
             }
             staged
         };
-        self.file.read_exact_at(out, at)?;
+        self.note(self.file.read_exact_at(out, at))?;
         for chunk in staged {
             chunk.overlay(at, out);
         }
@@ -213,12 +218,13 @@ impl Stage {
         };
         pieces.leaving.push(chunk.clone());
         drop(pieces);
-        let done = self.file.write_all_at(&chunk.bytes, chunk.at);
+        let done = self.note(self.file.write_all_at(&chunk.bytes, chunk.at));
         let mut pieces = self.pieces();
         pieces.leaving.retain(|other| !Arc::ptr_eq(other, &chunk));
-        pieces.failed |= done.is_err();
-        // a reader may still hold it
-        if let Ok(mut chunk) = Arc::try_unwrap(chunk) {
+        if done.is_err() {
+            pieces.lost.push(chunk);
+        } else if let Ok(mut chunk) = Arc::try_unwrap(chunk) {
+            // a reader may still hold it
             chunk.bytes.clear();
             pieces.spare.push(chunk.bytes);
         }
@@ -237,10 +243,7 @@ impl Stage {
         while pieces.owes(newest) {
             pieces = self.write_one(pieces, newest);
         }
-        match pieces.failed {
-            true => Err(failed()),
-            false => Ok(()),
-        }
+        pieces.intact()
     }
 
     fn write_ready(&self) {
@@ -255,7 +258,18 @@ impl Stage {
 
     pub fn flush(&self) -> io::Result<()> {
         self.empty()?;
-        self.file.sync_data()
+        self.note(self.file.sync_data())
+    }
+
+    fn note<T>(&self, done: io::Result<T>) -> io::Result<T> {
+        if let Err(e) = &done {
+            self.pieces().trouble = e.raw_os_error();
+        }
+        done
+    }
+
+    pub fn trouble(&self) -> Option<io::Error> {
+        self.pieces().trouble.map(io::Error::from_raw_os_error)
     }
 }
 
@@ -346,14 +360,19 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_write_fails_every_flush_after_it() {
-        let (path, _) = scratch("fails");
+    fn a_failed_write_fails_every_flush_after_it_and_no_read() {
+        let (path, file) = scratch("fails");
+        file.set_len(4096).unwrap();
         let stage = Stage::new(File::open(&path).unwrap());
         stage.write(0, &[1; 100], 0).unwrap();
         assert!(stage.flush().is_err());
         assert!(stage.flush().is_err());
         assert!(stage.write(0, &[1; 100], 0).is_err());
-        assert!(stage.read(0, &mut [0; 10]).is_err());
+        assert_eq!(stage.trouble().unwrap().raw_os_error(), Some(9));
+        // from memory: the file never got it
+        let mut got = [0; 10];
+        stage.read(50, &mut got).unwrap();
+        assert_eq!(got, [1; 10]);
         std::fs::remove_file(path).unwrap();
     }
 }

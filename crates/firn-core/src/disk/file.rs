@@ -156,6 +156,13 @@ impl Reader {
 }
 
 } // verus!
+impl Reader {
+    /// the last error of the device
+    pub fn trouble(&self) -> Option<io::Error> {
+        self.disk.stage.trouble()
+    }
+}
+
 impl FileDisk {
     pub fn open(path: &Path) -> io::Result<FileDisk> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;

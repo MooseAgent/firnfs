@@ -103,7 +103,7 @@ pub struct Store<D: Disk> {
     pub(super) budget: u64,
     /// of `pend`'s data: lets a head commit it unflushed
     pub(super) data: Hasher,
-    /// first I/O error. device untouched after
+    /// first I/O error. device only read after
     pub(super) failed: bool,
     /// recovery left out a batch that was not whole
     pub(super) torn: bool,
@@ -308,6 +308,37 @@ impl<D: Disk> Store<D> {
         }
     }
 
+    /// the device failed to write `len` bytes of the log
+    pub(super) proof fn log_write_failed(&self, old: &Self, at: int, len: nat)
+        requires
+            old.inv(),
+            !old.failed,
+            !old.flying,
+            !old.waiting,
+            self.failed,
+            self.image == old.image,
+            self.layout == old.layout,
+            0 < len,
+            0 <= at,
+            at + len <= old.layout.data_at,
+            ({
+                let log = old.layout.log_at(old.head.half);
+                at + len <= log || log + old.head.len <= at
+            }),
+            exists|found: Seq<u8>|
+                found.len() == len && self.device().body == #[trigger] old.device().write(at, found).body,
+        ensures
+            self.inv(),
+            self.keeps(old),
+            self@ == old@,
+    {
+        let found = choose|found: Seq<u8>|
+            found.len() == len && self.device().body == #[trigger] old.device().write(at, found).body;
+        old.log_write_keeps_inv(at, found);
+        self.log_write_keeps(old, at, found);
+        assert(self.image.inv(old.all(), self.device().body));
+    }
+
     /// pieces located in `old` read the same now
     pub proof fn located_stays(&self, old: &Self, pieces: Seq<Piece>)
         requires
@@ -363,7 +394,27 @@ impl<D: Disk> Store<D> {
     }
 
     pub open(super) spec fn inv(&self) -> bool {
-        self.failed || (self.inv_on(self.disk.model()) && self.drafting(self.disk.model()))
+        if self.failed {
+            self.legible(self.disk.model())
+        } else {
+            self.inv_on(self.disk.model()) && self.drafting(self.disk.model())
+        }
+    }
+
+    /// what is left when the device failed: every file reads as it did
+    pub(super) open spec fn legible(&self, d: DiskView) -> bool {
+        &&& self.layout == Layout::of(d.body.len())
+        &&& self.image.layout() == self.layout
+        &&& exists|ops: Seq<SpecStoredOp>| #[trigger] self.image.inv(ops, d.body)
+    }
+
+    /// a history the volumes replay
+    pub(super) open spec fn told(&self) -> Seq<SpecStoredOp> {
+        if self.failed {
+            choose|ops: Seq<SpecStoredOp>| #[trigger] self.image.inv(ops, self.disk.model().body)
+        } else {
+            self.all()
+        }
     }
 
     /// invariant, were device in state `d`
@@ -455,7 +506,7 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             final(self).inv(),
             final(self).failed() == old(self).failed(),
             final(self).device() == old(self).device(),
@@ -577,6 +628,41 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
+    /// `run`, taken since `old`, holds `found` and not what was written
+    proof fn place_failed(&self, old: &Self, taken: &Self, room: Extent, run: Extent, found: Seq<u8>)
+        requires
+            old.inv(),
+            !old.failed,
+            taken.inv(),
+            !taken.failed,
+            taken.device() == old.device(),
+            taken.all() == old.all(),
+            taken@ == old@,
+            taken.image.same_vols(&old.image),
+            taken.image.extends(&old.image),
+            taken.image.took(&old.image, room),
+            taken.layout == old.layout,
+            taken.layout.in_data(room.addr as int),
+            run.addr == room.addr,
+            0 < run.len <= room.len,
+            run.addr + run.len <= old.device().body.len(),
+            forall|a: int| room.addr <= a < room.addr + room.len ==> !old.image.marked(a),
+            found.len() == run.len,
+            self.failed,
+            self.image == taken.image,
+            self.layout == taken.layout,
+            self.device().body == taken.device().write(run.addr as int, found).body,
+        ensures
+            self.inv(),
+            self.keeps(old),
+            self@ == old@,
+    {
+        taken.data_write_keeps_inv(old.image, run.addr as int, found);
+        self.image.took_part(&old.image, room, run);
+        self.fresh_write_keeps(old, run);
+        assert(self.image.inv(taken.all(), self.device().body));
+    }
+
     /// no op names the run yet: histories read as before.
     /// the device gets `whole_blocks(run)`, zeros after the data
     pub(super) fn place(&mut self, data: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (run: Result<
@@ -598,6 +684,7 @@ impl<D: Disk> Store<D> {
             !final(self).failed() ==> final(self).room() == old(self).room() && final(self).image.extends(
                 &old(self).image,
             ),
+            final(self).failed() ==> final(self)@ == old(self)@ && final(self).keeps(old(self)),
             match run {
                 Ok(run) => {
                     let (was, now) = (old(self).disk.model().body, final(self).disk.model().body);
@@ -649,8 +736,14 @@ impl<D: Disk> Store<D> {
             self.fresh_write_keeps_draft(old(self), run.addr as int, whole);
             self.crash_allowed(written, allowed);
         }
+        let ghost taken = *self;
         if self.disk.write_padded(run.addr, chunk, pad, Ghost(allowed)).is_err() {
             self.failed = true;
+            proof {
+                let found = choose|found: Seq<u8>|
+                    found.len() == whole.len() && self.device().body == #[trigger] idle.write(run.addr as int, found).body;
+                self.place_failed(old(self), &taken, run, whole_blocks(laid), found);
+            }
             return Err(StoreError::Io);
         }
         let ghost took = run;
@@ -678,20 +771,18 @@ impl<D: Disk> Store<D> {
                     &&& drawn_from(found.pieces@, self.names())
                 },
                 (Ok(_), Err(_)) => false,
-                (Err(StoreError::Fs(e)), Ok(tree)) => !self.failed() ==> read(tree, ino, off as nat, len as nat)
+                (Err(StoreError::Fs(e)), Ok(tree)) => read(tree, ino, off as nat, len as nat)
                     == Err::<Seq<u8>, Error>(e),
-                (Err(StoreError::Fs(e)), Err(gone)) => !self.failed() ==> e == gone,
+                (Err(StoreError::Fs(e)), Err(gone)) => e == gone,
                 (Err(_), _) => true,
             },
     {
-        if self.failed {
-            return Err(StoreError::Io);
-        }
+        assert(self.image.inv(self.told(), self.disk.model().body));
         let ghost body = self.disk.model().body;
-        match self.image.locate(vol, ino, off, len, Ghost(self.all()), Ghost(body)) {
+        match self.image.locate(vol, ino, off, len, Ghost(self.told()), Ghost(body)) {
             Ok(found) => {
                 proof {
-                    self.image.space_is_replay(self.all(), body);
+                    self.image.space_is_replay(self.told(), body);
                     assert forall|i: int, a: int| 0 <= i < found.pieces@.len() && #[trigger] found.pieces@[i].holds(a) implies self.names()(
                         a,
                     ) by {
@@ -711,9 +802,9 @@ impl<D: Disk> Store<D> {
             match (data, tree_of(self@, vol)) {
                 (Ok(data), Ok(tree)) => read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(data@),
                 (Ok(_), Err(_)) => false,
-                (Err(StoreError::Fs(e)), Ok(tree)) => !self.failed() ==> read(tree, ino, off as nat, len as nat)
+                (Err(StoreError::Fs(e)), Ok(tree)) => read(tree, ino, off as nat, len as nat)
                     == Err::<Seq<u8>, Error>(e),
-                (Err(StoreError::Fs(e)), Err(gone)) => !self.failed() ==> e == gone,
+                (Err(StoreError::Fs(e)), Err(gone)) => e == gone,
                 (Err(_), _) => true,
             },
     {
@@ -734,17 +825,15 @@ impl<D: Disk> Store<D> {
         requires
             self.inv(),
         ensures
-            !self.failed() ==> match (found, tree_of(self@, vol)) {
+            match (found, tree_of(self@, vol)) {
                 (Ok(ino), Ok(tree)) => lookup(tree, Link { dir, name: name@ }) == Ok::<Ino, Error>(ino),
                 (Err(StoreError::Fs(e)), Ok(tree)) => lookup(tree, Link { dir, name: name@ }) == Err::<Ino, Error>(e),
                 (Err(StoreError::Fs(e)), Err(gone)) => e == gone,
                 _ => false,
             },
     {
-        if self.failed {
-            return Err(StoreError::Io);
-        }
-        match self.image.lookup(vol, dir, name, Ghost(self.all()), Ghost(self.disk.model().body)) {
+        assert(self.image.inv(self.told(), self.disk.model().body));
+        match self.image.lookup(vol, dir, name, Ghost(self.told()), Ghost(self.disk.model().body)) {
             Ok(ino) => Ok(ino),
             Err(e) => Err(StoreError::Fs(e)),
         }
@@ -756,10 +845,8 @@ impl<D: Disk> Store<D> {
         ensures
             yes matches Ok(yes) ==> yes == lends(self@, vol, ino),
     {
-        if self.failed {
-            return Err(StoreError::Io);
-        }
-        Ok(self.image.lends(vol, ino, Ghost(self.all()), Ghost(self.disk.model().body)))
+        assert(self.image.inv(self.told(), self.disk.model().body));
+        Ok(self.image.lends(vol, ino, Ghost(self.told()), Ghost(self.disk.model().body)))
     }
 
     /// Err: volume missing or sealed
@@ -787,19 +874,17 @@ impl<D: Disk> Store<D> {
             self.inv(),
         ensures
             match size {
-                Ok(size) => !self.failed() && (tree_of(self@, vol) matches Ok(tree) && file_at(tree, ino) is Ok
+                Ok(size) => (tree_of(self@, vol) matches Ok(tree) && file_at(tree, ino) is Ok
                     && size == tree[ino].data().len()),
-                Err(StoreError::Fs(e)) => !self.failed() && match tree_of(self@, vol) {
+                Err(StoreError::Fs(e)) => match tree_of(self@, vol) {
                     Ok(tree) => file_at(tree, ino) == Err::<(), Error>(e),
                     Err(gone) => e == gone,
                 },
                 Err(_) => true,
             },
     {
-        if self.failed {
-            return Err(StoreError::Io);
-        }
-        match self.image.size(vol, ino, Ghost(self.all()), Ghost(self.disk.model().body)) {
+        assert(self.image.inv(self.told(), self.disk.model().body));
+        match self.image.size(vol, ino, Ghost(self.told()), Ghost(self.disk.model().body)) {
             Ok(size) => Ok(size),
             Err(e) => Err(StoreError::Fs(e)),
         }
@@ -935,7 +1020,8 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
+            final(self)@ == old(self)@,
             final(self).inv(),
     {
         let ghost (durable, flushing) = (self.durable(), self.flushing());
@@ -954,9 +1040,10 @@ impl<D: Disk> Store<D> {
         requires
             old(self).inv(),
         ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
+            final(self)@ == old(self)@,
             final(self).inv(),
-            done is Ok ==> !final(self).failed() && final(self).idle() && final(self)@ == old(self)@
+            done is Ok ==> !final(self).failed() && final(self).idle()
                 && final(self).durable() == old(self).durable() + old(self).flushing() + old(self).pending()
                 && final(self).pending() == Seq::<SpecOp>::empty(),
     {
@@ -977,9 +1064,10 @@ impl<D: Disk> Store<D> {
             old(self).inv(),
         ensures
             final(self).inv(),
-            done is Ok ==> !final(self).failed() && final(self)@ == old(self)@ && replay(final(self).durable())
-                == Some(final(self)@) && final(self).pending() == Seq::<SpecOp>::empty(),
-            !final(self).failed() ==> final(self).leaves(old(self)),
+            done is Ok ==> !final(self).failed() && replay(final(self).durable()) == Some(final(self)@)
+                && final(self).pending() == Seq::<SpecOp>::empty(),
+            final(self)@ == old(self)@,
+            final(self).leaves(old(self)),
     {
         let ghost (durable, flushing) = (self.durable(), self.flushing());
         let ghost tree = self@;

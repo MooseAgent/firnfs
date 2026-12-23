@@ -476,13 +476,18 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
     for _ in 0..300 {
         match step(&mut rng, &mut store, &mut fresh) {
             Ok(()) => {}
-            Err(StoreError::Io) => return (true, disk.crash(&mut rng), trail),
+            Err(StoreError::Io) => {
+                // every file still reads
+                dump(&store);
+                return (true, disk.crash(&mut rng), trail);
+            }
             Err(e) => panic!("step: {e:?}"),
         }
         if rng.below(8) == 0 {
             let target = dump(&store);
             trail.push(target.clone());
-            let outcome = match rng.below(7) {
+            let kind = rng.below(7);
+            let outcome = match kind {
                 6 => {
                     let done = compact_beside(&mut rng, &mut store, &mut fresh, &mut trail);
                     if done == Ok(true) {
@@ -500,9 +505,16 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
                 _ => pipeline(&mut rng, &mut store, &mut fresh, &mut trail).map(|()| false),
             };
             match outcome {
-                Ok(true) => trail = vec![target],
+                Ok(true) => trail = vec![target.clone()],
                 Ok(false) => {}
-                Err(()) => return (true, disk.crash(&mut rng), trail),
+                Err(()) => {
+                    let now = dump(&store);
+                    assert!(
+                        kind > 2 || now == target,
+                        "the device failed and a file changed"
+                    );
+                    return (true, disk.crash(&mut rng), trail);
+                }
             }
         }
     }

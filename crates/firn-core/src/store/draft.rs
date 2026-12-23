@@ -606,7 +606,7 @@ impl<D: Disk> Store<D> {
                     &&& forall|k: int| 0 <= k < from ==> #[trigger] now.body[at + k] == was.body[at + k]
                     &&& forall|k: int| 0 <= k < bytes@.len() ==> #[trigger] now.body[at + from + k] == bytes@[k]
                 },
-                Err(_) => final(self).failed,
+                Err(_) => final(self).failed && final(self).keeps(old(self)) && final(self)@ == old(self)@,
             },
     {
         // the copy of the log in use goes
@@ -630,6 +630,10 @@ impl<D: Disk> Store<D> {
         }
         if self.disk.write(to, bytes, Ghost(allowed)).is_err() {
             self.failed = true;
+            proof {
+                self.log_write_failed(&before, to as int, bytes@.len());
+                assert(forall|a: int| #[trigger] old(self).named(a) ==> before.named(a));
+            }
             return Err(StoreError::Io);
         }
         self.loose = true;
@@ -742,7 +746,7 @@ impl<D: Disk> Store<D> {
             final(self).durable() == old(self).durable(),
             final(self).flushing() == old(self).flushing(),
             final(self).pending() == old(self).pending(),
-            !old(self).failed() ==> final(self).keeps(old(self)),
+            final(self).keeps(old(self)),
             behind matches Ok(behind) ==> behind.inv(),
     {
         if self.failed {
@@ -791,7 +795,8 @@ impl<D: Disk> Store<D> {
             final(self).inv(),
             done is Ok ==> !final(self).failed() && replay(final(self).durable()) == Some(final(self)@)
                 && final(self).pending() == Seq::<SpecOp>::empty(),
-            !final(self).failed() ==> final(self)@ == old(self)@ && final(self).leaves(old(self)),
+            final(self)@ == old(self)@,
+            final(self).leaves(old(self)),
     {
         let ghost (durable, flushing, now) = (self.durable(), self.flushing(), self@);
         self.adopt_within(
@@ -825,7 +830,8 @@ impl<D: Disk> Store<D> {
                 &&& replay(final(self).durable()) == Some(final(self)@)
                 &&& final(self).pending() == Seq::<SpecOp>::empty()
             },
-            !final(self).failed() ==> final(self)@ == old(self)@ && final(self).leaves(old(self)),
+            final(self)@ == old(self)@,
+            final(self).leaves(old(self)),
     {
         if self.drain().is_err() {
             return Err(StoreError::Io);
@@ -853,7 +859,8 @@ impl<D: Disk> Store<D> {
                 &&& replay(final(self).durable()) == Some(final(self)@)
                 &&& final(self).pending() == Seq::<SpecOp>::empty()
             },
-            !final(self).failed() ==> final(self)@ == old(self)@ && final(self).leaves(old(self)),
+            final(self)@ == old(self)@,
+            final(self).leaves(old(self)),
     {
         hide(Store::inv);
         let ghost rested = *self;
@@ -941,7 +948,7 @@ impl<D: Disk> Store<D> {
                     &&& final(self).flushing() == Seq::<SpecOp>::empty()
                     &&& final(self).pending() == Seq::<SpecOp>::empty()
                 },
-                Err(_) => final(self).failed(),
+                Err(_) => final(self).failed() && final(self).leaves(old(self)) && final(self)@ == old(self)@,
             },
     {
         let ghost was = self.device().body;

@@ -121,7 +121,8 @@ impl Engine {
             };
             if let Err(e) = engine.tend(&mut pause) {
                 say(&format!(
-                    "no more commits, every change from here on fails: {e}"
+                    "{}: every change from here on fails, reads go on. mount again once the device is well",
+                    engine.cause(&e)
                 ));
                 return;
             }

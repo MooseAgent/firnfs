@@ -199,7 +199,8 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
     ready(starter);
     let mount = Mount::new(engine.clone(), options.volume);
     let served = firn_fuse::serve(dev, Arc::new(mount), options.transport);
-    (engine.rest()).map_err(|e| format!("last commit of {}: {e}", image.display()))?;
+    (engine.rest())
+        .map_err(|e| format!("last commit of {}: {}", image.display(), engine.cause(&e)))?;
     Ok(served?)
 }
 

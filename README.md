@@ -145,11 +145,11 @@ Results collected on a 2-core cloud VM running Linux 6.18, with firnfs over io_u
 
 ## What is proved
 
-`firn-core` holds the trees, writes the log, and recovers after a crash. It is about 19,400 lines of Rust in which the code and statements about the code sit side by side. [Verus](https://github.com/verus-lang/verus) checks the statements when it builds the code:
+`firn-core` holds the trees, writes the log, and recovers after a crash. It is about 19,500 lines of Rust in which the code and statements about the code sit side by side. [Verus](https://github.com/verus-lang/verus) checks the statements when it builds the code:
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 655 verified, 0 errors
+verification results:: 657 verified, 0 errors
 ```
 
 Some of what they say:

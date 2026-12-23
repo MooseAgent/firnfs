@@ -138,7 +138,7 @@ Each is tried in `crates/firnfs/tests` (`power`, `damage`, `full`, `server`) or 
 | A data block | Reads of it fail with `EIO`. The server names the file, the place in it and the place in the image. Writing the block again mends it |
 | The metadata log | A mount puts it back from its second copy, and damage found under a mount is written anew from memory. If both copies are damaged in one place the image is refused, and no tool reads around that |
 | A head block | Each head is stored twice in its block, and there are two |
-| A write or a flush that the device refuses | Changes in every volume fail with `EIO` from then on, reads go on. A remount recovers the last commit |
+| A write or a flush that the device refuses, also when the disk that holds a sparse image is full | Changes in every volume fail with `EIO` from then on, reads go on, and the server says what the device said. A remount recovers the last commit |
 
 Two cases are not covered:
 

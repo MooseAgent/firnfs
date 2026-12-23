@@ -11,7 +11,7 @@ use firn_core::disk::{image_offset, Fault, FileDisk, Reader};
 use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, BLOCK, ROOT};
 use firn_core::store::{heal, Store, StoreError, REMOVAL_KEEPS};
 use firn_core::stored::{StoredEdit, StoredOp};
-use firn_core::tree::{Body, File, Node, Volume};
+use firn_core::tree::{Block, Body, Node, Volume};
 use firn_fuse::Kernel;
 use std::collections::BTreeSet;
 use std::io;
@@ -197,18 +197,24 @@ impl Engine {
             paused: [0; 2],
             epoch: epoch.clone(),
         };
-        let open: Vec<Vol> = (state.store.vols().iter())
-            .filter(|(_, volume)| !volume.sealed)
-            .map(|(vol, _)| vol)
+        let vols: Vec<(Vol, bool)> = (state.store.vols().iter())
+            .map(|(vol, volume)| (vol, !volume.sealed))
             .collect();
-        for vol in open {
-            state.reap_orphans(vol)?;
-            state.promised += state.own_blocks(vol).1;
+        for (vol, _) in vols.iter().filter(|(_, open)| *open) {
+            state.reap_orphans(*vol)?;
         }
         // log replays as found: checkpoint only when due
         if state.due() {
             state.checkpoint()?;
         }
+        // replay marks every block the log names, let go of since or not
+        let mut used = state.store.data_blocks() - state.store.free_blocks();
+        for (vol, open) in vols {
+            let (written, kept) = state.own_blocks(vol);
+            used = used.saturating_sub(written);
+            state.promised += if open { kept } else { 0 };
+        }
+        state.released = used;
         release_freed();
         let (due, wake) = sync_channel(1);
         let engine = Arc::new(Engine {
@@ -412,19 +418,20 @@ impl State {
 
     /// blocks of the volume's own: written and kept
     fn own_blocks(&self, vol: Vol) -> (u64, u64) {
-        let empty = File::new();
         let (mut written, mut kept) = (0, 0);
+        let mut count = |block: &Block| {
+            written += (block.len > 0) as u64;
+            kept += block.is_kept() as u64;
+        };
         for (_, was, now) in self.changes(vol) {
-            let Some(Body::File(file)) = now.map(|now| &now.body) else {
-                continue;
-            };
-            let was = match was.map(|was| &was.body) {
-                Some(Body::File(was)) => was,
-                _ => &empty,
-            };
-            for (_, block) in file.changed(was, 0) {
-                written += (block.len > 0) as u64;
-                kept += block.is_kept() as u64;
+            match (was.map(|was| &was.body), now.map(|now| &now.body)) {
+                (Some(Body::File(was)), Some(Body::File(file))) => {
+                    (file.changed(was, 0)).for_each(|(_, block)| count(&block))
+                }
+                (_, Some(Body::File(file))) if file.held() > 0 => {
+                    file.blocks(0).for_each(&mut count)
+                }
+                _ => {}
             }
         }
         (written, kept)

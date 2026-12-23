@@ -130,6 +130,28 @@ fn data_already_there_can_be_written_over_on_a_full_device() {
     assert!(checkpoints(&bench) - before < 400);
 }
 
+/// their blocks are named by the log until a checkpoint
+#[test]
+fn space_of_removed_files_is_there_after_a_remount() {
+    let Some(mut bench) = Bench::new("removed") else {
+        return;
+    };
+    bench.mount();
+    let before = free(&bench);
+    for name in ["a", "b", "c"] {
+        let path = bench.mnt().join(name);
+        fs::write(&path, vec![1; 12 << 20]).unwrap();
+        File::open(&path).unwrap().sync_all().unwrap();
+        fs::remove_file(&path).unwrap();
+    }
+    bench.unmount();
+    bench.mount();
+    assert_eq!(free(&bench), before);
+    let whole = bench.mnt().join("whole");
+    fs::write(&whole, vec![2; 48 << 20]).unwrap();
+    File::open(&whole).unwrap().sync_all().unwrap();
+}
+
 fn free(bench: &Bench) -> u64 {
     let text = Command::new("stat")
         .args(["-f", "-c", "%f"])

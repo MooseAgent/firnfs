@@ -110,7 +110,7 @@ It is built while requests go on, by a thread that yields to them:
 
 Requests wait for steps 1 and 5. Step 5 is the longer one, 1.6 to 2.2 ms with 300,000 files. The same checkpoint in one go holds the lock for 0.6 s.
 
-One starts when the log has grown to twice what the last one left and a quarter of a log half more, the quarter held between 1 MiB and 32 MiB, or is half way from there to full, or when more blocks wait to be freed than are free. If the log or the data region fills up first, a checkpoint is made in one go and everything waits for it. A longer log costs nothing until the next mount, which replays it at about 12 ms per MiB. The head keeps the length the last checkpoint left, so the rule holds across mounts.
+One starts when the log has grown to twice what the last one left and a quarter of a log half more, the quarter held between 1 MiB and 32 MiB, or is half way from there to full, or when more blocks wait to be freed than are free. If the log or the data region fills up first, a checkpoint is made in one go and everything waits for it. A longer log costs nothing until the next mount, which replays it at about 12 ms per MiB. Replay marks every block the log names as used, so a mount then counts the blocks the volumes own, and the rest are again waiting to be freed. The head keeps the length the last checkpoint left, so the rule holds across mounts.
 
 ### The second copy
 

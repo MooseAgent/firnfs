@@ -9,7 +9,7 @@
 
 ltp=$(fstests)/ltp
 end=$((SECONDS + ${2:-600})) seed=${3:-$RANDOM}
-rig "$1" 4G
+rig "$1" 4G device
 echo "seed $seed"
 
 # fsx: the flags turn off what firnfs refuses

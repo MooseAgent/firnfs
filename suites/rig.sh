@@ -1,7 +1,8 @@
 # Sourced by the suites: a filesystem to run them on.
 #
-#   rig <firnfs binary> <image size>
+#   rig <firnfs binary> <size> [device]
 #
+# On an image file, or on a loop device over one.
 # Sets work (scratch, emptied on exit), top (mountpoint) and vol (volume 1).
 # SUITE_DIR: where scratch goes. SUITE_CACHE: where what is built stays.
 set -euo pipefail
@@ -17,12 +18,19 @@ rig() {
     chmod 755 "$work"
     mkdir "$top"
     trap unrig EXIT
-    "$firnfs" mkfs "$work/img" "$2" --sparse
+    disk=$work/img
+    if [ "${3:-}" = device ]; then
+        truncate -s "$2" "$disk"
+        disk=$(losetup --show -f "$disk")
+        "$firnfs" mkfs "$disk"
+    else
+        "$firnfs" mkfs "$disk" "$2" --sparse
+    fi
     serve
 }
 
 serve() {
-    "$firnfs" mount "$work/img" "$top" 2>>"$work/server" &
+    "$firnfs" mount "$disk" "$top" 2>>"$work/server" &
     server=$!
     until mountpoint -q "$top"; do
         kill -0 "$server" || { cat "$work/server"; exit 1; }
@@ -59,6 +67,7 @@ unrig() {
     let_go "$top"
     wait
     [ "$status" = 0 ] || cat "$work/server"
+    [ "$disk" = "$work/img" ] || losetup -d "$disk"
     rm -f "$work"/*.log "$work/server" "$work/img" "$work"/run/.s.*
     rmdir "$top" "$work"/run "$work" 2>/dev/null
 }

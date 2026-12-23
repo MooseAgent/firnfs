@@ -12,7 +12,7 @@ firnfs=$(realpath "$1")
 shift
 suite=$(fstests)
 for user in fsgqa fsgqa2 123456-fsgqa; do
-    id "$user" >/dev/null 2>&1 || useradd --badname -M "$user"
+    id "$user" >/dev/null 2>&1 || useradd --badname -m "$user"
 done
 ln -sfn "$firnfs" /sbin/mount.fuse.firnfs
 
@@ -55,8 +55,12 @@ export RESULT_BASE=$cache/results
 export FIRNFS=$firnfs FIRNFS_FORMAT=$work/format
 CONFIG
 cd "$suite"
-[ $# -gt 0 ] || set -- -g quick
-./check "$@" >"$work/log" 2>&1 || true
-awk '/output mismatch/ { shown = 12 } shown-- > 0' "$work/log"
+# these mount one device at several places, and each try waits 10 s for the
+# server that has it to leave
+twice=generic/409,generic/410,generic/411,generic/732
+[ $# -gt 0 ] || set -- -g quick -e "$twice"
+# CI ignores SIGPIPE, and tests count on it
+env --default-signal=PIPE ./check "$@" >"$work/log" 2>&1 || true
+awk '/output mismatch|\[failed|^_check|damaged/ { shown = 12 } shown-- > 0' "$work/log"
 grep -E '^(Failed|Passed)' "$work/log"
 sed -n 's/^Failures: //p' "$work/log" | tr ' ' '\n' | awk NF | judge "$here/xfstests.known"

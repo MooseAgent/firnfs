@@ -23,19 +23,19 @@ round() {
     rm -f "$vol"/fsx*
 }
 
-# access times move as files are read
+# state <file>: access times are left out, they move as files are read
 state() {
     (cd "$vol" && {
         find . -printf '%p %y %s %m %U %G %n %T@ %C@ %l\n' | sort
-        find . -type f -print0 | sort -z | xargs -0 -r cat
-    }) | md5sum
+        find . -type f -print0 | sort -z | xargs -0 -r md5sum
+    }) >"$work/$1.log"
 }
 
 rounds=0
 mkdir "$vol/stress"
 while [ "$SECONDS" -lt "$end" ]; do
     round
-    before=$(state)
+    state before
     if [ $((rounds % 2)) = 0 ]; then
         unmount
     else
@@ -45,7 +45,12 @@ while [ "$SECONDS" -lt "$end" ]; do
         kill_server
     fi
     serve
-    [ "$(state)" = "$before" ] || { echo "seed $seed: the tree is not as it was"; exit 1; }
+    state after
+    diff "$work/before.log" "$work/after.log" >"$work/diff.log" || {
+        echo "seed $seed: the tree is not as it was"
+        head -40 "$work/diff.log"
+        exit 1
+    }
     "$firnfs" check "$top" >/dev/null
     # start over before the image is full
     [ "$(df --output=pcent "$vol" | tail -1 | tr -dc 0-9)" -lt 50 ] ||

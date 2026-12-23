@@ -78,9 +78,9 @@ pinned() {
 fstests() {
     local dir
     dir=$(pinned xfstests https://github.com/kdave/xfstests 71641219a506ac62bfa231592394265ca812670e)
+    git -C "$dir" checkout -q -- common/rc
+    git -C "$dir" apply "$here/xfstests.patch"
     if [ ! -x "$dir/ltp/fsx" ]; then
-        git -C "$dir" checkout -q -- common/rc
-        git -C "$dir" apply "$here/xfstests.patch"
         make -s -C "$dir" -j"$(nproc)" >"$cache/xfstests.log" 2>&1 ||
             { tail "$cache/xfstests.log" >&2; return 1; }
     fi

@@ -41,6 +41,43 @@ jobs:
           fi
           echo Y | sudo tee "$flag"
           FIRNFS_MOUNT_OPTIONS=--io-uring cargo test -p firnfs
+      # block devices, other users, a server that may set its priority
+      - name: Test as root
+        run: sudo env "PATH=$PATH" "HOME=$HOME" cargo test -p firnfs
+
+  # tests other people wrote, and other people's programs
+  suites:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: pjdfstest
+            needs: autoconf automake
+          - suite: xfstests
+            needs: >-
+              acl attr automake bc dbench dmsetup e2fsprogs fio gawk libacl1-dev libaio-dev
+              libcap-dev libgdbm-dev libtool-bin liburing-dev psmisc quota uuid-dev uuid-runtime
+              xfslibs-dev xfsprogs
+          - suite: postgres
+            needs: postgresql
+          - suite: soak
+            needs: automake libacl1-dev libaio-dev libtool-bin uuid-dev xfslibs-dev
+    name: suite (${{ matrix.suite }})
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release -p firnfs
+      - name: Install what the suite needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.needs }}
+      - name: Run it
+        run: |
+          sudo modprobe fuse
+          flag=/sys/module/fuse/parameters/enable_uring
+          if [ -e "$flag" ]; then echo Y | sudo tee "$flag"; fi
+          sudo suites/${{ matrix.suite }}.sh target/release/firnfs
 
   # tests live in snapshotter/. job only installs their needs
   snapshotter:

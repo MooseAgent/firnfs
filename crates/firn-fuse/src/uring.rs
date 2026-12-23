@@ -9,7 +9,7 @@ use std::mem::size_of;
 use std::os::fd::RawFd;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -299,6 +299,54 @@ struct Post {
     gone: AtomicBool,
     /// watchdog keeps it in the normal class for now
     firm: AtomicBool,
+    /// so does work of the server's own
+    held: AtomicBool,
+}
+
+impl Post {
+    fn yields(&self) -> bool {
+        !self.firm.load(Ordering::Relaxed) && !self.held.load(Ordering::Relaxed)
+    }
+
+    fn class(&self) {
+        let policy = match self.yields() {
+            true => libc::SCHED_IDLE,
+            false => libc::SCHED_OTHER,
+        };
+        match self.tid.load(Ordering::Relaxed) {
+            0 => {}
+            tid => classed(tid, policy),
+        }
+    }
+}
+
+/// of every queue thread, once there are any
+#[derive(Default)]
+pub(crate) struct Posts(OnceLock<Vec<Arc<Post>>>);
+
+impl Posts {
+    fn hold(&self, held: bool) {
+        for post in self.0.get().into_iter().flatten() {
+            post.held.store(held, Ordering::Relaxed);
+            post.class();
+        }
+    }
+}
+
+/// see `Kernel::long_work`
+pub struct LongWork(Arc<Posts>);
+
+impl LongWork {
+    pub(crate) fn begin(posts: Arc<Posts>) -> LongWork {
+        posts.hold(true);
+        LongWork(posts)
+    }
+}
+
+impl Drop for LongWork {
+    fn drop(&mut self) {
+        self.0.hold(false);
+    }
 }
 
 /// how often the watchdog looks at a queue thread that serves requests
@@ -350,7 +398,7 @@ impl Watched {
         match &mut self.standing {
             Standing::Firm(until) if Instant::now() >= *until => {
                 post.firm.store(false, Ordering::Relaxed);
-                classed(tid, libc::SCHED_IDLE);
+                post.class();
                 (self.standing, self.since) = (Standing::Yielding(None), Instant::now());
             }
             Standing::Firm(_) => {}
@@ -399,6 +447,17 @@ fn watch(posts: Vec<Arc<Post>>) {
     }
 }
 
+/// unmounted. what a command returns then depends on how far that is
+fn gone(dev: RawFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd: dev,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one live entry
+    unsafe { libc::poll(&mut poll, 1, 0) == 1 && poll.revents & libc::POLLERR != 0 }
+}
+
 /// returns when connection is gone: count, and error if any
 fn work<S: Serve>(
     dev: RawFd,
@@ -438,7 +497,7 @@ fn work<S: Serve>(
             while let Some(cqe) = ring.pop() {
                 match -cqe.res {
                     0 => {}
-                    libc::ENOTCONN | libc::ECANCELED => return Ok(()),
+                    _ if gone(dev) => return Ok(()),
                     errno => return Err(io::Error::from_raw_os_error(errno)),
                 }
                 let entry = &mut entries[cqe.user_data as usize];
@@ -449,7 +508,7 @@ fn work<S: Serve>(
                 }
                 entry.answer(server, &mut aside);
                 // back before the reply: the caller wakes in place
-                if heavy && !post.firm.load(Ordering::Relaxed) {
+                if heavy && post.yields() {
                     classed(0, libc::SCHED_IDLE);
                 }
                 carries.store(true, Ordering::Relaxed);
@@ -484,30 +543,42 @@ fn possible_cpus() -> usize {
     )
 }
 
-/// kernel uses `/dev/fuse` until every queue registers.
-/// set once a request came by a queue
-pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) -> Arc<AtomicBool> {
-    let carries = Arc::new(AtomicBool::new(false));
+/// kernel uses `/dev/fuse` until every queue registers. `carries`: set
+/// once a request came by a queue. `queues` end with the connection
+pub(crate) fn spawn<'a, S: Serve>(
+    queues: &'a thread::Scope<'a, '_>,
+    dev: RawFd,
+    server: &'a S,
+    carries: &'a AtomicBool,
+    all: &Posts,
+    required: bool,
+) {
     let posts: Vec<Arc<Post>> = (0..LANES * possible_cpus())
         .map(|_| Arc::default())
         .collect();
     for (lane, post) in posts.iter().enumerate() {
-        let (server, carries, post) = (Arc::clone(server), Arc::clone(&carries), Arc::clone(post));
+        let post = Arc::clone(post);
         let qid = (lane / LANES) as u16;
-        thread::spawn(move || {
-            let done = work(dev, qid, &*server, &carries, &post);
+        queues.spawn(move || {
+            let done = work(dev, qid, server, carries, &post);
             post.gone.store(true, Ordering::Relaxed);
             match done {
                 (_, Ok(())) => {}
-                (0, Err(e)) if !required => eprintln!("firnfs: io_uring queue {qid} not used: {e}"),
+                (0, Err(e)) if !required => {
+                    server.say(&format!(
+                        "requests go over /dev/fuse: io_uring queue {qid} did not start: {e}"
+                    ));
+                }
                 (_, Err(e)) => {
                     // kernel has no other path to this queue
-                    eprintln!("firnfs: io_uring queue {qid} failed: {e}");
+                    server.say(&format!(
+                        "io_uring queue {qid} failed, and its requests have no other way here: {e}"
+                    ));
                     std::process::abort();
                 }
             }
         });
     }
+    let _ = all.0.set(posts.clone());
     thread::spawn(move || watch(posts));
-    carries
 }

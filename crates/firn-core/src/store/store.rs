@@ -2,16 +2,17 @@
 
 #[cfg(verus_keep_ghost)]
 use super::crash::*;
+use super::draft::Awaited;
 use super::error::StoreError;
 use super::image::Image;
 use super::layout::Layout;
 #[cfg(verus_keep_ghost)]
 use super::recovered::*;
 #[cfg(verus_keep_ghost)]
-use crate::disk::DiskView;
-#[cfg(verus_keep_ghost)]
 use crate::disk::{drawn_from, fits, gathered, gathered_reads_drawn};
-use crate::disk::{fetch, Crashed, Disk, Extent, IoError, Pending, Piece};
+use crate::disk::{fetch, span, Crashed, Disk, Extent, Fault, Found, IoError, Pending};
+#[cfg(verus_keep_ghost)]
+use crate::disk::{DiskView, Piece};
 use crate::hash::Hasher;
 #[cfg(verus_keep_ghost)]
 use crate::model::FILE_MAX;
@@ -104,6 +105,16 @@ pub struct Store<D: Disk> {
     pub(super) data: Hasher,
     /// first I/O error. device untouched after
     pub(super) failed: bool,
+    /// recovery left out a batch that was not whole
+    pub(super) torn: bool,
+    /// log bytes compared with their copy, and a hash of them. see `twin`
+    pub(super) twinned: u64,
+    pub(super) twin: Hasher,
+    /// some of the copy is not flushed
+    pub(super) loose: bool,
+    pub(super) rotten: bool,
+    /// a shorter log is being built beside
+    pub(super) draft: Option<Awaited>,
     /// durable history: `base`, then `last`, batch `head` committed
     #[allow(dead_code)]
     pub(super) base: Ghost<Seq<SpecStoredOp>>,
@@ -126,6 +137,26 @@ pub struct Store<D: Disk> {
 
 /// about what one core hashes per device round trip
 pub const HASH_BUDGET: u64 = 128 * 1024;
+
+/// share of a log half that growth leaves free
+pub const GROWTH_KEEPS: u64 = 16;
+
+/// share that removals leave free: in a fork a removal is a record too
+pub const REMOVAL_KEEPS: u64 = 64;
+
+/// a full log still takes what empties it
+fn kept_back(op: &StoredOp, room: u64) -> u64 {
+    match op {
+        Op::Drop { .. } => 0,
+        Op::Seal { .. } => room / REMOVAL_KEEPS,
+        Op::Edit { edit, .. } => match edit {
+            Edit::Unlink { .. } | Edit::Reap { .. } | Edit::Truncate { .. } | Edit::Punch { .. } | Edit::SetMeta { .. } => room / REMOVAL_KEEPS,
+            Edit::SetXattr { value: None, .. } => room / REMOVAL_KEEPS,
+            _ => room / GROWTH_KEEPS,
+        },
+        Op::Fork { .. } => room / GROWTH_KEEPS,
+    }
+}
 
 impl<D: Disk> View for Store<D> {
     type V = Space;
@@ -230,6 +261,13 @@ impl<D: Disk> Store<D> {
         &&& forall|a: int| #[trigger] old.named(a) ==> self.named(a) && self.device().body[a] == old.device().body[a]
     }
 
+    /// since `old`: bytes it named are unchanged, named still or not. a
+    /// checkpoint does no less, and only a write after it can do more
+    pub open(super) spec fn leaves(&self, old: &Self) -> bool {
+        &&& self.device().body.len() == old.device().body.len()
+        &&& forall|a: int| #[trigger] old.named(a) ==> self.device().body[a] == old.device().body[a]
+    }
+
     /// a write into bytes nothing named
     pub(super) proof fn fresh_write_keeps(&self, old: &Self, run: Extent)
         requires
@@ -273,7 +311,7 @@ impl<D: Disk> Store<D> {
     /// pieces located in `old` read the same now
     pub proof fn located_stays(&self, old: &Self, pieces: Seq<Piece>)
         requires
-            self.keeps(old),
+            self.leaves(old),
             fits(pieces, old.device().body.len()),
             drawn_from(pieces, old.names()),
         ensures
@@ -325,7 +363,7 @@ impl<D: Disk> Store<D> {
     }
 
     pub open(super) spec fn inv(&self) -> bool {
-        self.failed || self.inv_on(self.disk.model())
+        self.failed || (self.inv_on(self.disk.model()) && self.drafting(self.disk.model()))
     }
 
     /// invariant, were device in state `d`
@@ -501,13 +539,22 @@ impl<D: Disk> Store<D> {
     {
         let free = self.free();
         match op_len(op) {
-            Some(len) if len as u64 <= free => {},
-            _ => return Err(StoreError::NoSpace),
+            Some(len) if len as u64 <= free && kept_back(op, self.layout.room) <= free - len as u64 => {},
+            _ => return Err(StoreError::LogFull),
         }
         let ghost body = self.disk.model().body;
         let ghost ops = self.all();
-        self.image.absorb(op, Ghost(ops), Ghost(body))?;
+        if let Err(e) = self.image.absorb(op, Ghost(ops), Ghost(body)) {
+            proof {
+                self.still_drafting(old(self), self.disk.model(), self.disk.model());
+            }
+            return Err(e);
+        }
         put_op(&mut self.pend, op);
+        if let Some(draft) = &mut self.draft {
+            put_op(&mut draft.delta, op);
+            draft.delta_ops = Ghost(draft.delta_ops@.push(op@));
+        }
         if !chunk.is_empty() {
             if self.hashing && chunk.len() as u64 <= self.spare {
                 self.data.feed(chunk);
@@ -522,6 +569,7 @@ impl<D: Disk> Store<D> {
             assert(fresh.push(op@).drop_last() =~= fresh);
             assert(self.queue() =~= queue.push(op@));
             assert(self.all() =~= ops.push(op@));
+            self.draft_misses(old(self), op@, self.disk.model());
             assert(resolve_all(queue.push(op@), body) =~= resolve_all(queue, body).push(resolve(op@, body)));
             assert(batch_data(fresh, body) + chunk@ =~= batch_data(fresh.push(op@), body));
             assert(chunk@.len() == 0 ==> batch_data(fresh, body) + chunk@ =~= batch_data(fresh, body));
@@ -567,14 +615,17 @@ impl<D: Disk> Store<D> {
             },
     {
         let free = self.free();
-        if free < WRITE_LEN as u64 {
-            return Err(StoreError::NoSpace);
+        if free < WRITE_LEN as u64 || free - (WRITE_LEN as u64) < self.layout.room / GROWTH_KEEPS {
+            return Err(StoreError::LogFull);
         }
         let ghost idle = self.disk.model();
         let ghost ops = self.all();
         let ghost before = self.image;
         let want = (data.len() as u64 + BLOCK - 1) / BLOCK;
         let Some(run) = self.image.take(want, Ghost(ops), Ghost(idle.body)) else {
+            proof {
+                self.still_drafting(old(self), idle, idle);
+            }
             return Err(StoreError::NoSpace);
         };
         let n = if data.len() as u64 <= run.len {
@@ -593,7 +644,9 @@ impl<D: Disk> Store<D> {
             assert(pad == pad_of(n as int));
             self.image.space_is_replay(ops, idle.body);
             assert(self.image.marked(run.addr as int));
+            self.still_drafting(old(self), idle, idle);
             self.data_write_keeps_inv(before, run.addr as int, whole);
+            self.fresh_write_keeps_draft(old(self), run.addr as int, whole);
             self.crash_allowed(written, allowed);
         }
         if self.disk.write_padded(run.addr, chunk, pad, Ghost(allowed)).is_err() {
@@ -604,40 +657,25 @@ impl<D: Disk> Store<D> {
         let run = Extent { addr: run.addr, len: n as u64 };
         assert(chunk@ =~= data@.take(n as int));
         proof {
-            let grown = whole_blocks(run);
-            assert(self.image.took(&before, grown)) by {
-                assert forall|a: int|
-                    #![trigger self.image.marked(a)]
-                    #![trigger before.marked(a)]
-                    grown.holds(a) implies !before.marked(a) && self.image.marked(a) by {
-                    assert(took.addr <= a < took.addr + took.len);
-                }
-            }
+            self.image.took_part(&before, took, whole_blocks(run));
+            self.image.took_part(&before, took, run);
             assert(self.layout.in_data(run.addr + run.len - 1));
-            assert(self.image.took(&before, run)) by {
-                assert forall|a: int|
-                    #![trigger self.image.marked(a)]
-                    #![trigger before.marked(a)]
-                    run.holds(a) implies !before.marked(a) && self.image.marked(a) by {
-                    assert(took.addr <= a < took.addr + took.len);
-                }
-            }
         }
         Ok(run)
     }
 
     /// where a read's bytes are. no device access
-    pub fn locate(&self, vol: Vol, ino: Ino, off: u64, len: usize) -> (pieces: Result<Vec<Piece>, StoreError>)
+    pub fn locate(&self, vol: Vol, ino: Ino, off: u64, len: usize) -> (found: Result<Found, StoreError>)
         requires
             self.inv(),
         ensures
-            match (pieces, tree_of(self@, vol)) {
-                (Ok(pieces), Ok(tree)) => {
+            match (found, tree_of(self@, vol)) {
+                (Ok(found), Ok(tree)) => {
                     let body = self.device().body;
-                    &&& read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(gathered(pieces@, body))
-                    &&& fits(pieces@, body.len())
-                    &&& gathered(pieces@, body).len() <= len
-                    &&& drawn_from(pieces@, self.names())
+                    &&& read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(gathered(found.pieces@, body))
+                    &&& fits(found.pieces@, body.len())
+                    &&& gathered(found.pieces@, body).len() <= len
+                    &&& drawn_from(found.pieces@, self.names())
                 },
                 (Ok(_), Err(_)) => false,
                 (Err(StoreError::Fs(e)), Ok(tree)) => !self.failed() ==> read(tree, ino, off as nat, len as nat)
@@ -651,16 +689,16 @@ impl<D: Disk> Store<D> {
         }
         let ghost body = self.disk.model().body;
         match self.image.locate(vol, ino, off, len, Ghost(self.all()), Ghost(body)) {
-            Ok(pieces) => {
+            Ok(found) => {
                 proof {
                     self.image.space_is_replay(self.all(), body);
-                    assert forall|i: int, a: int| 0 <= i < pieces@.len() && #[trigger] pieces@[i].holds(a) implies self.names()(
+                    assert forall|i: int, a: int| 0 <= i < found.pieces@.len() && #[trigger] found.pieces@[i].holds(a) implies self.names()(
                         a,
                     ) by {
                         assert(self.image.allowed()(a));
                     }
                 }
-                Ok(pieces)
+                Ok(found)
             },
             Err(e) => Err(StoreError::Fs(e)),
         }
@@ -679,10 +717,16 @@ impl<D: Disk> Store<D> {
                 (Err(_), _) => true,
             },
     {
-        let pieces = self.locate(vol, ino, off, len)?;
-        match fetch(&self.disk, pieces.as_slice()) {
-            Ok(data) => Ok(data),
-            Err(_) => Err(StoreError::Io),
+        let found = self.locate(vol, ino, off, len)?;
+        let len = span(found.pieces.as_slice(), Ghost(self.disk.model().body));
+        let mut data: Vec<u8> = vec![0; len];
+        match fetch(&self.disk, &found, data.as_mut_slice()) {
+            Ok(_) => {
+                assert(data@.take(len as int) =~= data@);
+                Ok(data)
+            },
+            Err(Fault::Device) => Err(StoreError::Io),
+            Err(Fault::Damaged(at)) => Err(StoreError::Damaged(at)),
         }
     }
 
@@ -771,9 +815,26 @@ impl<D: Disk> Store<D> {
         self.head.base
     }
 
+    /// log bytes free, counting what is not committed yet as used
+    pub fn log_free(&self) -> u64
+        requires
+            self.inv(),
+    {
+        if self.failed {
+            0
+        } else {
+            self.free()
+        }
+    }
+
     /// bytes one log half holds
     pub fn log_room(&self) -> u64 {
         self.layout.room
+    }
+
+    /// recovery left out the newest batch: it was not whole
+    pub fn torn(&self) -> bool {
+        self.torn
     }
 
     /// see `HASH_BUDGET`
@@ -786,6 +847,11 @@ impl<D: Disk> Store<D> {
             final(self).keeps(old(self)),
     {
         self.budget = bytes;
+        proof {
+            if !self.failed {
+                self.still_drafting(old(self), self.disk.model(), self.disk.model());
+            }
+        }
     }
 
     pub fn data_blocks(&self) -> u64 {
@@ -845,7 +911,23 @@ impl<D: Disk> Store<D> {
             },
     {
         let ghost found = recovered(Crashed { head: disk.model().head, body: disk.model().body });
-        Self::recover_within(disk, Ghost(|c: Crashed| recovered(c) == found))
+        Self::recover_within(disk, false, Ghost(|c: Crashed| recovered(c) == found))
+    }
+
+    /// Corrupt if the newest head's batch is not whole: writes nothing then
+    pub fn recover_newest(disk: D) -> (store: Result<Store<D>, StoreError>)
+        ensures
+            store matches Ok(store) ==> {
+                &&& store.inv()
+                &&& !store.failed()
+                &&& recovered(Crashed { head: disk.model().head, body: disk.model().body }) == Some(
+                    store.durable(),
+                )
+                &&& store.pending() == Seq::<SpecOp>::empty()
+            },
+    {
+        let ghost found = recovered(Crashed { head: disk.model().head, body: disk.model().body });
+        Self::recover_within(disk, true, Ghost(|c: Crashed| recovered(c) == found))
     }
 
     /// tightest contract
@@ -874,11 +956,9 @@ impl<D: Disk> Store<D> {
         ensures
             !final(self).failed() ==> final(self).keeps(old(self)),
             final(self).inv(),
-            done is Ok ==> !final(self).failed() && final(self)@ == old(self)@ && final(self).durable() == old(
-                self,
-            ).durable() + old(self).flushing() + old(self).pending() && final(self).pending() == Seq::<
-                SpecOp,
-            >::empty(),
+            done is Ok ==> !final(self).failed() && final(self).idle() && final(self)@ == old(self)@
+                && final(self).durable() == old(self).durable() + old(self).flushing() + old(self).pending()
+                && final(self).pending() == Seq::<SpecOp>::empty(),
     {
         let ghost (durable, flushing) = (self.durable(), self.flushing());
         let ghost (carried, pending) = (self.carried(), self.pending());
@@ -899,6 +979,7 @@ impl<D: Disk> Store<D> {
             final(self).inv(),
             done is Ok ==> !final(self).failed() && final(self)@ == old(self)@ && replay(final(self).durable())
                 == Some(final(self)@) && final(self).pending() == Seq::<SpecOp>::empty(),
+            !final(self).failed() ==> final(self).leaves(old(self)),
     {
         let ghost (durable, flushing) = (self.durable(), self.flushing());
         let ghost tree = self@;

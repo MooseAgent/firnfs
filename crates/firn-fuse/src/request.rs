@@ -15,7 +15,7 @@ pub enum Op<'a> {
     BatchForget {
         items: &'a [u8],
     },
-    Getattr,
+    Getattr(GetattrIn),
     Setattr(SetattrIn),
     Readlink,
     Symlink {
@@ -80,6 +80,10 @@ pub enum Op<'a> {
     },
     Releasedir(ReleaseIn),
     Fsyncdir,
+    /// only for a mount backed by a device, as the next
+    Syncfs,
+    /// last request: `umount` waits for the answer
+    Destroy,
     /// restricted ioctl. reply carries up to `out_size`
     Ioctl {
         cmd: u32,
@@ -115,6 +119,7 @@ pub fn fixed_len(opcode: u32) -> usize {
     match opcode {
         FORGET => size_of::<ForgetIn>(),
         BATCH_FORGET => size_of::<BatchForgetIn>(),
+        GETATTR => size_of::<GetattrIn>(),
         SETATTR => size_of::<SetattrIn>(),
         MKNOD => size_of::<MknodIn>(),
         MKDIR => size_of::<MkdirIn>(),
@@ -148,7 +153,7 @@ pub fn decode<'a>(opcode: u32, fixed: &[u8], rest: &'a [u8]) -> Option<Op<'a>> {
                 items: rest.get(..count.checked_mul(size_of::<ForgetOne>())?)?,
             }
         }
-        GETATTR => Op::Getattr,
+        GETATTR => Op::Getattr(read(fixed)?),
         SETATTR => Op::Setattr(read(fixed)?),
         READLINK => Op::Readlink,
         SYMLINK => {
@@ -230,6 +235,8 @@ pub fn decode<'a>(opcode: u32, fixed: &[u8], rest: &'a [u8]) -> Option<Op<'a>> {
         },
         RELEASEDIR => Op::Releasedir(read(fixed)?),
         FSYNCDIR => Op::Fsyncdir,
+        SYNCFS => Op::Syncfs,
+        DESTROY => Op::Destroy,
         IOCTL => {
             let args: IoctlIn = read(fixed)?;
             Op::Ioctl {
@@ -272,6 +279,16 @@ impl<'a> Out<'a> {
             .copy_from_slice(bytes);
         self.len = end;
         Ok(())
+    }
+
+    /// room for `len` more. `filled` says how much of it was used
+    pub fn room(&mut self, len: usize) -> Result<&mut [u8], Errno> {
+        let end = self.len.checked_add(len).ok_or(libc::ERANGE)?;
+        self.buf.get_mut(self.len..end).ok_or(libc::ERANGE)
+    }
+
+    pub fn filled(&mut self, len: usize) {
+        self.len = (self.len + len).min(self.buf.len());
     }
 
     pub fn put<T: Pod>(&mut self, value: &T) -> Result<(), Errno> {

@@ -8,7 +8,7 @@ use super::layout::Layout;
 #[cfg(verus_keep_ghost)]
 use super::recovered::*;
 use super::store::*;
-use crate::disk::{Crashed, Disk};
+use crate::disk::{read_vec, Crashed, Disk};
 #[cfg(verus_keep_ghost)]
 use crate::hash::blake3;
 use crate::hash::Hasher;
@@ -146,6 +146,12 @@ impl<D: Disk> Store<D> {
             budget: HASH_BUDGET,
             data: Hasher::new(),
             failed: false,
+            torn: false,
+            twinned: 0,
+            twin: Hasher::new(),
+            loose: false,
+            rotten: false,
+            draft: None,
             base: Ghost(Seq::empty()),
             last: Ghost(Seq::empty()),
             mid: Ghost(Seq::empty()),
@@ -159,6 +165,7 @@ impl<D: Disk> Store<D> {
             let none = Seq::<SpecStoredOp>::empty();
             assert(store.kept() =~= none);
             assert(store.all() =~= none);
+            store.no_draft_rests(d);
             assert(log_in(body, 0, 0) =~= Seq::<u8>::empty());
             assert(tail_in(body, 0, 0, 0) =~= Seq::<u8>::empty());
             d.quiet_bytes_are_held(layout.log_at(0), 0);
@@ -208,7 +215,7 @@ impl<D: Disk> Store<D> {
         } else {
             layout.room
         };
-        let Ok(bytes) = disk.read(at, h.len as usize) else {
+        let Ok(bytes) = read_vec(disk, at, h.len as usize) else {
             return Err(StoreError::Io);
         };
         let mut log = Hasher::new();
@@ -248,7 +255,8 @@ impl<D: Disk> Store<D> {
                 assert(new.take(k + 1).last() == new[k as int]);
             }
             let ghost front = batch_data(new.take(k as int), body);
-            if let Op::Edit { edit: Edit::Write { data: named, .. }, .. } = &batch[k] {
+            if let Op::Edit { edit: Edit::Write { data: placed, .. }, .. } = &batch[k] {
+                let named = &placed.runs;
                 let mut r: usize = 0;
                 assert(named@.take(0) =~= Seq::<crate::disk::Extent>::empty());
                 assert(front + Seq::<u8>::empty() =~= front);
@@ -269,7 +277,7 @@ impl<D: Disk> Store<D> {
                         assert(!runs(new[k as int])[r as int].within(body.len()));
                         return Ok(None);
                     }
-                    let Ok(chunk) = disk.read(at.addr, at.len as usize) else {
+                    let Ok(chunk) = read_vec(disk, at.addr, at.len as usize) else {
                         return Err(StoreError::Io);
                     };
                     data.feed(chunk.as_slice());
@@ -305,8 +313,9 @@ impl<D: Disk> Store<D> {
         Ok(Some((ops, Ghost(old), Ghost(new), log)))
     }
 
-    /// also: whether other slot holds a head not older
-    pub(super) fn pick(disk: &D, layout: Layout) -> (out: Result<
+    /// also: whether other slot holds a head not older. `strict`: the
+    /// newest or none
+    pub(super) fn pick(disk: &D, layout: Layout, strict: bool) -> (out: Result<
         (Head, u64, Vec<StoredOp>, Ghost<Seq<SpecStoredOp>>, Ghost<Seq<SpecStoredOp>>, Hasher, bool),
         StoreError,
     >)
@@ -361,6 +370,9 @@ impl<D: Disk> Store<D> {
                 None => false,
             };
             return Ok((first, slot, ops, old, new, log, stale));
+        }
+        if strict {
+            return Err(StoreError::Corrupt);
         }
         let Some(second) = second else {
             return Err(StoreError::Corrupt);
@@ -464,7 +476,7 @@ impl<D: Disk> Store<D> {
     }
 
     /// torn newer head replaced: later writes must not revive it
-    pub fn recover_within(mut disk: D, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (store: Result<
+    pub fn recover_within(mut disk: D, strict: bool, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (store: Result<
         Store<D>,
         StoreError,
     >)
@@ -489,7 +501,7 @@ impl<D: Disk> Store<D> {
         let layout = Layout::new(disk.capacity());
         let ghost quiet = disk.model();
         let ghost body = quiet.body;
-        let (head, slot, ops, Ghost(old), Ghost(new), log, stale) = Self::pick(&disk, layout)?;
+        let (head, slot, ops, Ghost(old), Ghost(new), log, stale) = Self::pick(&disk, layout, strict)?;
         if head.seq == 0 || head.seq == u64::MAX {
             return Err(StoreError::Corrupt);
         }
@@ -537,6 +549,12 @@ impl<D: Disk> Store<D> {
             budget: HASH_BUDGET,
             data: Hasher::new(),
             failed: false,
+            torn: stale,
+            twinned: 0,
+            twin: Hasher::new(),
+            loose: false,
+            rotten: false,
+            draft: None,
             base: Ghost(old),
             last: Ghost(new),
             mid: Ghost(Seq::empty()),
@@ -548,6 +566,7 @@ impl<D: Disk> Store<D> {
         proof {
             let none = Seq::<SpecStoredOp>::empty();
             assert(store.all() =~= kept);
+            store.no_draft_rests(store.disk.model());
             assert(store.flushing() =~= Seq::<SpecOp>::empty());
             assert(store.pending() =~= Seq::<SpecOp>::empty());
             assert(batch_data(none, body) =~= Seq::<u8>::empty());

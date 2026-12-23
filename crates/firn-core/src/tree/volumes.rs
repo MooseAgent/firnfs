@@ -5,7 +5,7 @@ use super::fs::refines;
 use super::fs::Fs;
 #[cfg(verus_keep_ghost)]
 use crate::disk::below;
-use crate::disk::Piece;
+use crate::disk::Found;
 #[cfg(verus_keep_ghost)]
 use crate::disk::{drawn_from, fits, gathered};
 #[cfg(verus_keep_ghost)]
@@ -136,6 +136,41 @@ impl Volumes {
         out
     }
 
+    /// shares nodes until either changes
+    pub fn copy(&self, Ghost(body): Ghost<Seq<u8>>) -> (out: Volumes)
+        requires
+            self.inv(body),
+        ensures
+            out.inv(body),
+            out.space(body) == self.space(body),
+    {
+        let mut vols: BTreeMap<Vol, Volume> = BTreeMap::new();
+        let mut ids: Vec<Vol> = Vec::with_capacity(self.ids.len());
+        while ids.len() < self.ids.len()
+            invariant
+                btree_map_inv(&self.vols),
+                btree_map_inv(&vols),
+                ids@ == self.ids@.take(ids@.len() as int),
+                ids@.len() <= self.ids@.len(),
+                forall|v: Vol| #[trigger]
+                    vols@.contains_key(v) ==> self.vols@.contains_key(v) && vols@[v] == self.vols@[v],
+                forall|v: Vol| ids@.contains(v) && self.vols@.contains_key(v) ==> #[trigger] vols@.contains_key(v),
+            decreases self.ids@.len() - ids@.len(),
+        {
+            let vol = self.ids[ids.len()];
+            if let Some(volume) = self.vols.get(&vol) {
+                let copy = Volume { fs: volume.fs.fork(), sealed: volume.sealed, parent: volume.parent };
+                assert(copy == *volume);
+                vols.insert(vol, copy);
+            }
+            ids.push(vol);
+            assert(ids@ =~= self.ids@.take(ids@.len() as int));
+        }
+        assert(ids@ =~= self.ids@);
+        assert(vols@ =~= self.vols@);
+        Volumes { vols, ids }
+    }
+
     pub fn get(&self, vol: Vol, Ghost(body): Ghost<Seq<u8>>) -> (found: Option<&Volume>)
         requires
             self.inv(body),
@@ -217,21 +252,21 @@ impl Volumes {
         len: usize,
         Ghost(body): Ghost<Seq<u8>>,
         Ghost(allowed): Ghost<spec_fn(int) -> bool>,
-    ) -> (pieces: Result<Vec<Piece>, Error>)
+    ) -> (found: Result<Found, Error>)
         requires
             self.inv(body),
             self.confined(allowed),
             body.len() <= u64::MAX,
             forall|a: int| #[trigger] allowed(a) ==> 0 <= a < body.len(),
         ensures
-            match (pieces, tree_of(self.space(body), vol)) {
-                (Ok(pieces), Ok(tree)) => {
+            match (found, tree_of(self.space(body), vol)) {
+                (Ok(found), Ok(tree)) => {
                     &&& model::read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(
-                        gathered(pieces@, body),
+                        gathered(found.pieces@, body),
                     )
-                    &&& fits(pieces@, body.len())
-                    &&& gathered(pieces@, body).len() <= len
-                    &&& drawn_from(pieces@, allowed)
+                    &&& fits(found.pieces@, body.len())
+                    &&& gathered(found.pieces@, body).len() <= len
+                    &&& drawn_from(found.pieces@, allowed)
                 },
                 (Err(e), Ok(tree)) => model::read(tree, ino, off as nat, len as nat) == Err::<Seq<u8>, Error>(e),
                 (Err(e), Err(gone)) => e == gone,

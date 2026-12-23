@@ -2,6 +2,7 @@
 
 use vstd::prelude::*;
 
+mod arc;
 pub mod digest;
 pub mod disk;
 pub mod hash;

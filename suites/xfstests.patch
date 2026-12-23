@@ -1,0 +1,94 @@
+diff --git a/common/rc b/common/rc
+index 750a8d8..4093fda 100644
+--- a/common/rc
++++ b/common/rc
+@@ -310,6 +310,15 @@ _has_dmesg_since_option()
+ 
+ _mount()
+ {
++	# most tests say the type without the subtype, some leave it out
++	local typed=no args=()
++	for arg in "$@"; do
++		[ "$arg" = fuse ] && arg=fuse.firnfs
++		case "$arg" in -t|--*|*remount*) typed=yes ;; esac
++		args+=("$arg")
++	done
++	[ $typed = no -a -b "$1" ] && args=(-t fuse.firnfs "${args[@]}")
++	set -- "${args[@]}"
+ 	$MOUNT_PROG "$@"
+ 	ret=$?
+ 	if [ "$ret" -ne 0 ]; then
+@@ -936,7 +945,7 @@ _try_mkfs_dev()
+ 	# do nothing for 9p
+ 	;;
+     fuse)
+-	# do nothing for fuse
++	$FIRNFS mkfs "${@: -1}" --force
+ 	;;
+     virtiofs)
+ 	# do nothing for virtiofs
+@@ -1012,7 +1021,11 @@ _scratch_mkfs()
+ 	local mkfs_status
+ 
+ 	case $FSTYP in
+-	nfs*|afs|cifs|ceph|overlay|glusterfs|pvfs2|9p|fuse|virtiofs)
++	fuse)
++		$FIRNFS_FORMAT $SCRATCH_DEV
++		return $?
++		;;
++	nfs*|afs|cifs|ceph|overlay|glusterfs|pvfs2|9p|virtiofs)
+ 		# unable to re-create this fstyp, just remove all files in
+ 		# $SCRATCH_MNT to avoid EEXIST caused by the leftover files
+ 		# created in previous runs
+@@ -1425,6 +1438,9 @@ _try_scratch_mkfs_sized()
+ 	bcachefs)
+ 		$MKFS_BCACHEFS_PROG $MKFS_OPTIONS --fs_size=$fssize $blocksize_opt "$@" $SCRATCH_DEV
+ 		;;
++	fuse)
++		$FIRNFS_FORMAT $SCRATCH_DEV $fssize
++		;;
+ 	*)
+ 		_notrun "Filesystem $FSTYP not supported in _scratch_mkfs_sized"
+ 		;;
+@@ -1779,7 +1795,7 @@ _fs_type()
+     #
+     _df_device $1 | $AWK_PROG '{ print $2 }' | \
+         sed -e 's/nfs4/nfs/' -e 's/fuse.glusterfs/glusterfs/' \
+-            -e 's/fuse.ceph-fuse/ceph-fuse/'
++            -e 's/fuse.ceph-fuse/ceph-fuse/' -e 's/fuse\(blk\)\?.firnfs/fuse/'
+ }
+ 
+ # return the FS mount options of a mounted device
+@@ -3739,7 +3755,7 @@ _check_test_fs()
+ 	# no way to check consistency for 9p
+ 	;;
+     fuse)
+-	# no way to check consistency for fuse
++	_check_firnfs $TEST_DEV
+ 	;;
+     virtiofs)
+ 	# no way to check consistency for virtiofs
+@@ -3776,6 +3792,14 @@ _check_test_fs()
+     esac
+ }
+ 
++_check_firnfs()
++{
++	local at=$(findmnt -n -o TARGET -S $1 | head -1)
++	$FIRNFS check ${at:-$1} >>$seqres.full 2>&1 && return 0
++	_log_err "firnfs check: $1 is damaged"
++	return 1
++}
++
+ # check the file system passed in as $1
+ _check_dev_fs()
+ {
+@@ -3801,7 +3825,7 @@ _check_dev_fs()
+ 	# no way to check consistency for 9p
+ 	;;
+     fuse)
+-	# no way to check consistency for fuse
++	_check_firnfs $device
+ 	;;
+     virtiofs)
+ 	# no way to check consistency for virtiofs

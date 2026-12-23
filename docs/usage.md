@@ -1,6 +1,6 @@
 # Usage
 
-How to build firnfs, make and mount a filesystem, work with volumes, run containers on it, and tune a mount.
+How to build firnfs, make and mount a filesystem, keep one running, work with volumes, run containers on it, and tune a mount.
 
 ## Build
 
@@ -15,12 +15,14 @@ The binary is `target/release/firnfs`. Running it needs `fusermount3` on `PATH`.
 | Command | What it does |
 | --- | --- |
 | `firnfs mkfs <image> <size>[K\|M\|G] [--sparse]` | Creates an image holding volume 1, empty |
+| `firnfs mkfs <device> [--force]` | The same on a whole block device. Refused without `--force` if there is data at its start |
 | `firnfs mount <image> <mountpoint> [options]` | Serves the image until it is unmounted |
 | `firnfs fork <mountpoint> <volume> [<new>]` | Makes a volume that starts as a copy of a sealed one, and prints its number |
 | `firnfs seal <mountpoint> <volume>` | Makes a volume read-only for good |
 | `firnfs drop <mountpoint> <volume>` | Removes a volume. Its forks have to go first |
 | `firnfs apply <mountpoint> <volume> < layer.tar` | Unpacks a tar into a volume as an image layer, whiteouts included, without a request per file |
 | `firnfs usage <mountpoint> <volume>` | Prints how many files and directories a volume made or changed since it was forked, and the bytes it wrote for them |
+| `firnfs check <image or mountpoint>` | Reads every block, compares it with its checksum, and names what is damaged |
 | `firnfs stats <mountpoint>` | Prints how many requests of each kind the mount has served, and the time the server spent in them |
 | `firnfs probe <image>` | Measures the device and prints values for the tuning options |
 
@@ -34,7 +36,7 @@ $ ls /mnt/firn
 $ fusermount3 -u /mnt/firn
 ```
 
-`mount` runs in the foreground. It needs `fusermount3` on `PATH`. The mount point is the directory of volumes, each named by its number. `mkfs` makes volume 1, empty and owned by whoever ran it, so `/mnt/firn/1` is where files go on a filesystem that is never forked.
+`mount` runs in the foreground, see [A filesystem that is always there](#a-filesystem-that-is-always-there) for the other ways. The mount point is the directory of volumes, each named by its number. `mkfs` makes volume 1, empty and owned by whoever ran it, so `/mnt/firn/1` is where files go on a filesystem that is never forked.
 
 ```console
 $ firnfs seal /mnt/firn 1
@@ -58,6 +60,61 @@ $ zcat layer.tar.gz | firnfs apply /mnt/firn 4
 `apply` writes the tar to `/mnt/firn/4.tar`, a write-only file that is not listed, and the server unpacks it as containerd would unpack a layer. It works on a volume nothing has looked into yet, and the volume answers `EBUSY` to everything else until the stream ends. See [design.md](design.md#layers-as-streams).
 
 Mounted by root, the filesystem serves other users and allows setuid files, as a container's root needs, raises the kernel's read-ahead for the mount from 128 KiB to 1 MiB, and lifts the kernel's 1% cap on dirty pages for the mount. Mounted by anyone else it is `nosuid,nodev` and private to that user.
+
+## A filesystem that is always there
+
+`--volume <n>` puts one volume at the mount point as an ordinary filesystem, without the directory of volumes. `--background` returns once the filesystem is mounted; the server then logs to syslog.
+
+```console
+$ firnfs mount /dev/nvme1n1 /srv --volume 1 --background
+```
+
+mount(8) and fstab work once the binary is linked where mount looks for helpers. A mount made that way is in the background and shows volume 1 unless `volume=` says otherwise.
+
+```console
+$ ln -s /usr/local/bin/firnfs /sbin/mount.fuse.firnfs
+$ mount -t fuse.firnfs -o commit-ms=20,noexec /dev/nvme1n1 /srv
+```
+
+```
+# /etc/fstab
+/dev/nvme1n1  /srv  fuse.firnfs  defaults,nofail  0  0
+```
+
+As a systemd service, in the foreground, so that systemd sees its messages and its end. It reports readiness (`Type=notify`) when the mount is up.
+
+```
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/firnfs mount /dev/nvme1n1 /srv --volume 1
+TimeoutStopSec=60
+```
+
+Every option can be given as `--name value` or as `-o name=value`. The usual ones of mount(8), such as `ro`, `noexec`, `nodev` and `noatime`, go to the kernel.
+
+### Stopping
+
+`umount` writes everything and ends the server. On a block device it returns after the last commit. On an image it returns a moment before, and a mount or a check that follows at once waits for that.
+
+SIGTERM, SIGINT and SIGHUP commit, then detach the mount point. Programs with files open there keep them, and the server ends when the last one is closed. A second signal commits and ends it at once, and those programs lose the filesystem.
+
+Run as root, the server sets its `oom_score_adj` to -1000 unless it was given another. Killed for memory it would take every program on the mount with it.
+
+### Checking
+
+```console
+$ firnfs check /srv
+volume 1, var/db/table: bytes from 4096, at byte 11542528 of the image, do not match
+262144 blocks of 4096 bytes read, 1 damaged
+```
+
+A mounted filesystem is checked while it is in use. The exit status is 0 only if nothing is damaged. A check of an image that is not mounted also compares the metadata log with its second copy. What was found damaged at a mount or by a read is said on standard error or in syslog.
+
+### Backups
+
+A sealed volume does not change, so any tool that copies files gets one moment of the filesystem from it. Volumes are the unit of that: what is to be backed up while in use has to be stopped long enough to seal its volume and go on in a fork, a few milliseconds for the two. There is no format for sending a volume to another machine yet.
+
+An image can be copied as a file only while it is not mounted.
 
 ## containerd
 
@@ -109,6 +166,8 @@ Set `FIRNFS_MOUNT_OPTIONS=--unshared` to run it without page sharing. `-test.run
 
 | Option | Effect |
 | --- | --- |
+| `--volume <n>` | The mount point is volume `n` itself |
+| `--background` | Return once mounted, serve from a process of its own, log to syslog |
 | `--unshared` | Forks do not share cached pages, and opening a file costs no round trip |
 | `--relaxed` | `fsync` returns at once |
 | `--io-uring` | Fail unless requests travel over io_uring |
@@ -121,7 +180,7 @@ By default forks share the kernel's cached pages for files they have not changed
 
 ### Durability
 
-- Pending work is committed every 50 ms. `--commit-ms <n>` changes that.
+- Pending work is committed every 50 ms. `--commit-ms <n>` changes that. This is the server's part: the kernel holds written data for up to 30 seconds first by default, as it does for ext4.
 - By default `fsync` commits before it returns.
 - With `--relaxed`, `fsync` returns at once. A crash can lose up to one commit interval of acknowledged work. Ordering still holds. This is unsafe for programs that acknowledge something to another machine after `fsync`.
 
@@ -150,6 +209,8 @@ Two options depend on what the device costs. `firnfs probe disk.img` measures th
 
 A cost gets an option only if it differs between devices by more than the code can find out or absorb. Everything else is fixed.
 
-## Image files
+## Images and devices
 
-`mkfs` writes every byte of the image once, which took 7 seconds for 4 GiB here. A host filesystem is slow the first time a block of a file is written, and firnfs never overwrites in place, so without this every write would pay that cost. `mkfs --sparse` skips the writing and leaves writes slower.
+A block device spares the host filesystem between firnfs and the disk. `mkfs` takes all of it, and nothing else can mount or format it while it is mounted. Mounted by root it shows as type `fuseblk.firnfs`, and two things work that a FUSE mount of a file cannot have: `sync` and `syncfs` wait for a commit, and `umount` returns after the last one. It is the better choice for a filesystem that is always there.
+
+An image file is easier to handle. `mkfs` writes every byte of the image once, which took 7 seconds for 4 GiB here. A host filesystem is slow the first time a block of a file is written, and firnfs never overwrites in place, so without this every write would pay that cost. `mkfs --sparse` skips the writing and leaves writes slower.

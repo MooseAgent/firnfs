@@ -7,6 +7,7 @@ use firn_core::disk::{Crashed, Disk, IoError, Pending};
 use firn_core::model::{Edit, Ino, Link, Meta, Op, Vol, BLOCK, ROOT, SCRATCH};
 use firn_core::store::{Store, StoreError};
 use firn_core::tree::Body;
+use firn_core::wire::get_head;
 use std::cell::RefCell;
 use std::rc::Rc;
 use vstd::prelude::*;
@@ -121,8 +122,9 @@ impl Disk for SimDisk {
     }
 
     #[verifier::external_body]
-    fn read(&self, off: u64, len: usize) -> Result<Vec<u8>, IoError> {
-        Ok(self.0.borrow().body[off as usize..off as usize + len].to_vec())
+    fn read(&self, off: u64, len: usize, out: &mut [u8], at: usize) -> Result<(), IoError> {
+        out[at..at + len].copy_from_slice(&self.0.borrow().body[off as usize..off as usize + len]);
+        Ok(())
     }
 
     #[verifier::external_body]
@@ -328,6 +330,7 @@ fn edit(
         gid: rng.below(2) as u32,
         mtime: rng.next(),
         ctime: rng.next(),
+        atime: rng.next(),
     };
     let time = rng.next();
     // block edges about half the time
@@ -340,12 +343,14 @@ fn edit(
             }
     };
     let (size, off, dir) = (ragged(rng), ragged(rng), rng.below(3) == 0);
-    let edit = match rng.below(13) {
+    let edit = match rng.below(15) {
         10 => Edit::Link {
             ino: a,
             at: to,
             time,
         },
+        14 => return store.reserve(vol, a, off, size, meta.mtime, rng.below(2) == 0),
+        13 => return store.punch(vol, a, off, size, meta.mtime, rng.below(2) == 0),
         11..=12 => Edit::SetXattr {
             ino: a,
             name: key,
@@ -408,6 +413,52 @@ fn pipeline(
     Ok(())
 }
 
+/// the log's second copy complete, and no batch left to roll back
+fn commit_and_rest(store: &mut Store<SimDisk>) -> Result<(), StoreError> {
+    store.commit()?;
+    while store.twin()? {}
+    match store.rest()? {
+        Some(ticket) => store.settle(ticket.wait()),
+        None => Ok(()),
+    }
+}
+
+/// a checkpoint built beside the store, changes and commits meanwhile
+fn compact_beside(
+    rng: &mut Rng,
+    store: &mut Store<SimDisk>,
+    fresh: &mut Fresh,
+    trail: &mut Vec<Dump>,
+) -> Result<bool, ()> {
+    let plan = store.plan().ok_or(())?;
+    let draft = match plan.build() {
+        Ok(draft) => draft,
+        Err(StoreError::LogFull) => return Ok(false),
+        Err(e) => panic!("build: {e:?}"),
+    };
+    loop {
+        for _ in 0..rng.below(4) {
+            step(rng, store, fresh).map_err(io)?;
+        }
+        if rng.below(2) == 0 {
+            trail.push(dump(store));
+            store.commit().map_err(io)?;
+            let now = dump(store);
+            trail.clear();
+            trail.push(now);
+        }
+        if !store.park(&draft).map_err(io)? {
+            break;
+        }
+    }
+    trail.push(dump(store));
+    match store.adopt(draft) {
+        Ok(_) => Ok(true),
+        Err(StoreError::LogFull) => Ok(false),
+        Err(e) => Err(io(e)),
+    }
+}
+
 /// returns: device failed, crashed device, legal recoveries
 fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
     let mut rng = Rng(seed);
@@ -431,13 +482,21 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
         if rng.below(8) == 0 {
             let target = dump(&store);
             trail.push(target.clone());
-            let outcome = match rng.below(6) {
+            let outcome = match rng.below(7) {
+                6 => {
+                    let done = compact_beside(&mut rng, &mut store, &mut fresh, &mut trail);
+                    if done == Ok(true) {
+                        trail = vec![dump(&store)];
+                    }
+                    done.map(|_| false)
+                }
                 0 => match store.checkpoint() {
                     Ok(()) => Ok(true),
-                    Err(StoreError::NoSpace) => Ok(false),
+                    Err(StoreError::LogFull) => Ok(false),
                     Err(e) => Err(io(e)),
                 },
-                1 | 2 => store.commit().map(|()| true).map_err(io),
+                1 => store.commit().map(|()| true).map_err(io),
+                2 => commit_and_rest(&mut store).map(|()| true).map_err(io),
                 _ => pipeline(&mut rng, &mut store, &mut fresh, &mut trail).map(|()| false),
             };
             match outcome {
@@ -606,6 +665,7 @@ fn a_failed_operation_changes_nothing() {
         gid: 0,
         mtime: 0,
         ctime: 0,
+        atime: 0,
     };
     let (vol, kept, fill) = (1, 2, 3);
     let fork = Op::Fork {
@@ -694,6 +754,7 @@ fn a_fork_with_far_larger_inodes_checkpoints() {
         gid: 0,
         mtime: 0,
         ctime: 0,
+        atime: 0,
     };
     let create = |store: &mut Store<SimDisk>, vol, ino: u64| {
         let at = Link {
@@ -739,6 +800,7 @@ fn a_write_into_scattered_blocks_is_one_record() {
         gid: 0,
         mtime: 0,
         ctime: 0,
+        atime: 0,
     };
     let (vol, odd, even, big) = (1, 2, 3, 4);
     let fork = Op::Fork {
@@ -776,7 +838,7 @@ fn a_write_into_scattered_blocks_is_one_record() {
         .collect();
     store.pwrite(vol, big, 0, &data, 0, true).unwrap();
     store.commit().unwrap();
-    assert_eq!(store.committed() - log, 73 + 16 * 17);
+    assert_eq!(store.committed() - log, 41 + (16 + 4) * 17);
 
     // a short block, a hole, then more: three stretches to restate
     store.truncate(vol, big, 6000, 0, true).unwrap();
@@ -803,6 +865,7 @@ fn a_checkpoint_restates_a_big_file_by_what_changed() {
             gid: 0,
             mtime: 0,
             ctime: 0,
+            atime: 0,
         };
         let at = Link {
             dir: ROOT,
@@ -872,6 +935,91 @@ fn a_checkpoint_restates_a_big_file_by_what_changed() {
     }
 }
 
+/// a block that changed on the device is refused, wherever its record is
+#[test]
+fn a_damaged_block_is_never_read() {
+    let disk = SimDisk::new(8 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let (vol, file) = (1, 2);
+    let fork = Op::Fork {
+        from: SCRATCH,
+        to: vol,
+    };
+    store.mutate(&fork).unwrap();
+    let edit = Edit::Create {
+        at: Link {
+            dir: ROOT,
+            name: b"file".to_vec(),
+        },
+        ino: file,
+        dir: false,
+        meta: Meta {
+            mode: 0o100644,
+            rdev: 0,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            ctime: 0,
+            atime: 0,
+        },
+    };
+    store.mutate(&Op::Edit { vol, edit }).unwrap();
+    // block 2 cut short, 3 a hole
+    let data: Vec<u8> = (0..3 * BLOCK).map(|i| (i % 253) as u8).collect();
+    store.pwrite(vol, file, 0, &data, 0, true).unwrap();
+    store.truncate(vol, file, 2 * BLOCK + 100, 0, true).unwrap();
+    store.truncate(vol, file, 4 * BLOCK, 0, true).unwrap();
+    store.commit().unwrap();
+
+    let whole = |store: &Store<SimDisk>| store.read(vol, file, 0, 4 * BLOCK as usize);
+    let good = whole(&store).unwrap();
+    assert_eq!(
+        good[..2 * BLOCK as usize + 100],
+        data[..2 * BLOCK as usize + 100]
+    );
+    assert!(good[2 * BLOCK as usize + 100..]
+        .iter()
+        .all(|byte| *byte == 0));
+    let place = |store: &Store<SimDisk>, k: usize| {
+        let node = store.vols().volume(vol).unwrap().fs.nodes().get(file);
+        match &node.unwrap().body {
+            Body::File(file) => file.blocks(k).next().unwrap().addr,
+            Body::Dir(_) => unreachable!(),
+        }
+    };
+    let part = |store: &Store<SimDisk>, off, len| store.read(vol, file, off, len);
+    for round in 0..3 {
+        for k in 0..3 {
+            let at = place(&store, k);
+            // in the short block: past what the file has of it
+            let bit = at as usize + BLOCK as usize - 1;
+            disk.rot(|sim| &mut sim.body[bit]);
+            let off = k as u64 * BLOCK;
+            assert_eq!(whole(&store), Err(StoreError::Damaged(at)));
+            assert_eq!(part(&store, off + 50, 10), Err(StoreError::Damaged(at)));
+            // filling up a block reads the rest of it: damage must not pass for good
+            assert_eq!(
+                store.pwrite(vol, file, off + 5, &[1], 0, true),
+                Err(StoreError::Damaged(at))
+            );
+            let other = (off + BLOCK) % (3 * BLOCK);
+            let len = 100;
+            let there = other as usize..other as usize + len;
+            assert_eq!(part(&store, other, len).unwrap(), good[there]);
+            disk.rot(|sim| &mut sim.body[bit]);
+            assert_eq!(whole(&store).unwrap(), good);
+        }
+        // sums from the log's tail, from a checkpoint, from a recovery
+        match round {
+            0 => store.checkpoint().unwrap(),
+            _ => {
+                drop(store);
+                store = Store::recover(disk.clone()).unwrap();
+            }
+        }
+    }
+}
+
 /// damage to newest batch or head: fall back. older: reported
 #[test]
 fn a_flipped_bit_rolls_back_the_newest_commit_or_is_reported() {
@@ -934,4 +1082,83 @@ fn a_device_of_another_size_is_refused() {
     grown.resize(2 << 20, 0);
     let moved = SimDisk::quiet(sim.head.clone(), grown);
     assert!(matches!(Store::recover(moved), Err(StoreError::Resized)));
+}
+
+#[test]
+fn a_damaged_log_is_put_back_from_its_second_copy() {
+    let mut rng = Rng(17);
+    let disk = SimDisk::new(2 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let mut fresh = Fresh::new();
+    for round in 0..6 {
+        for _ in 0..200 {
+            step(&mut rng, &mut store, &mut fresh).unwrap();
+        }
+        // the log is in the one half, then in the other
+        match round % 2 {
+            0 => {}
+            _ => store.checkpoint().unwrap(),
+        }
+        commit_and_rest(&mut store).unwrap();
+        let whole = dump(&store);
+        let len = store.committed() as usize;
+        let room = store.log_room() as usize;
+        let halves = len / (2 * BLOCK as usize) * BLOCK as usize;
+        let newest = |sim: &Sim| {
+            let heads = [0, 1].map(|slot| get_head(&sim.head[slot]).unwrap());
+            heads.into_iter().max_by_key(|head| head.seq).unwrap()
+        };
+        // one copy, the other, both in different places
+        for hurt in [vec![0], vec![1], vec![0, 1]] {
+            if hurt.len() > 1 && halves == 0 {
+                continue;
+            }
+            let rotten = disk.crash(&mut rng);
+            for (n, copy) in hurt.iter().enumerate() {
+                for _ in 0..2 {
+                    let at = n * halves + rng.below(halves.max(100) as u64) as usize;
+                    rotten.rot(|sim| {
+                        let half = newest(sim).half as usize ^ copy;
+                        &mut sim.body[half * room + at]
+                    });
+                }
+            }
+            let healed = firn_core::store::heal(&mut rotten.clone()).unwrap();
+            assert_eq!(healed.log_bytes > 0, hurt.contains(&0), "{hurt:?}");
+            let recovered = Store::recover_newest(rotten).unwrap();
+            assert_eq!(dump(&recovered), whole);
+        }
+        // the same bytes in both: nothing to do but say so
+        let lost = disk.crash(&mut rng);
+        for at in [100, room + 100] {
+            lost.rot(|sim| &mut sim.body[at]);
+        }
+        assert_eq!(
+            firn_core::store::heal(&mut lost.clone()).unwrap(),
+            Default::default()
+        );
+        assert!(matches!(Store::recover(lost), Err(StoreError::Corrupt)));
+    }
+}
+
+/// memory still has it whole: a checkpoint writes it anew
+#[test]
+fn a_log_damaged_under_a_running_store_is_noticed() {
+    let mut rng = Rng(23);
+    let disk = SimDisk::new(2 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let mut fresh = Fresh::new();
+    for _ in 0..200 {
+        step(&mut rng, &mut store, &mut fresh).unwrap();
+    }
+    store.commit().unwrap();
+    disk.rot(|sim| &mut sim.body[500]);
+    disk.rot(|sim| &mut sim.stable[500]);
+    while store.twin().unwrap() {}
+    assert!(store.rotten());
+    let whole = dump(&store);
+    store.checkpoint().unwrap();
+    commit_and_rest(&mut store).unwrap();
+    assert!(!store.rotten());
+    assert_eq!(dump(&Store::recover(disk.crash(&mut rng)).unwrap()), whole);
 }

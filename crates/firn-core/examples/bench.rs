@@ -16,6 +16,7 @@ const META: Meta = Meta {
     gid: 0,
     mtime: 0,
     ctime: 0,
+    atime: 0,
 };
 
 fn create(store: &mut Store<FileDisk>, dir: Ino, name: &str, ino: Ino, is_dir: bool) {

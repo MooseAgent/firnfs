@@ -10,11 +10,14 @@ use vstd::set_lib::{range_set_properties, set_int_range};
 
 mod file;
 mod piece;
+mod stage;
+mod sum;
 
-pub use file::{FileDisk, Reader};
+pub use file::{image_offset, FileDisk, Reader};
 #[cfg(verus_keep_ghost)]
 pub use piece::{drawn_from, fits, gathered, gathered_push, gathered_reads_drawn};
-pub use piece::{fetch, Piece};
+pub use piece::{fetch, read_vec, span, Fault, Found, Piece};
+pub use sum::{sums_of, Sum};
 
 /// waiting needs no device access
 pub struct Pending {
@@ -274,6 +277,11 @@ impl Extent {
     }
 }
 
+/// `old` with `data` over it from `at`
+pub open spec fn put_in(old: Seq<u8>, at: int, data: Seq<u8>) -> Seq<u8> {
+    old.subrange(0, at) + data + old.subrange(at + data.len(), old.len() as int)
+}
+
 /// write must prove its crash states are in `allowed`
 pub trait Disk: Sized {
     spec fn model(&self) -> DiskView;
@@ -291,11 +299,18 @@ pub trait Disk: Sized {
             head matches Ok(head) ==> head@ == self.model().head[slot as int],
     ;
 
-    fn read(&self, off: u64, len: usize) -> (data: Result<Vec<u8>, IoError>)
+    /// into `out[at..at + len]`, the rest as it was
+    fn read(&self, off: u64, len: usize, out: &mut [u8], at: usize) -> (done: Result<(), IoError>)
         requires
             off + len <= self.model().body.len(),
+            at + len <= old(out)@.len(),
         ensures
-            data matches Ok(data) ==> data@ == self.model().body.subrange(off as int, off + len),
+            final(out)@.len() == old(out)@.len(),
+            done is Ok ==> final(out)@ == put_in(
+                old(out)@,
+                at as int,
+                self.model().body.subrange(off as int, off + len),
+            ),
     ;
 
     fn write(&mut self, off: u64, data: &[u8], Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done:

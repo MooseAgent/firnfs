@@ -18,7 +18,7 @@ ls: cannot access '/mnt/firn/1/project/notes': No such file or directory
 
 ## Status
 
-Experimental. firnfs passes its tests and the workloads below, and nobody has run it in production. The on-disk format is at version 8 and will change again; an older image is refused, not converted. Read [docs/limits.md](docs/limits.md) before you rely on it.
+Experimental. firnfs passes its tests, other people's test suites with the exceptions listed, and the workloads below. Nobody has run it in production. The on-disk format is at version 9 and will change again; an older image is refused, not converted. Read [docs/limits.md](docs/limits.md) before you rely on it.
 
 ## Features
 
@@ -27,9 +27,23 @@ Experimental. firnfs passes its tests and the workloads below, and nobody has ru
 - One page cache for all forks: a file read through one fork is in memory when another opens it.
 - Lookups that do not slow down with depth: a fork 30 layers deep answers as fast as one 1 layer deep.
 - Atomic operations, including a write that spans many blocks. Write-then-rename is safe without `fsync`, and all volumes come back from a crash at the same moment in time.
-- Hard links, symlinks, FIFOs, sockets, device nodes, extended attributes, `mmap` and file locks. `git`, `cargo`, `tar`, SQLite in WAL mode and PostgreSQL run on it.
+- A checksum on every block of data and two copies of the metadata, checked when read.
+- Hard links, symlinks, FIFOs, sockets, device nodes, extended attributes, `mmap`, `fallocate` and file locks. `git`, `cargo`, `tar`, SQLite in WAL mode and PostgreSQL run on it.
 - A storage engine with [machine-checked proofs](#what-is-proved), run in CI.
 - FUSE over io_uring on Linux 6.14 and later, with `/dev/fuse` as the fallback.
+
+## What happens to your data
+
+| If | Then | How it is tried |
+| --- | --- | --- |
+| The power fails | The last commit is there, with everything synced, all volumes at one moment | cutting a device off at a random write, with unflushed sectors kept, lost or torn |
+| The server is killed | The same, after mounting again | killing it under PostgreSQL and looking for every commit it had acknowledged |
+| A data block goes bad | Reading it is an I/O error, not wrong bytes, and the server says which file it was. There is no second copy | bits flipped under a mount |
+| The metadata log goes bad | It is put back from its second copy | bits flipped, mounted and not |
+| The disk fills up | Writes fail with `ENOSPC`, files can be removed and written over | a full device and a full log |
+| The disk returns errors | Changes fail with `EIO`, reads go on, a remount has the last commit | a device that breaks at a random write |
+
+The first two rest on the proofs and on the device keeping what it says it flushed. The rest is tested only. `firnfs check` reads everything and names what is damaged.
 
 ## Getting started
 
@@ -111,18 +125,19 @@ Beside what people do without it, on ext4:
 
 | | firnfs | ext4 |
 | --- | --- | --- |
-| A sandbox from a built tree of 64 MiB | 2 ms, a fork | 106 to 148 ms, a copy |
-| A fresh 333 MiB PostgreSQL database for a test | 0.25 s, a fork and a server | 0.75 to 0.83 s, a template copy |
-| Build in the sandbox | 20.0 to 20.5 s | 19.4 to 21.1 s |
-| Unpack an archive of 1,600 small files | 0.21 to 0.25 s | 0.06 to 0.07 s |
+| A sandbox from a built tree of 64 MiB | 2 ms, a fork | 85 to 106 ms, a copy |
+| A fresh 332 MiB PostgreSQL database for a test | 0.24 s, a fork and a server | 0.66 to 0.75 s, a template copy |
+| Build in the sandbox | 18.8 to 21.8 s | 19.3 to 22.4 s |
+| 2,000 SQLite inserts, each synced | 1.1 to 1.4 s | 2.1 to 2.4 s |
+| Unpack an archive of 1,600 small files | 0.11 s | 0.06 to 0.08 s |
 
 Beside ext4 on the same disk:
 
 | | firnfs | ext4 |
 | --- | --- | --- |
-| Write 1 GiB, then `fsync` | 910 to 1,510 MiB/s | 1,060 to 2,070 MiB/s |
-| Append 512 bytes, then `fsync` | 8,700 to 9,300 /s | 5,500 to 11,700 /s |
-| Create a 4 KiB file | 31,000 to 33,000 /s | 111,000 to 114,000 /s |
+| Write 1 GiB, then `fsync` | 1,290 to 1,450 MiB/s | 1,630 to 2,010 MiB/s |
+| Append 512 bytes, then `fsync` | 6,800 to 7,900 /s | 8,200 to 9,000 /s |
+| Create a 4 KiB file | 29,000 /s | 83,000 to 86,000 /s |
 
 firnfs does not copy files and does not get slower with depth. Reading and writing data is close to ext4. Work that is many small requests is slower, because each request is a round trip to user space.
 
@@ -130,11 +145,11 @@ Results collected on a 2-core cloud VM running Linux 6.18, with firnfs over io_u
 
 ## What is proved
 
-`firn-core` holds the trees, writes the log, and recovers after a crash. It is about 13,500 lines of Rust in which the code and statements about the code sit side by side. [Verus](https://github.com/verus-lang/verus) checks the statements when it builds the code:
+`firn-core` holds the trees, writes the log, and recovers after a crash. It is about 17,400 lines of Rust in which the code and statements about the code sit side by side. [Verus](https://github.com/verus-lang/verus) checks the statements when it builds the code:
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 476 verified, 0 errors
+verification results:: 588 verified, 0 errors
 ```
 
 Some of what they say:
@@ -147,19 +162,19 @@ Some of what they say:
 - A caller who may not keep a set-uid bit cannot change that file's bytes.
 - A write never touches a block that any file, in any volume, still refers to.
 
-The proofs are stated against a model of about 1,700 lines in `crates/firn-core/src/model`, which is the part to read to judge them. They assume the device behaves as `disk/mod.rs` describes and that nobody can find two inputs with the same BLAKE3 digest. They do not cover the FUSE layer and the reader of layer streams, about 4,800 lines that are tested and not verified. [docs/proof.md](docs/proof.md) has the full list.
+The proofs are stated against a model of about 1,800 lines in `crates/firn-core/src/model`, which is the part to read to judge them. They assume the device behaves as `disk/mod.rs` describes and that nobody can find two inputs with the same BLAKE3 digest. They do not cover the FUSE layer and the server around the engine, about 6,300 lines that are tested and not verified. [docs/proof.md](docs/proof.md) has the full list.
 
 The tests also crash a simulated device at random points and check what recovery returns, and run thousands of random operations against firnfs and a plain directory side by side.
 
 ## How it works
 
-Memory holds the directory trees and each file's block map. The device holds file data and a log of operations. A write puts its bytes into free blocks and appends a record that says where they are; nothing is overwritten in place. A commit writes the pending records and a header with their checksums, then flushes once. Recovery picks the newest header whose checksums match the device and replays the log up to it.
+Memory holds the directory trees and each file's block map. The device holds file data and a log of operations. A write puts its bytes into free blocks and appends a record that says where they are; nothing is overwritten in place. A commit writes the pending records and a header with their digest, then flushes once. Recovery picks the newest header whose digest matches the device and replays the log up to it.
 
 A volume's tree is a trie with reference-counted nodes. A fork takes a reference to its parent's root, which is why it costs the same at any size.
 
 ## Documentation
 
-- [docs/usage.md](docs/usage.md): commands, mount options, durability, tuning
+- [docs/usage.md](docs/usage.md): commands, mounting at boot, options, durability, checking, tuning
 - [docs/design.md](docs/design.md): on-disk format, data structures, how forks share pages
 - [docs/proof.md](docs/proof.md): what is proved, what is assumed, what is not covered
 - [docs/performance.md](docs/performance.md): all measurements and how they were taken
@@ -171,7 +186,10 @@ A volume's tree is a trie with reference-counted nodes. A fork takes a reference
 ```console
 $ cargo build --release
 $ cargo test --workspace
+$ sudo suites/pjdfstest.sh target/release/firnfs
 ```
+
+`suites/` holds what runs other people's tests and programs on a mount: pjdfstest, xfstests, PostgreSQL with the server killed under it, and a soak that runs for as long as asked. CI runs all four.
 
 Checking the proofs needs Verus `0.2026.12.06.d8ac11a`, with `verus` and `cargo-verus` on `PATH`. A plain `cargo build` ignores the proofs, so Verus is not needed to build or run firnfs.
 

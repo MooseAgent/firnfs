@@ -2,8 +2,9 @@ use crate::attr::{
     attr, errno, file_type, intake_attr, nanos, now, top_attr, PERM_MASK, SPECIAL, TOP_INO,
 };
 use crate::control;
+use crate::engine::check::Place;
 use crate::engine::{link, Engine, State};
-use crate::handles::Key;
+use crate::handles::{Handles, Key};
 use crate::intake::Intake;
 use crate::tally::{Tally, CHECKPOINTS};
 use firn_core::model::{Edit, Error, Ino, Meta, Vol, BLOCK, NAME_MAX, ROOT, XATTR_MAX};
@@ -11,10 +12,10 @@ use firn_core::store::StoreError;
 use firn_core::tree::{Body, Xattrs};
 use firn_fuse::abi::ROOT_ID;
 use firn_fuse::abi::{
-    Attr, AttrOut, EntryOut, FallocateIn, GetxattrIn, InHeader, IoctlOut, OpenOut, ReadIn,
-    SetattrIn, StatfsOut, WriteOut, FATTR_CTIME, FATTR_FH, FATTR_GID, FATTR_KILL_SUIDGID,
-    FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE, WRITE_CACHE,
-    WRITE_KILL_SUIDGID,
+    Attr, AttrOut, EntryOut, FallocateIn, GetattrIn, GetxattrIn, InHeader, IoctlOut, OpenOut,
+    ReadIn, SetattrIn, StatfsOut, WriteOut, FATTR_ATIME, FATTR_ATIME_NOW, FATTR_CTIME, FATTR_FH,
+    FATTR_GID, FATTR_KILL_SUIDGID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID,
+    FOPEN_KEEP_CACHE, GETATTR_FH, WRITE_CACHE, WRITE_KILL_SUIDGID,
 };
 use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
 use std::collections::HashMap;
@@ -26,6 +27,9 @@ use std::time::Duration;
 
 /// sole writer inside a volume: any TTL is safe
 const TTL: u64 = 3600;
+
+/// `fh` of a descriptor that can write
+const WRITER: u64 = 1;
 
 /// what the kernel caches and must ask for again
 enum Stale {
@@ -46,6 +50,9 @@ pub struct Mount {
     /// `intakes.len()`, read without the lock
     taking: AtomicUsize,
 }
+
+/// kernel's limit on a symlink's target
+const LINK_MAX: usize = 4096;
 
 /// kernel's limit
 const XATTR_LIST_MAX: usize = 1 << 16;
@@ -93,6 +100,22 @@ fn stamps_only(set: &SetattrIn) -> bool {
     set.valid & !FATTR_FH == FATTR_MTIME | FATTR_CTIME
 }
 
+/// for a change of a file's bytes. kernel stamps it, and sends the stamp
+/// if it is another: one of ours would be news to it
+fn kept_time(state: &State, vol: Vol, ino: Ino) -> u64 {
+    state.node(vol, ino).map_or(0, |node| node.meta.mtime)
+}
+
+/// an empty file, and no block to give it
+fn starved(state: &State, key: Key) -> bool {
+    let Key::Node { vol, ino } = key else {
+        return false;
+    };
+    state.full()
+        && (state.node(vol, ino))
+            .is_some_and(|node| matches!(&node.body, Body::File(file) if file.held() == 0))
+}
+
 fn within(key: Key) -> Result<(Vol, Ino), Errno> {
     match key {
         Key::Top | Key::Intake { .. } => Err(libc::EPERM),
@@ -101,7 +124,12 @@ fn within(key: Key) -> Result<(Vol, Ino), Errno> {
 }
 
 impl Mount {
-    pub fn new(engine: Arc<Engine>) -> Mount {
+    /// `volume`: its root is the mount's
+    pub fn new(engine: Arc<Engine>, volume: Option<Vol>) -> Mount {
+        if let Some(vol) = volume {
+            let root = Key::Node { vol, ino: ROOT };
+            *engine.handles() = Handles::below(root);
+        }
         Mount {
             engine,
             stale: OnceLock::new(),
@@ -121,9 +149,46 @@ impl Mount {
         }
     }
 
+    /// 0: kernel asks again before each write, see `writable`
+    fn attr_ttl(&self, state: &State, key: Key) -> u64 {
+        match starved(state, key) {
+            true => 0,
+            false => TTL,
+        }
+    }
+
+    /// what a write is about to run into. the kernel takes its pages and
+    /// sends them later, when nobody waits for the answer
+    fn writable(&self, id: u64, key: Key, args: &GetattrIn) -> Result<(), Errno> {
+        if args.getattr_flags & GETATTR_FH == 0 {
+            return Ok(());
+        }
+        let writer = args.fh == WRITER;
+        // without open requests a descriptor has no `fh`
+        let told = writer || !self.engine.shared();
+        let why = |state: &State| {
+            let refused = self.engine.handles().refused(id, state.room());
+            let starved = (writer && starved(state, key)).then_some(libc::ENOSPC);
+            refused.filter(|_| told).or(starved)
+        };
+        if why(&self.engine.view()).is_none() {
+            return Ok(());
+        }
+        let last = self.engine.with_space(|state| match why(state) {
+            Some(libc::ENOSPC) => Err(StoreError::NoSpace),
+            why => Ok(why),
+        });
+        self.engine.handles().told(id);
+        match last {
+            Ok(None) => Ok(()),
+            Ok(Some(why)) => Err(why),
+            Err(e) => Err(errno(e)),
+        }
+    }
+
     fn attr_out(&self, state: &State, key: Key) -> Result<AttrOut, Errno> {
         Ok(AttrOut {
-            attr_valid: TTL,
+            attr_valid: self.attr_ttl(state, key),
             attr: self.attr_of(state, key)?,
             ..Default::default()
         })
@@ -233,7 +298,7 @@ impl Mount {
         Ok(EntryOut {
             nodeid: self.engine.handles().remember(key),
             entry_valid: ttl,
-            attr_valid: TTL,
+            attr_valid: self.attr_ttl(state, key),
             attr,
             ..Default::default()
         })
@@ -403,6 +468,7 @@ impl Mount {
             gid,
             mtime: time,
             ctime: time,
+            atime: time,
         };
         let create = Edit::Create {
             at: at.clone(),
@@ -545,6 +611,11 @@ impl Mount {
                 (true, false) => nanos(set.mtime, set.mtimensec),
                 (false, _) => old.mtime,
             },
+            atime: match (has(FATTR_ATIME), has(FATTR_ATIME_NOW)) {
+                (true, true) => time,
+                (true, false) => nanos(set.atime, set.atimensec),
+                (false, _) => old.atime,
+            },
             // files: kernel owns it
             ctime: match has(FATTR_CTIME) {
                 true => nanos(set.ctime, set.ctimensec),
@@ -552,28 +623,48 @@ impl Mount {
             },
             ..old
         };
-        if has(FATTR_MODE | FATTR_UID | FATTR_GID | FATTR_MTIME | FATTR_CTIME) && meta != old {
+        let given = FATTR_MODE | FATTR_UID | FATTR_GID | FATTR_ATIME | FATTR_MTIME | FATTR_CTIME;
+        if has(given) && meta != old {
             let set = Edit::SetMeta { ino, meta };
             state.edit(vol, set).map_err(errno)?;
         }
         self.attr_out(&state, key)
     }
 
-    /// reserves nothing. wire has no caller flag: plain caller
+    /// wire has no caller flag: plain caller. kernel has sent the pages
+    /// of a range to be zeroed first
     fn fallocate(&self, header: &InHeader, range: &FallocateIn) -> Result<(), Errno> {
         let end = (range.offset.checked_add(range.length)).ok_or(libc::EFBIG)?;
         let key = self.key(header.nodeid)?;
-        let mut state = self.engine.lock();
-        self.changeable(&state, header, key)?;
+        self.changeable(&self.engine.view(), header, key)?;
         let (vol, ino) = within(key)?;
-        let Body::File(file) = &state.node(vol, ino).ok_or(libc::ENOENT)?.body else {
-            return Err(libc::EISDIR);
+        let mode = range.mode as i32;
+        let (zeroed, kept) = match mode & !libc::FALLOC_FL_KEEP_SIZE {
+            0 => (false, true),
+            libc::FALLOC_FL_PUNCH_HOLE => (true, false),
+            libc::FALLOC_FL_ZERO_RANGE => (true, true),
+            _ => return Err(libc::EOPNOTSUPP),
         };
-        match range.mode as i32 {
-            0 if end > file.len() => state.truncate(vol, ino, end, now(), false).map_err(errno),
-            0 | libc::FALLOC_FL_KEEP_SIZE => Ok(()),
-            _ => Err(libc::EOPNOTSUPP),
-        }
+        let done = self.engine.with_space(|state| {
+            let len = match state.node(vol, ino).map(|node| &node.body) {
+                Some(Body::File(file)) => file.len(),
+                _ => return Err(StoreError::Fs(Error::IsDir)),
+            };
+            // nothing is kept past the end
+            let last = match mode & libc::FALLOC_FL_KEEP_SIZE {
+                0 => end,
+                _ => end.min(len),
+            };
+            let time = kept_time(state, vol, ino);
+            if zeroed {
+                state.punch(vol, ino, (range.offset, end), time, false)?;
+            }
+            if kept && range.offset < last {
+                state.keep(vol, ino, (range.offset, last), time, false)?;
+            }
+            Ok(())
+        });
+        done.map_err(errno)
     }
 
     /// None: top directory
@@ -710,14 +801,14 @@ impl Mount {
     fn statfs(&self) -> StatfsOut {
         let state = self.engine.view();
         let store = state.store();
-        let free = store.free_blocks();
+        let free = state.spare_blocks();
         let files = (store.vols().iter())
             .map(|(_, volume)| volume.fs.nodes().len() as u64)
             .sum();
         StatfsOut {
             blocks: store.data_blocks(),
             bfree: free,
-            bavail: free,
+            bavail: free.saturating_sub(state.kept_blocks()),
             files,
             ffree: u64::MAX - files,
             bsize: BLOCK as u32,
@@ -735,7 +826,9 @@ impl Mount {
         data: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Errno> {
-        if self.key(header.nodeid)? != Key::Top {
+        let top = self.key(header.nodeid)? == Key::Top;
+        let any = matches!(cmd, control::STATS | control::CHECK);
+        if !top && !(header.nodeid == ROOT_ID && any) {
             return Err(libc::ENOTTY);
         }
         // SAFETY: cannot fail
@@ -773,6 +866,14 @@ impl Mount {
                 let (nodes, blocks) = used.ok_or(libc::ENOENT)?;
                 vec![nodes, blocks * BLOCK]
             }
+            control::CHECK => {
+                let from = Place {
+                    vol: vol()?,
+                    ino: word(data, 1)?,
+                    block: word(data, 2)?,
+                };
+                control::answer(&self.engine.check(from))
+            }
             control::STATS => {
                 let mut counts = self.tally.counts();
                 counts[CHECKPOINTS] = self.engine.view().paused();
@@ -801,7 +902,8 @@ impl Mount {
 
 impl Serve for Mount {
     fn attach(&self, kernel: Kernel) {
-        let _ = self.kernel.set(kernel);
+        let _ = self.kernel.set(kernel.clone());
+        self.engine.attach(kernel.clone());
         let (stale, all) = channel::<Stale>();
         if self.stale.set(Mutex::new(stale)).is_ok() {
             thread::spawn(move || {
@@ -820,6 +922,10 @@ impl Serve for Mount {
         self.tally.add(opcode, took);
     }
 
+    fn say(&self, text: &str) {
+        crate::log::say(text);
+    }
+
     fn serve(&self, header: &InHeader, op: Op<'_>, out: &mut Out<'_>) -> Result<(), Errno> {
         let id = header.nodeid;
         let regular = |mode: u32, umask: u32| libc::S_IFREG | mode & !umask & PERM_MASK;
@@ -834,12 +940,17 @@ impl Serve for Mount {
                     .forget(forgets(items).map(|one| (one.nodeid, one.nlookup)));
                 Ok(())
             }
-            Op::Getattr => out.put(&self.attr_out(&self.engine.view(), self.key(id)?)?),
+            Op::Getattr(args) => {
+                let key = self.key(id)?;
+                self.writable(id, key, &args)?;
+                out.put(&self.attr_out(&self.engine.view(), key)?)
+            }
             Op::Setattr(set) => out.put(&self.setattr(header, &set)?),
             Op::Readlink => {
                 let (vol, ino) = within(self.key(id)?)?;
-                let target = self.engine.read(vol, ino, 0, usize::MAX);
-                out.bytes(&target.map_err(errno)?)
+                let target = self.engine.read(vol, ino, 0, out.room(LINK_MAX)?);
+                out.filled(target.map_err(errno)?);
+                Ok(())
             }
             Op::Symlink { name, target } => {
                 out.put(&self.create(header, name, false, (libc::S_IFLNK | 0o777, 0), target)?)
@@ -873,11 +984,12 @@ impl Serve for Mount {
                 out.put(&OpenOut::default())
             }
             Op::Open(args) => {
-                let reads = args.flags as i32 & libc::O_ACCMODE == libc::O_RDONLY;
-                if !reads || args.flags as i32 & libc::O_TRUNC != 0 {
+                let writes = args.flags as i32 & libc::O_ACCMODE != libc::O_RDONLY;
+                if writes || args.flags as i32 & libc::O_TRUNC != 0 {
                     self.changeable(&self.engine.view(), header, self.key(id)?)?;
                 }
                 out.put(&OpenOut {
+                    fh: if writes { WRITER } else { 0 },
                     open_flags: FOPEN_KEEP_CACHE,
                     ..Default::default()
                 })
@@ -885,8 +997,10 @@ impl Serve for Mount {
             Op::Release => Ok(()),
             Op::Read(args) => {
                 let (vol, ino) = within(self.key(id)?)?;
-                let data = self.engine.read(vol, ino, args.offset, args.size as usize);
-                out.bytes(&data.map_err(errno)?)
+                let into = out.room(args.size as usize)?;
+                let len = self.engine.read(vol, ino, args.offset, into);
+                out.filled(len.map_err(errno)?);
+                Ok(())
             }
             Op::Write { args, data } => {
                 let (vol, ino) = match self.key(id)? {
@@ -899,14 +1013,20 @@ impl Serve for Mount {
                     }
                     key => within(key)?,
                 };
-                let mut state = self.engine.lock();
                 let fsetid = args.io_flags & WRITE_KILL_SUIDGID == 0;
-                // from the page cache: kernel stamped, sends the stamp itself
-                let time = match args.io_flags & WRITE_CACHE {
-                    0 => now(),
-                    _ => state.node(vol, ino).ok_or(libc::ENOENT)?.meta.mtime,
-                };
-                (state.write(vol, ino, args.offset, data, time, fsetid)).map_err(errno)?;
+                let written = self.engine.with_space(|state| {
+                    let time = kept_time(state, vol, ino);
+                    state.write(vol, ino, args.offset, data, time, fsetid)
+                });
+                if let Err(e) = written {
+                    let why = errno(e);
+                    if args.io_flags & WRITE_CACHE != 0 {
+                        let room = self.engine.view().room();
+                        self.engine.handles().refuse(id, why, room);
+                        self.forget(Stale::Attr { id });
+                    }
+                    return Err(why);
+                }
                 out.put(&WriteOut {
                     size: data.len() as u32,
                     padding: 0,
@@ -935,6 +1055,9 @@ impl Serve for Mount {
                 }
                 self.engine.fsync().map_err(errno)
             }
+            // whatever the durability: somebody asked for this one
+            Op::Syncfs => self.engine.commit().map_err(errno),
+            Op::Destroy => self.engine.rest().map_err(errno),
             Op::Fallocate(range) => self.fallocate(header, &range),
             // ENOSYS: kernel stops asking, checks listings by mtime
             Op::Opendir | Op::Releasedir(_) => Err(libc::ENOSYS),
@@ -948,7 +1071,9 @@ impl Serve for Mount {
                     (regular(args.mode, args.umask), 0),
                     &[],
                 )?)?;
+                let writes = args.flags as i32 & libc::O_ACCMODE != libc::O_RDONLY;
                 out.put(&OpenOut {
+                    fh: if writes { WRITER } else { 0 },
                     open_flags: FOPEN_KEEP_CACHE,
                     ..Default::default()
                 })

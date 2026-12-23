@@ -5,7 +5,7 @@ use super::marks::Marks;
 use crate::disk::below;
 #[cfg(verus_keep_ghost)]
 use crate::disk::{drawn_from, fits, gathered};
-use crate::disk::{Extent, Piece};
+use crate::disk::{Extent, Found};
 #[cfg(verus_keep_ghost)]
 use crate::model::{
     apply, file_at, init, lends, lookup, open_at, read, replay, tree_of, Link, Space, SpecOp,
@@ -123,6 +123,19 @@ impl Image {
             #![trigger self.marked(a)]
             #![trigger old.marked(a)]
             run.holds(a) ==> !old.marked(a) && self.marked(a)
+    }
+
+    pub proof fn took_part(&self, old: &Image, run: Extent, part: Extent)
+        requires
+            forall|a: int|
+                #![trigger self.marked(a)]
+                #![trigger old.marked(a)]
+                run.addr <= a < run.addr + run.len ==> !old.marked(a) && self.marked(a),
+            run.addr <= part.addr,
+            part.addr + part.len <= run.addr + run.len,
+        ensures
+            self.took(old, part),
+    {
     }
 
     /// taken blocks are marked
@@ -279,16 +292,16 @@ impl Image {
         len: usize,
         Ghost(ops): Ghost<Seq<SpecStoredOp>>,
         Ghost(body): Ghost<Seq<u8>>,
-    ) -> (pieces: Result<Vec<Piece>, Error>)
+    ) -> (found: Result<Found, Error>)
         requires
             self.inv(ops, body),
         ensures
-            match (pieces, tree_of(self.space(body), vol)) {
-                (Ok(pieces), Ok(tree)) => {
-                    &&& read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(gathered(pieces@, body))
-                    &&& fits(pieces@, body.len())
-                    &&& gathered(pieces@, body).len() <= len
-                    &&& drawn_from(pieces@, self.allowed())
+            match (found, tree_of(self.space(body), vol)) {
+                (Ok(found), Ok(tree)) => {
+                    &&& read(tree, ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(gathered(found.pieces@, body))
+                    &&& fits(found.pieces@, body.len())
+                    &&& gathered(found.pieces@, body).len() <= len
+                    &&& drawn_from(found.pieces@, self.allowed())
                 },
                 (Err(e), Ok(tree)) => read(tree, ino, off as nat, len as nat) == Err::<Seq<u8>, Error>(e),
                 (Err(e), Err(gone)) => e == gone,
@@ -322,20 +335,41 @@ impl Image {
         self.vols.lookup(vol, dir, name, Ghost(body))
     }
 
-    pub fn same_space(
-        &self,
-        other: &Image,
-        Ghost(mine): Ghost<Seq<SpecStoredOp>>,
-        Ghost(theirs): Ghost<Seq<SpecStoredOp>>,
-        Ghost(body): Ghost<Seq<u8>>,
-    ) -> (eq: bool)
+    pub fn has_volumes(&self, vols: &Volumes, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (yes:
+        bool)
         requires
-            self.inv(mine, body),
-            other.inv(theirs, body),
+            self.inv(ops, body),
+            vols.inv(body),
         ensures
-            eq ==> self.space(body) == other.space(body),
+            yes ==> self.space(body) == vols.space(body),
     {
-        self.vols.equals(&other.vols, Ghost(body))
+        self.vols.equals(vols, Ghost(body))
+    }
+
+    /// every block marked here is marked in `marks`
+    pub fn marks_within(&self, marks: &Marks, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (yes:
+        bool)
+        requires
+            self.inv(ops, body),
+            marks.inv(),
+        ensures
+            yes ==> forall|a: int| #[trigger] self.marked(a) ==> marks.marked(a),
+    {
+        self.marks.within(marks)
+    }
+
+    /// shares memory until either changes
+    pub fn copies(&self, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (out: (Volumes, Marks))
+        requires
+            self.inv(ops, body),
+        ensures
+            out.0.inv(body),
+            out.0.space(body) == self.space(body),
+            out.1.inv(),
+            out.1.layout() == self.layout(),
+            forall|a: int| #[trigger] out.1.marked(a) ==> self.marked(a),
+    {
+        (self.vols.copy(Ghost(body)), self.marks.copy())
     }
 
     /// `old`: earlier state, same volumes
@@ -399,6 +433,24 @@ impl Image {
         &self.vols
     }
 
+    pub fn volumes(&self, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (vols: &Volumes)
+        requires
+            self.inv(ops, body),
+        ensures
+            vols.inv(body),
+            vols.space(body) == self.space(body),
+    {
+        &self.vols
+    }
+
+    /// bytes a log half holds
+    pub fn room(&self) -> (room: u64)
+        ensures
+            room == self.layout().room,
+    {
+        self.marks.room()
+    }
+
     pub fn free_blocks(&self) -> u64 {
         self.marks.free()
     }
@@ -409,7 +461,7 @@ fn runs_of(op: &StoredOp) -> (named: &[Extent])
         named@ == runs(op@),
 {
     match op {
-        crate::model::Op::Edit { edit: crate::model::Edit::Write { data, .. }, .. } => data.as_slice(),
+        crate::model::Op::Edit { edit: crate::model::Edit::Write { data, .. }, .. } => data.runs.as_slice(),
         _ => {
             let none: &[Extent] = &[];
             assert(none@ =~= Seq::<Extent>::empty());

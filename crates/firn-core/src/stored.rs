@@ -8,13 +8,35 @@ use vstd::prelude::*;
 
 verus! {
 
-pub type StoredEdit = Edit<Vec<u8>, Vec<Extent>>;
+/// a write's data: device runs in file order, and a sum of what it
+/// puts in each block
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Placed {
+    pub runs: Vec<Extent>,
+    /// see `disk/sum.rs`. nothing proved rests on them
+    pub sums: Vec<u32>,
+}
 
-pub type SpecStoredEdit = Edit<Seq<u8>, Seq<Extent>>;
+pub ghost struct SpecPlaced {
+    pub runs: Seq<Extent>,
+    pub sums: Seq<u32>,
+}
 
-pub type StoredOp = Op<Vec<u8>, Vec<Extent>>;
+impl View for Placed {
+    type V = SpecPlaced;
 
-pub type SpecStoredOp = Op<Seq<u8>, Seq<Extent>>;
+    open spec fn view(&self) -> SpecPlaced {
+        SpecPlaced { runs: self.runs@, sums: self.sums@ }
+    }
+}
+
+pub type StoredEdit = Edit<Vec<u8>, Placed>;
+
+pub type SpecStoredEdit = Edit<Seq<u8>, SpecPlaced>;
+
+pub type StoredOp = Op<Vec<u8>, Placed>;
+
+pub type SpecStoredOp = Op<Seq<u8>, SpecPlaced>;
 
 impl View for StoredEdit {
     type V = SpecStoredEdit;
@@ -27,6 +49,8 @@ impl View for StoredEdit {
             Edit::Link { ino, at, time } => Edit::Link { ino, at: at@, time },
             Edit::Write { ino, off, data, time } => Edit::Write { ino, off, data: data@, time },
             Edit::Truncate { ino, len, time } => Edit::Truncate { ino, len, time },
+            Edit::Punch { ino, off, len, time } => Edit::Punch { ino, off, len, time },
+            Edit::Reserve { ino, off, len, time } => Edit::Reserve { ino, off, len, time },
             Edit::SetMeta { ino, meta } => Edit::SetMeta { ino, meta },
             Edit::SetXattr { ino, name, value, time } => Edit::SetXattr {
                 ino,
@@ -58,7 +82,7 @@ impl View for StoredOp {
 /// device runs a Write names, in file order
 pub open spec fn edit_runs(e: SpecStoredEdit) -> Seq<Extent> {
     match e {
-        Edit::Write { data, .. } => data,
+        Edit::Write { data, .. } => data.runs,
         _ => Seq::empty(),
     }
 }
@@ -126,8 +150,10 @@ pub open spec fn resolve_edit(e: SpecStoredEdit, body: Seq<u8>) -> SpecEdit {
         Edit::Unlink { at, time } => Edit::Unlink { at, time },
         Edit::Rename { from, to, time } => Edit::Rename { from, to, time },
         Edit::Link { ino, at, time } => Edit::Link { ino, at, time },
-        Edit::Write { ino, off, data, time } => Edit::Write { ino, off, data: joined(data, body), time },
+        Edit::Write { ino, off, data, time } => Edit::Write { ino, off, data: joined(data.runs, body), time },
         Edit::Truncate { ino, len, time } => Edit::Truncate { ino, len, time },
+        Edit::Punch { ino, off, len, time } => Edit::Punch { ino, off, len, time },
+        Edit::Reserve { ino, off, len, time } => Edit::Reserve { ino, off, len, time },
         Edit::SetMeta { ino, meta } => Edit::SetMeta { ino, meta },
         Edit::SetXattr { ino, name, value, time } => Edit::SetXattr { ino, name, value, time },
         Edit::Reap { ino } => Edit::Reap { ino },

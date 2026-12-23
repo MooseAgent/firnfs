@@ -14,7 +14,7 @@ Volume 0 is sealed and empty, so forking it makes an empty volume. All volumes s
 
 ## On-disk format
 
-A device is two head slots, an operation log in two halves, and data blocks. The trees themselves are not stored: memory holds them, and a mount rebuilds them from the log. All integers are little-endian.
+A device is two head slots, an operation log in two halves, and data blocks. It is an image file or a block device. The trees themselves are not stored: memory holds them, and a mount rebuilds them from the log. All integers are little-endian.
 
 ```
 0          4096       8192
@@ -24,13 +24,13 @@ A device is two head slots, an operation log in two halves, and data blocks. The
 +----------+----------+--------------+--------------+----------------------+
 ```
 
-Each log half is 1/64 of the device, at least 1 MiB and at most a quarter. Only one half is in use at a time; a checkpoint writes the other and switches.
+Each log half is 1/64 of the device, at least 1 MiB and at most a quarter. Only one half is in use at a time. The other holds a copy of the log in use, or the next log while a checkpoint is being written.
 
-A head is 160 bytes at the start of its slot. Each slot has a block to itself, so writing one cannot tear the other.
+A head is 160 bytes, stored twice in its slot, half a block apart. Each slot has a block to itself, so writing one cannot tear the other.
 
 ```
 offset  bytes  field
-     0      8  magic   "firnfs", NUL, format version (8)
+     0      8  magic   "firnfs", NUL, format version (9)
      8      8  seq     larger is newer
     16      8  half    log half in use
     24      8  len     committed bytes of the log
@@ -45,7 +45,7 @@ offset  bytes  field
 
 A torn head fails its seal and is not a head. A mount refuses a device whose size differs from `size`, since the layout follows from it, and a filesystem with a flag it does not know.
 
-The log is a sequence of records, one per operation. A record is 73 fixed bytes and two byte strings:
+The log is a sequence of records, one per operation. A record is a fixed part and two byte strings, `s` and `t`. The fixed part is 41 bytes, or 73 for the three operations that carry a node's whole attributes: creating a file, creating a directory, and setting attributes.
 
 ```
 offset  bytes  field
@@ -53,16 +53,18 @@ offset  bytes  field
      1      8  vol     volume acted on, or made by a fork
      9      8  a       a number the tag gives meaning to, such as an inode
     17      8  b       another, such as an offset
-    25      8  mode and device number
-    33      8  owner and group
-    41      8  mtime
-    49      8  ctime
-    57      8  length of s
-    65      8  length of t
-    73         s, then t: byte strings, such as names
+    25      4  length of s
+    29      4  length of t
+    33      8  time, or mtime
+    41      8  ctime                    only in the long form, from here
+    49      8  atime
+    57      8  mode and device number
+    65      8  owner and group
 ```
 
-A write's record holds where its data is, never the data: `s` is a list of runs on the device, 16 bytes each (address, length), laid end to end from the write's offset. Every run but the last is a whole number of blocks. A write into scattered free blocks is still one record, 73 bytes and 16 per run.
+A write's record holds where its data is, never the data: `s` is a list of runs on the device, 16 bytes each (address, length), laid end to end from the write's offset. `t` is a CRC-32C for every block the write filled, 4 bytes each. Every run but the last is a whole number of blocks. A write into scattered free blocks is still one record.
+
+A checksum covers the bytes that were written into the block and not the zeros after them, since only the bytes are vouched for by the commit. It is checked when a block is read from the device, and always over all of it, so a read of part of a block reads the block.
 
 ## How a write becomes durable
 
@@ -71,6 +73,8 @@ A write's record holds where its data is, never the data: `s` is a list of runs 
 A write first puts its bytes into free blocks, then updates the in-memory block map and queues one small record that names the runs. The record carries no data.
 
 The device gets whole blocks: a write that ends inside a block is followed by zeros to the block's end, in the same device write. The block is the file's alone, so the zeros change nothing a reader can see. Without them the host has to read a block before it changes part of it, which costs a device read per small file whenever the block is not in the host's cache.
+
+Writes that touch are gathered in memory and leave in pieces of up to 256 KiB, most of them from a thread of their own. To the store they are written and not flushed, which is what the proofs assume of any write before a flush, so gathering changes nothing in them. A flush sends what is left first.
 
 Nothing is overwritten in place. Overwriting a block allocates a new one. Blocks are freed only at a checkpoint, so every block the durable history refers to stays intact until the head has moved past that history.
 
@@ -84,7 +88,7 @@ The flush runs outside the store. Operations go on meanwhile and collect in the 
 
 A crash can leave the new head with only part of its batch. Recovery takes the newest head whose digests match the device, and otherwise the other head, whose batch an earlier flush made durable. It then replays the log. It reads file data only for the newest batch, to check its digest.
 
-So one flush per commit is enough: the digests tell a whole batch from a torn one. That is all a digest is used for. It makes nothing durable, and it is not a defence against a failing medium.
+So one flush per commit is enough: the digests tell a whole batch from a torn one. That is all a digest is used for. It makes nothing durable.
 
 ### What gets hashed
 
@@ -94,13 +98,35 @@ A large write followed by `fsync` therefore takes two flushes and no hashing. A 
 
 ### Checkpoint
 
-A checkpoint keeps the log short and frees blocks. It writes a fresh log that rebuilds the current volumes into the idle log half, each volume as a fork of its parent followed by what sets it apart, one volume at a time. It flushes that, writes a head that names it, flushes again, and then treats every block the new log does not name as free.
+A checkpoint keeps the log short and frees blocks. It writes a log that rebuilds the current volumes, each volume as a fork of its parent followed by what sets it apart, into the half that is not in use. A head that names it makes it the log, and every block the new log does not name is free.
 
-A checkpoint runs when the log has grown to twice what the last one left and a quarter of a log half more, the quarter held between 1 MiB and 32 MiB, and when the log or the data region is full. Every request waits for a checkpoint, and a longer log costs nothing until the next mount, which replays it at about 12 ms per MiB. So the rule lets the log run. The head keeps the length the last checkpoint left, so the rule holds across mounts: a mount replays the log it finds and rewrites it only if it is due.
+It is built while requests go on, by a thread that yields to them:
+
+1. Under the lock, the store hands out its volumes, which costs a reference, and notes from then on what changes.
+2. Without the lock, the new log is encoded, replayed into a second set of volumes and compared with the first. The planner that chooses the records has no proof, and this is what judges it.
+3. The new log goes to the device in pieces, a lock hold each.
+4. What changed meanwhile is added, again without the lock, until less than 64 KiB is missing.
+5. Under the lock, the last of it is added and flushed, the head is written and flushed, and the second set of volumes takes the place of the first.
+
+Requests wait for steps 1 and 5. Step 5 is the longer one, 1.6 to 2.2 ms with 300,000 files. The same checkpoint in one go holds the lock for 0.6 s.
+
+One starts when the log has grown to twice what the last one left and a quarter of a log half more, the quarter held between 1 MiB and 32 MiB, or is half way from there to full, or when more blocks wait to be freed than are free. If the log or the data region fills up first, a checkpoint is made in one go and everything waits for it. A longer log costs nothing until the next mount, which replays it at about 12 ms per MiB. Replay marks every block the log names as used, so a mount then counts the blocks the volumes own, and the rest are again waiting to be freed. The head keeps the length the last checkpoint left, so the rule holds across mounts.
+
+### The second copy
+
+Losing the log loses every volume, and the log is small, so it is kept twice. The copy follows the log into the half not in use, in pieces of 128 KiB: a full piece is copied within a few commits, and the last, partial one after a second without changes and at an unmount. Copying a piece compares it first, so the log is also read back once and damage under a mount is noticed; the server then writes the log anew from memory.
+
+While a checkpoint is being written its log takes the place of the copy, and the new log is copied after the switch.
+
+At a mount, if the newest head's log does not match its digest, damaged pieces are put back from the copy, if the result matches. Recovery then reads the device as if nothing had happened. File data has one copy: a second would double every write, and a mirror below firnfs can do that.
 
 ### Why this shape
 
 The choices follow from current hardware. Memory is large enough to hold the metadata of a big tree, so lookups never touch the device. Flash has no seek cost, so data goes wherever a free run is, and never overwriting in place costs nothing. The expensive device calls are a flush and a round trip that has to wait for another, so a commit is one wave of writes and one flush, shared by many operations. See [Hardware assumed](#hardware-assumed).
+
+### Space that is promised
+
+`posix_fallocate` has to make sure that a later write into the range finds room. A block of a file is therefore one of three things: written, a hole, or a hole whose block is promised. A promised block reads as zeros, has no place on the device, and is not free for anyone else. The first write to it takes any free block. The promise is in the log and holds across a mount. It ends with a truncation, a punched hole, the file, or the seal of the volume, after which nobody writes there.
 
 ## Sharing between forks
 
@@ -169,7 +195,9 @@ A listing answers what a lookup of each entry would (`READDIRPLUS`) when the ker
 
 ### Writes and times
 
-The kernel's writeback cache is on: a `write` returns once the kernel has the page, and pages reach the server in batches. The kernel then owns a regular file's size and times and sends the times in requests of their own. A write that comes from the cache keeps the times the store has, so the store ends with the kernel's.
+The kernel's writeback cache is on: a `write` returns once the kernel has the page, and pages reach the server in batches. The kernel then owns a regular file's size and times and sends the times in requests of their own. A write keeps the times the store has, whichever way it comes, so the store ends with the kernel's.
+
+A write from the cache can be refused, most often for lack of space, and by then the caller is gone. The kernel keeps the error for `fsync` and `close`. A program that calls neither would write for ever: `dd` onto a full 256 MiB filesystem reached 1 TB. So after a refusal the server has the kernel drop what it knows of the file's attributes. The kernel then asks for them before the next `write` to the file, with the descriptor the write came on, and is given the error in place of an answer. NFS reports late errors at the next write too. A read or a `stat` of the file is told nothing, and neither is a write once there is more room.
 
 After an unlink, a rename or a link the kernel stamps the file and sends the stamp. When a fork still shares the file with its sealed parent, the stamp arrives for the shared inode. The operation has already stamped the fork's copy, so the server answers and stores nothing. By then the kernel has also taken a link off the shared inode, which every fork sees, so the server has it ask for the attributes again, a moment later.
 
@@ -262,7 +290,7 @@ One rule serves all three kinds: a commit is one wave of writes that do not wait
 The proofs are stated against this model. It lives in `crates/firn-core/src/model`.
 
 ```
-Meta   = { mode, rdev, uid, gid, mtime, ctime }
+Meta   = { mode, rdev, uid, gid, mtime, ctime, atime }
 Entry  = { dir: Ino, name }
 Node   = { meta, links: Set<Entry>, body: File(bytes) | Dir(name -> Ino), xattrs: name -> bytes, owner: Vol }
 Tree   = Ino -> Node
@@ -272,13 +300,13 @@ Space  = Vol -> Volume
 
 Well-formedness makes entries and links inverse: every entry names an existing node that lists the entry among its links, and every link is backed by its entry. A file may have many names. A directory has one at most.
 
-Edits change one tree: `Create`, `Unlink`, `Rename`, `Link`, `Write`, `Truncate`, `SetMeta`, `SetXattr`, `Reap`. `Unlink` removes a name. A node left with none is an orphan, and `Reap` removes it. The shell reaps once the kernel drops its last reference, so an unlinked file stays usable while it is open. Every node an edit touches becomes the editing volume's.
+Edits change one tree: `Create`, `Unlink`, `Rename`, `Link`, `Write`, `Truncate`, `Punch`, `Reserve`, `SetMeta`, `SetXattr`, `Reap`. `Unlink` removes a name. A node left with none is an orphan, and `Reap` removes it. The shell reaps once the kernel drops its last reference, so an unlinked file stays usable while it is open. Every node an edit touches becomes the editing volume's.
 
-Every edit carries its time. A node's `ctime` is the time of the last edit that touched it. Its `mtime` is the time its content last changed: a file's bytes, or a directory's names. There is no access time.
+Every edit carries its time. A node's `ctime` is the time of the last edit that touched it. Its `mtime` is the time its content last changed: a file's bytes, or a directory's names. Its `atime` changes only when it is set.
 
 Operations change the space: an edit in a volume that is not sealed, `Fork`, `Seal`, `Drop`. A fork's number has to be above its parent's, so every line of descent runs down to volume 0. `Drop` refuses a volume that still has forks, so an inherited node always has its owner to be read from.
 
-`Write` starts on a block edge and ends on one or at the end of the file, so that a stored file is a list of blocks and a write never needs the data it replaces. `Truncate` cuts at any byte: each block entry has its own length, and bytes past it read as zero.
+`Write` starts on a block edge and ends on one or at the end of the file, so that a stored file is a list of blocks and a write never needs the data it replaces. `Truncate` cuts at any byte: each block entry has its own length, and bytes past it read as zero. `Punch` makes a range zero, from any byte to a block edge. `Reserve` makes a file as long as the range and changes no byte it has; that the range has room is not in the model.
 
 `Rename` refuses to move a directory into itself or anything below it, and leaves two names of one file alone.
 
@@ -294,9 +322,11 @@ crates/firn-core    verified library
   wire/             byte formats and round-trip proofs
   hash.rs           BLAKE3 and the assumption made of it
   digest.rs         hash for the directory table
-  disk/             device model (trusted) and file-backed device (trusted)
-  store/            layout, block allocator, commit, checkpoint, recovery
+  disk/             device model (trusted), files and block devices (trusted), block checksums
+  store/            layout, block allocator, commit, checkpoint, second copy, recovery
 crates/firn-fuse    unverified transport: the FUSE protocol over /dev/fuse and io_uring
 crates/firnfs       unverified shell: CLI, lock, kernel ids, request handlers
 snapshotter         unverified containerd snapshotter, in Go
+suites              other people's tests, and long runs, against the mount
+bench               measurements beside ext4
 ```

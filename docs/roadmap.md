@@ -10,61 +10,46 @@ Three things decide whether it is worth choosing over what exists.
 
 - You can put data you care about on it. That is a claim about trust, and proofs of the core are one part of it. The rest is the unproved code around the core, bad media, and tests written by other people.
 - It is as fast as the machine and the kernel allow. Today's numbers are where the code is, not where the design ends. Each row firnfs loses has a cause that is written down in [performance.md](performance.md#where-the-time-goes), and the target for a row is what its cause leaves when removed, not a ratio we have got used to.
-- A host can carry as much as it would on overlayfs. Today all metadata is in memory, one lock serves every volume, and a checkpoint stops them all.
+- A host can carry as much as it would on overlayfs. Today all metadata is in memory and one lock serves every volume.
 
 ## What can still change
 
-The format is not fixed, and less of it needs fixing than it seems. A checkpoint rewrites all metadata, so a later version can read an old log and write the new encoding in one checkpoint. What cannot be migrated that way is the layout (two head slots, two log halves, data blocks) and anything stored per data block. Those decide the order of the first section.
+The format is not fixed, and less of it needs fixing than it seems. A checkpoint rewrites all metadata, so a later version can read an old log and write the new encoding in one checkpoint. What cannot be migrated that way is the layout: two head slots, two log halves, data blocks. The layout is decided by the first two items of the next section, and after them a version of firnfs should read what the one before it wrote.
 
 ## Trust
 
-1. Metadata written as state, on an invariant that does not mention data bytes. Two things are wrong with a checkpoint today and they have one root.
-
-   It asks an unproved planner for edits that rebuild every volume, replays them into a second tree and compares. A wrong plan is caught and changes nothing, but the log is then never compacted and a full log stops writes. It also holds the lock for all of it: with 300,000 files that is 0.7 to 0.9 s, of which planning is 83 ms, encoding 26, hashing 5 and the replay about 270.
-
-   The root is how the store states its invariant: the tree, read through the bytes now on the device, equals the replay of the log read through the same bytes. Nothing built outside one call under the lock can be trusted after it, because the bytes may have moved, and it is unproved code that carries the result from one call to the next. We tried three designs against this (a checkpoint built in the background, a sealed volume's tree carried into the next checkpoint, a tree decoded from its own encoding) and each stops at the same place.
-
-   One fact of that kind is now proved and used: a block a file names does not change before a checkpoint ([proof.md](proof.md#a-read-in-two-steps)). It lets a read fetch outside the lock. It says nothing yet about a checkpoint itself, which is where the steps below start.
-
-   In steps:
-   1. State the tree against a model whose files are maps of blocks, with no device in it. Bytes enter once, at the top, where the store's view is that model read through the device. Replay, comparison and the image's invariant become facts about structure.
-   2. A checkpoint built outside the lock. The store hands out a copy of its tree, which costs a reference, and takes back the new log with the edits made meanwhile replayed onto it. The job is tied to the store by the digest of the log it started from, which the proof can use: it already assumes nobody finds two logs with one digest. The pause becomes what changed during the build.
-   3. A sealed volume carried over. It never changes, so its part of the log and its tree go into the next checkpoint as they are. A checkpoint then costs what open volumes hold.
-   4. A proved codec for one volume as its difference from its parent: a node records the last volume that changed it, so that is the nodes it owns and the inodes it removed. The planner and its failure go.
-   5. A sealed volume's encoding written once, into data blocks, as blocks that name their children by address and digest. A mount reads the root and loads the rest when asked, and metadata no longer has to fit in memory.
-
-   None of this slows a request: a request appends to the log as it does now. Checkpoints, mounts and memory are what change.
-2. Digests of file data, checked on read. They are per block, so they belong to the layout: 32 bytes per 4 KiB, stored with the block map. Without them a flipped bit in a data block is returned as data.
-3. A second copy of the metadata, or a reasoned decision against one. Metadata is small beside data, and losing it loses everything.
-4. A model for the two unproved pieces that decide which bytes a reader sees: the table of kernel node ids, and the copy on first write through a fork. Then attributes, listings and inode allocation.
-5. Tests from outside. pjdfstest runs by hand today ([limits.md](limits.md#limits-against-posix)); it belongs in CI, with the other POSIX suites that apply, random file operations checked against a plain file for days, and crash runs on a real device.
-6. A checker, and a salvage tool that reads what it can from an image recovery refuses.
-7. Stated behaviour at the edges: a full device, an I/O error, a device that drops flushes.
-8. The other names of a file a fork has just changed, redirected at once. Today they follow a moment later, see [limits.md](limits.md#page-sharing).
+1. A server that can be replaced. If the server dies, every program on the mount loses its files, and an upgrade is an unmount. The kernel can hand a mount to a new server: a process that only holds the descriptor keeps it alive, and Linux 6.9 and later send unanswered requests again (`FUSE_NOTIFY_RESEND`). Two things are missing here. The numbers the kernel knows files by are drawn from a counter and would have to follow from volume and inode. And up to 50 ms of changes the kernel has seen answered are only in the server's memory: they would have to be in the image's pages before the answer, which costs a write per change, or in memory that outlives the process.
+2. Growing a filesystem. The head records the size the layout was made for and a mount refuses any other.
+3. A long time under real load: weeks, many cores, terabytes, bare metal, drives without power-loss protection. The suites run for minutes to hours on one small virtual machine with a virtual disk.
+4. A salvage tool that reads what it can from an image recovery refuses.
+5. A model for the two unproved pieces that decide which bytes a reader sees: the table of kernel node ids, and the copy on first write through a fork. Then attributes, listings and inode allocation.
+6. The other names of a file a fork has just changed, redirected at once. Today they follow a moment later, see [limits.md](limits.md#page-sharing).
 
 ## Against POSIX
 
 POSIX is the boundary ([limits.md](limits.md)). What it requires and firnfs does not do is work to finish, in this order. What it allows and ext4 does differently stays as it is unless it costs users more than it gives.
 
-1. A listing that cannot miss a name: names with one hash get positions of their own.
-2. Access times as far as a server can keep them. A time set by `utimensat` can be stored and reported, and that is ours to do. A read from the kernel's cache never reaches the server, so marking reads needs the kernel to say so.
+1. A `write` that fails when there is no room. The kernel decides when a cached write reaches the server. What the server can do is stop the caching when space runs low, which the protocol has no way to say for an open file. A count of free blocks in the kernel, given out by the server, would settle it and is a change to `fs/fuse`.
+2. A listing that cannot miss a name: names with one hash get positions of their own.
 3. A device number per volume, so that a file and its changed copy in a fork have different identities. The kernel can mount a directory of a FUSE filesystem as a filesystem of its own (`FUSE_SUBMOUNTS`); that this fits volumes is our reading and has not been tried.
-4. `posix_fallocate` that reserves, or that refuses. A reservation is a count of blocks held back for a file, recorded like any other change.
-5. The three that come with page sharing. One is item 8 under Trust. The other two, a descriptor that outlives a file's first change in a fork, follow from giving forks one inode in the kernel, and need the kernel to share pages between inodes instead.
+4. Access times that reads move. A read from the kernel's cache never reaches the server, so marking reads needs the kernel to say so.
+5. The three that come with page sharing. One is item 6 under Trust. The other two, a descriptor that outlives a file's first change in a fork, follow from giving forks one inode in the kernel, and need the kernel to share pages between inodes instead.
 
 ## Scale
 
-1. Steps 2 to 5 of the first item under Trust. They remove the checkpoint pause, the mount-time replay and the memory bound, in that order.
-2. A lock per volume, and a commit that one tenant's `fsync` does not make every tenant pay for. Two parts of this are done: a request no longer waits for another tenant's flush on its core, and lookups in one directory no longer queue in the kernel ([performance.md](performance.md#copies-and-the-lock)). What is left is the lock itself.
+1. Metadata that does not have to fit in memory, nor be replayed at a mount. In steps:
+   1. A sealed volume carried over. It never changes, so its part of the log and its tree go into the next checkpoint as they are. A checkpoint then costs what open volumes hold.
+   2. A proved codec for one volume as its difference from its parent: a node records the last volume that changed it, so that is the nodes it owns and the inodes it removed. The planner and its failure go.
+   3. A sealed volume's encoding written once, into data blocks, as blocks that name their children by address and digest. A mount reads the root and loads the rest when asked.
+2. A lock per volume, and a commit that one tenant's `fsync` does not make every tenant pay for.
 3. Block maps as runs, so a file laid out in one piece costs one entry in memory, not 16 bytes per block. Directory tables that share structure the way the node map does, so the first change to a large directory in a fork copies a path.
-5. Quotas. A volume's usage is a comparison with its parent today; a limit needs a running count.
-6. Growing a filesystem. The head records the size the layout was made for and a mount refuses any other.
+4. Quotas. A volume's usage is a comparison with its parent today; a limit needs a running count.
 
 ## For sandboxes and containers
 
 1. A snapshot of a volume in use. Today only a sealed volume forks, and sealing takes the volume away from whoever is writing to it. A sandbox that wants to save its state and go on needs the volume to stay writable under its name while a sealed copy appears beside it. The model orders volumes by number, parent below child, and this turns that around, so it starts in the model.
 2. What a volume changed, as a list of paths. The comparison exists and is fast; `usage` only counts. A reviewer of an agent's work, or a build cache, wants the names.
-3. A volume sent as its difference from its parent, and received on another host. It is the codec of step 4 under Trust with a digest on it. Image distribution and backup follow.
+3. A volume sent as its difference from its parent, and received on another host. It is the codec of step 2 under Scale with a digest on it. Image distribution and backup follow.
 4. A volume read out as a stream. A layer goes in as one tar stream today ([design.md](design.md#layers-as-streams)); committing a container as a layer, and a build that exports one, still walk the mount file by file. The same file that takes a tar can give one, of the volume or of its difference from its parent.
 5. A stream into a volume that is in use. Today the kernel must hold nothing of the volume. With a message to the kernel for every changed name a live sandbox could take an archive the same way.
 6. Wider workloads on the snapshotter: image builds, many replicas of one image with memory measured, Docker and Kubernetes, rootless containers.
@@ -81,7 +66,7 @@ The measure is what an operation has to cost, worked out from its parts, against
 | Open, read, close, cached | 7 µs, 1 | 7 | 2, none | 2 |
 | Open, append, close | 21 µs, 4 | about 21 | about 9, 1 | 4 |
 
-The third and fourth columns are arithmetic on the measured parts, not measurements. The fourth assumes changes 2, 3, 4 and 6 below.
+The first column and the last are from the session in which the parts were measured; the same machine is slower on other days ([performance.md](performance.md#small-files)). The two between are arithmetic on the parts, not measurements. The one with kernel changes assumes changes 2, 3, 4 and 6 below.
 
 ### In the kernel
 
@@ -99,7 +84,7 @@ Most of the distance to ext4 on small files is requests the protocol sends and f
 
 ### Fewer and cheaper requests
 
-1. A commit in one device write. Today a commit of a small write puts three things in three places, the data, the log's tail and a head, and flushes. Here one region written and flushed takes 44 to 53 µs and three take 61 to 80, and the server's `fsync` takes about 110. The commit record can go at the end of the log write, chained by digest to the one before, in place of the head, and a small write's data can go into the log beside its record and move to a block of its own at the next checkpoint. A database commit is then one sequential write and a flush, which is what it is on ext4. It changes what a head means and rewrites the crash proofs, about 2,000 lines, so it goes with step 1 under Trust.
+1. A commit in one device write. Today a commit of a small write puts three things in three places, the data, the log's tail and a head, and flushes. Here one region written and flushed takes 44 to 53 µs and three take 61 to 80, and the server's `fsync` takes about 110. The commit record can go at the end of the log write, chained by digest to the one before, in place of the head, and a small write's data can go into the log beside its record and move to a block of its own at the next checkpoint. A database commit is then one sequential write and a flush, which is what it is on ext4. It changes what a head means and rewrites the crash proofs, about 2,000 lines.
 2. `copy_file_range` as shared blocks, so a copy of a large file inside a volume costs what a fork does and takes no space.
 3. The server's time per request, 2 to 3 µs for a create or an unlink and 3 to 5 for a small write. An edit takes a node out of the map and puts it back, and a directory's table is a tree of small allocations.
 4. One copy per read. The device read fills a buffer that is then copied into the reply.

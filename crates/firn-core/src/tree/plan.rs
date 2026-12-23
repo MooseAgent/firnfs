@@ -1,5 +1,6 @@
 //! checkpoint planner. unverified: store replays its plan and compares
 
+use super::blocks::Block;
 use super::file::File;
 use super::fs::Fs;
 use super::node::{copy, same, Body, Node};
@@ -7,7 +8,7 @@ use super::volumes::{Volume, Volumes};
 use super::xattrs::Xattrs;
 use crate::disk::Extent;
 use crate::model::{born, Edit, Ino, Link, Meta, Op, Vol, BLOCK, ROOT, SCRATCH};
-use crate::stored::{StoredEdit, StoredOp};
+use crate::stored::{Placed, StoredEdit, StoredOp};
 use std::collections::{HashMap, HashSet};
 use vstd::prelude::*;
 
@@ -57,9 +58,10 @@ fn restate(edits: &mut Vec<StoredEdit>, ino: Ino, old: Option<&Xattrs>, new: &Xa
 /// most runs in one record
 const RUNS: usize = 4096;
 
-/// one write per stretch. hole or short block ends it
-fn writes(ino: Ino, time: u64, blocks: impl Iterator<Item = (usize, Extent)>) -> Vec<StoredEdit> {
-    let mut all: Vec<(u64, Vec<Extent>)> = Vec::new();
+/// one write per stretch. hole or short block ends it. a block cut
+/// short is written as it was and cut again: its sum is of all of it
+fn writes(ino: Ino, time: u64, blocks: impl Iterator<Item = (usize, Block)>) -> Vec<StoredEdit> {
+    let mut all: Vec<(u64, Placed, Option<u64>)> = Vec::new();
     let mut end = None;
     for (k, block) in blocks {
         let off = k as u64 * BLOCK;
@@ -67,58 +69,126 @@ fn writes(ino: Ino, time: u64, blocks: impl Iterator<Item = (usize, Extent)>) ->
             continue;
         }
         let joins = end == Some(off);
-        end = (block.len == BLOCK).then_some(off + BLOCK);
+        let (addr, len) = (block.addr, block.of as u64);
+        end = (block.len as u64 == BLOCK).then_some(off + BLOCK);
+        let cut = (block.len < block.of).then_some(off + block.len as u64);
         match all.last_mut() {
-            Some((_, runs)) if joins && runs.len() < RUNS => match runs.last_mut() {
-                Some(run) if run.addr + run.len == block.addr => run.len += block.len,
-                _ => runs.push(block),
-            },
-            _ => all.push((off, vec![block])),
+            Some((_, data, short)) if joins && data.runs.len() < RUNS => {
+                match data.runs.last_mut() {
+                    Some(run) if run.addr + run.len == addr => run.len += len,
+                    _ => data.runs.push(Extent { addr, len }),
+                }
+                data.sums.push(block.crc);
+                *short = cut;
+            }
+            _ => all.push((
+                off,
+                Placed {
+                    runs: vec![Extent { addr, len }],
+                    sums: vec![block.crc],
+                },
+                cut,
+            )),
         }
     }
-    let write = |(off, data)| Edit::Write {
-        ino,
-        off,
-        data,
-        time,
+    let edits = |(off, data, cut): (u64, Placed, Option<u64>)| {
+        let write = Edit::Write {
+            ino,
+            off,
+            data,
+            time,
+        };
+        let cut = cut.map(|len| Edit::Truncate { ino, len, time });
+        [write].into_iter().chain(cut)
     };
-    all.into_iter().map(write).collect()
+    all.into_iter().flat_map(edits).collect()
 }
 
 fn end(edits: &[StoredEdit]) -> u64 {
     match edits.last() {
-        Some(Edit::Write { off, data, .. }) => off + data.iter().map(|run| run.len).sum::<u64>(),
+        Some(Edit::Write { off, data, .. }) => {
+            off + data.runs.iter().map(|run| run.len).sum::<u64>()
+        }
+        Some(Edit::Truncate { len, .. }) => *len,
         _ => 0,
     }
 }
 
 /// blocks before `first` in place
 fn refill(edits: &mut Vec<StoredEdit>, ino: Ino, file: &File, first: usize, size: u64, time: u64) {
-    let rest = writes(ino, time, (first..).zip(file.extents(first).copied()));
+    let rest = writes(ino, time, (first..).zip(file.blocks(first).copied()));
     let size = size.max(end(&rest));
     edits.extend(rest);
     if file.len() != size {
         let len = file.len();
         edits.push(Edit::Truncate { ino, len, time });
     }
+    let kept = (first..)
+        .zip(file.blocks(first))
+        .filter(|(_, block)| block.is_kept());
+    edits.extend(reserves(ino, file, kept.map(|(k, _)| k), time));
 }
 
-/// overwrite changed whole blocks. else cut and refill from there
+/// one per run of blocks. ends with the file at the latest
+fn reserves(
+    ino: Ino,
+    file: &File,
+    blocks: impl Iterator<Item = usize>,
+    time: u64,
+) -> Vec<StoredEdit> {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for k in blocks {
+        let (start, end) = (k as u64 * BLOCK, (k as u64 + 1) * BLOCK);
+        match runs.last_mut() {
+            Some((_, last)) if *last == start => *last = end,
+            _ => runs.push((start, end)),
+        }
+    }
+    let edit = |(off, end): (u64, u64)| Edit::Reserve {
+        ino,
+        off,
+        len: end.min(file.len()) - off,
+        time,
+    };
+    runs.into_iter().map(edit).collect()
+}
+
+/// overwrite and punch changed blocks. else cut and refill from there
 fn repoint(edits: &mut Vec<StoredEdit>, ino: Ino, old: &File, new: &File) {
     let whole = (old.len() / BLOCK) as usize;
     let mut cut = (new.len() < old.len()).then_some((new.len() / BLOCK) as usize);
-    let mut over = Vec::new();
-    for (k, block) in new.changed(old) {
+    let (mut over, mut holes, mut kept) = (Vec::new(), Vec::<(u64, u64)>::new(), Vec::new());
+    for (k, block) in new.changed(old, 0) {
         if cut.is_some_and(|cut| k >= cut) {
             break;
         }
-        if block.len == BLOCK && k < whole {
-            over.push((k, block));
-        } else {
+        if k >= whole || block.len > 0 && (block.of as u64) < BLOCK {
             cut = Some(k);
+            continue;
+        }
+        let (start, end) = (k as u64 * BLOCK, (k as u64 + 1) * BLOCK);
+        let hole = start + block.len as u64;
+        if block.is_kept() {
+            kept.push(k);
+        }
+        if block.len > 0 {
+            let len = block.of;
+            over.push((k, Block { len, ..block }));
+        }
+        match holes.last_mut() {
+            _ if hole == end => {}
+            Some((_, last)) if *last == hole => *last = end,
+            _ => holes.push((hole, end)),
         }
     }
     edits.extend(writes(ino, 0, over.into_iter()));
+    edits.extend(holes.into_iter().map(|(off, end)| Edit::Punch {
+        ino,
+        off,
+        len: end - off,
+        time: 0,
+    }));
+    edits.extend(reserves(ino, new, kept.into_iter(), 0));
     let Some(cut) = cut else {
         if new.len() != old.len() {
             let len = new.len();

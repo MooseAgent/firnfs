@@ -1,22 +1,30 @@
-use firn_core::model::{Error, Ino, Meta, Vol, BLOCK};
+use firn_core::model::{Error, Ino, Meta, Vol, BLOCK, ROOT};
 use firn_core::store::StoreError;
 use firn_core::tree::{Body, Node};
 use firn_fuse::abi::Attr;
 use firn_fuse::Errno;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PERM_MASK: u32 = 0o7777;
 
-const NANOS: u64 = 1_000_000_000;
+const NANOS: i64 = 1_000_000_000;
 
-pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos() as u64)
+/// the core's times are opaque: ours hold signed nanoseconds since
+/// 1970, years 1677 to 2262
+pub fn nanos(secs: u64, nsec: u32) -> u64 {
+    (secs as i64)
+        .saturating_mul(NANOS)
+        .saturating_add(nsec as i64) as u64
 }
 
-pub fn nanos(secs: u64, nsec: u32) -> u64 {
-    secs.saturating_mul(NANOS).saturating_add(nsec as u64)
+/// the kernel stamps what it changes from this clock too: one order
+pub fn now() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: fills `now`. this clock always exists
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut now) };
+    nanos(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
 /// files to the core, told apart by mode
@@ -67,7 +75,8 @@ pub fn intake_attr(vol: Vol) -> Attr {
 }
 
 fn split(time: u64) -> (u64, u32) {
-    (time / NANOS, (time % NANOS) as u32)
+    let time = time as i64;
+    (time.div_euclid(NANOS) as u64, time.rem_euclid(NANOS) as u32)
 }
 
 pub fn attr(ino: Ino, node: &Node) -> Attr {
@@ -78,21 +87,27 @@ pub fn attr(ino: Ino, node: &Node) -> Attr {
         gid,
         mtime,
         ctime,
+        atime,
     } = node.meta;
-    let ((secs, nsec), (csecs, cnsec)) = (split(mtime), split(ctime));
-    let (size, nlink) = match &node.body {
-        Body::File(file) => (file.len(), node.links.len() as u32),
+    let ((asecs, ansec), (secs, nsec), (csecs, cnsec)) = (split(atime), split(mtime), split(ctime));
+    let (size, blocks, nlink) = match &node.body {
+        // never 0: `tar -S` reads no data then, and the kernel may hold
+        // some it has not sent
+        Body::File(file) => {
+            let sectors = file.held() as u64 * (BLOCK / 512);
+            (file.len(), sectors.max(1), node.links.len() as u32)
+        }
         // 1, as btrfs: says nothing of subdirectory count
-        Body::Dir(_) => (0, 1),
+        Body::Dir(_) => (0, 0, (ino == ROOT || !node.links.is_empty()) as u32),
     };
     Attr {
         ino,
         size,
-        blocks: size.div_ceil(512),
-        atime: secs,
+        blocks,
+        atime: asecs,
         mtime: secs,
         ctime: csecs,
-        atimensec: nsec,
+        atimensec: ansec,
         mtimensec: nsec,
         ctimensec: cnsec,
         mode: file_type(node) | mode & PERM_MASK,
@@ -118,11 +133,13 @@ pub fn errno(error: StoreError) -> Errno {
         StoreError::Fs(Error::Busy) => libc::EBUSY,
         StoreError::Fs(Error::NoXattr) => libc::ENODATA,
         StoreError::Fs(Error::Privileged) => libc::ETXTBSY,
-        StoreError::NoSpace => libc::ENOSPC,
+        StoreError::NoSpace | StoreError::LogFull => libc::ENOSPC,
         StoreError::Io
+        | StoreError::Damaged(_)
         | StoreError::Corrupt
         | StoreError::Resized
         | StoreError::Unsupported
-        | StoreError::BadPlan => libc::EIO,
+        | StoreError::BadPlan
+        | StoreError::Overtaken => libc::EIO,
     }
 }

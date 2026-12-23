@@ -83,10 +83,14 @@ fn widen(at: &Path) {
         .map(|line| line.split(' ').collect::<Vec<_>>())
         .find(|fields| fields.get(4).is_some_and(|point| Path::new(point) == at))
         .and_then(|fields| fields.get(2).map(|device| device.to_string()));
-    if let Some(device) = device {
-        // not root: both stay
-        let _ = fs::write(format!("/sys/class/bdi/{device}/max_ratio"), "100");
+    let Some(device) = device else {
+        return;
+    };
+    // the second name is that of a mount backed by a device. not root:
+    // both values stay
+    for name in [device.clone(), format!("{device}-fuseblk")] {
+        let _ = fs::write(format!("/sys/class/bdi/{name}/max_ratio"), "100");
         let ahead = (crate::MAX_IO / 1024).to_string();
-        let _ = fs::write(format!("/sys/class/bdi/{device}/read_ahead_kb"), ahead);
+        let _ = fs::write(format!("/sys/class/bdi/{name}/read_ahead_kb"), ahead);
     }
 }

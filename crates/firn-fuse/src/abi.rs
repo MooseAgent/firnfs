@@ -51,6 +51,8 @@ pub const OPENDIR: u32 = 27;
 pub const READDIR: u32 = 28;
 pub const RELEASEDIR: u32 = 29;
 pub const FSYNCDIR: u32 = 30;
+pub const DESTROY: u32 = 38;
+pub const SYNCFS: u32 = 50;
 pub const CREATE: u32 = 35;
 pub const INTERRUPT: u32 = 36;
 pub const IOCTL: u32 = 39;
@@ -90,6 +92,8 @@ pub fn opcode_name(opcode: u32) -> Option<&'static str> {
         READDIR => "readdir",
         RELEASEDIR => "releasedir",
         FSYNCDIR => "fsyncdir",
+        DESTROY => "destroy",
+        SYNCFS => "syncfs",
         31 => "getlk",
         32 => "setlk",
         33 => "setlkw",
@@ -97,7 +101,6 @@ pub fn opcode_name(opcode: u32) -> Option<&'static str> {
         CREATE => "create",
         INTERRUPT => "interrupt",
         37 => "bmap",
-        38 => "destroy",
         IOCTL => "ioctl",
         40 => "poll",
         BATCH_FORGET => "batch_forget",
@@ -106,7 +109,6 @@ pub fn opcode_name(opcode: u32) -> Option<&'static str> {
         RENAME2 => "rename2",
         46 => "lseek",
         47 => "copy_file_range",
-        50 => "syncfs",
         51 => "tmpfile",
         52 => "statx",
         _ => return None,
@@ -133,11 +135,16 @@ pub const FATTR_MODE: u32 = 1 << 0;
 pub const FATTR_UID: u32 = 1 << 1;
 pub const FATTR_GID: u32 = 1 << 2;
 pub const FATTR_SIZE: u32 = 1 << 3;
+pub const FATTR_ATIME: u32 = 1 << 4;
 pub const FATTR_MTIME: u32 = 1 << 5;
 pub const FATTR_FH: u32 = 1 << 6;
+pub const FATTR_ATIME_NOW: u32 = 1 << 7;
 pub const FATTR_MTIME_NOW: u32 = 1 << 8;
 pub const FATTR_CTIME: u32 = 1 << 10;
 pub const FATTR_KILL_SUIDGID: u32 = 1 << 11;
+
+/// sent for a descriptor: before a write, a read at the end or a seek
+pub const GETATTR_FH: u32 = 1 << 0;
 
 pub const WRITE_CACHE: u32 = 1 << 0;
 pub const WRITE_KILL_SUIDGID: u32 = 1 << 2;
@@ -340,6 +347,12 @@ pod!(StatfsOut (80) {
     frsize: u32,
     padding: u32,
     spare: [u32; 6],
+});
+
+pod!(GetattrIn (16) {
+    getattr_flags: u32,
+    dummy: u32,
+    fh: u64,
 });
 
 pod!(ForgetIn (8) {

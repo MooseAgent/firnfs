@@ -2,157 +2,19 @@
 //! across remount and `kill -9`. tests the unverified shell.
 //! skipped without `/dev/fuse`
 
+mod bench;
+
+use bench::{Bench, Rng};
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, FileTimes, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{chown, symlink, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
-
-/// compile-time: CI runs once per transport
-const MOUNT_OPTIONS: Option<&str> = option_env!("FIRNFS_MOUNT_OPTIONS");
-
-/// image, mountpoint, reference tree. cleaned on drop
-struct Bench {
-    root: PathBuf,
-    server: Option<Child>,
-    options: &'static [&'static str],
-}
-
-impl Bench {
-    fn new(name: &str) -> Option<Bench> {
-        if !Path::new("/dev/fuse").exists() {
-            eprintln!("skipped: no /dev/fuse");
-            return None;
-        }
-        let root = std::env::temp_dir().join(format!("firnfs-{name}-{}", std::process::id()));
-        fs::create_dir_all(root.join("mnt")).unwrap();
-        fs::create_dir_all(root.join("ref")).unwrap();
-        let mkfs = Command::new(env!("CARGO_BIN_EXE_firnfs"))
-            .arg("mkfs")
-            .arg(root.join("img"))
-            .arg("64M")
-            .status();
-        assert!(mkfs.unwrap().success());
-        Some(Bench {
-            root,
-            server: None,
-            options: &[],
-        })
-    }
-
-    /// directory of volumes
-    fn top(&self) -> PathBuf {
-        self.root.join("mnt")
-    }
-
-    /// volume `mkfs` made
-    fn mnt(&self) -> PathBuf {
-        self.vol(1)
-    }
-
-    fn vol(&self, vol: u64) -> PathBuf {
-        self.top().join(vol.to_string())
-    }
-
-    fn reference(&self) -> PathBuf {
-        self.root.join("ref")
-    }
-
-    fn control(&self, verb: &str, vol: u64) -> Result<String, String> {
-        let done = Command::new(env!("CARGO_BIN_EXE_firnfs"))
-            .arg(verb)
-            .arg(self.top())
-            .arg(vol.to_string())
-            .output()
-            .unwrap();
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
-        match done.status.success() {
-            true => Ok(text(&done.stdout)),
-            false => Err(text(&done.stderr)),
-        }
-    }
-
-    fn fork(&self, from: u64) -> u64 {
-        self.control("fork", from).unwrap().parse().unwrap()
-    }
-
-    fn seal(&self, vol: u64) {
-        self.control("seal", vol).unwrap();
-    }
-
-    fn mount(&mut self) {
-        let mut server = Command::new(env!("CARGO_BIN_EXE_firnfs"));
-        server
-            .arg("mount")
-            .arg(self.root.join("img"))
-            .arg(self.top())
-            .args(MOUNT_OPTIONS.unwrap_or_default().split_whitespace())
-            .args(self.options);
-        self.server = Some(server.spawn().unwrap());
-        let device = fs::metadata(&self.root).unwrap().dev();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while fs::metadata(self.top()).unwrap().dev() == device {
-            assert!(Instant::now() < deadline, "mount did not appear");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// retried: a sibling test's forked child may hold fds briefly
-    fn unmount(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let unmount = || {
-            Command::new("fusermount3")
-                .arg("-u")
-                .arg(self.top())
-                .status()
-        };
-        while !unmount().unwrap().success() {
-            assert!(Instant::now() < deadline, "mount stayed busy");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if let Some(mut server) = self.server.take() {
-            let _ = server.wait();
-        }
-    }
-
-    fn kill(&mut self) {
-        if let Some(mut server) = self.server.take() {
-            server.kill().unwrap();
-            server.wait().unwrap();
-        }
-        let _ = Command::new("fusermount3")
-            .arg("-u")
-            .arg(self.top())
-            .status();
-    }
-}
-
-impl Drop for Bench {
-    fn drop(&mut self) {
-        self.kill();
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// outcome in a form both filesystems agree on
 fn step(rng: &mut Rng, root: &Path) -> String {
@@ -974,6 +836,35 @@ fn times_follow_changes() {
     assert_eq!((times(&forked_dir), times(&forked)), now);
 }
 
+/// reading does not move it, as on a noatime mount
+#[test]
+fn an_access_time_stays_as_set() {
+    let Some(mut bench) = Bench::new("atime") else {
+        return;
+    };
+    bench.mount();
+    let path = bench.mnt().join("f");
+    fs::write(&path, "x").unwrap();
+    let (read, changed) = (
+        UNIX_EPOCH + Duration::new(1_000_000_000, 5),
+        UNIX_EPOCH + Duration::new(1_100_000_000, 7),
+    );
+    let set = FileTimes::new().set_accessed(read).set_modified(changed);
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_times(set).unwrap();
+    drop(file);
+    let kept = || {
+        assert_eq!(fs::read_to_string(&path).unwrap(), "x");
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.accessed().unwrap(), read);
+        assert_eq!(meta.modified().unwrap(), changed);
+    };
+    kept();
+    bench.unmount();
+    bench.mount();
+    kept();
+}
+
 fn served(bench: &Bench, kind: &str) -> u64 {
     let stats = Command::new(env!("CARGO_BIN_EXE_firnfs"))
         .arg("stats")
@@ -988,6 +879,45 @@ fn served(bench: &Bench, kind: &str) -> u64 {
     })
 }
 
+/// the kernel keeps a file's times. what it shows has to be what is stored
+#[test]
+fn times_of_direct_writes_stay_after_a_remount() {
+    let Some(mut bench) = Bench::new("direct-times") else {
+        return;
+    };
+    bench.mount();
+    #[repr(align(4096))]
+    struct Page([u8; 4096]);
+    let path = |i: usize| bench_file(&bench, i);
+    for i in 0..4000 {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path(i))
+            .unwrap();
+        file.write_all_at(&Page([1; 4096]).0, 0).unwrap();
+        file.write_all_at(&Page([2; 4096]).0, 0).unwrap();
+    }
+    let times = |bench: &Bench| -> Vec<(i64, i64, i64)> {
+        (0..4000)
+            .map(|i| fs::metadata(bench_file(bench, i)).unwrap())
+            .map(|meta| (meta.mtime(), meta.mtime_nsec(), meta.ctime_nsec()))
+            .collect()
+    };
+    let shown = times(&bench);
+    bench.unmount();
+    bench.mount();
+    let stored = times(&bench);
+    let moved = shown.iter().zip(&stored).filter(|(a, b)| a != b).count();
+    assert_eq!(moved, 0);
+}
+
+fn bench_file(bench: &Bench, i: usize) -> PathBuf {
+    bench.mnt().join(format!("f{i}"))
+}
+
 #[test]
 fn fallocate_moves_the_end_of_a_file() {
     let Some(mut bench) = Bench::new("fallocate") else {
@@ -997,34 +927,81 @@ fn fallocate_moves_the_end_of_a_file() {
     let path = bench.mnt().join("f");
     fs::write(&path, "abc").unwrap();
     let file = OpenOptions::new().write(true).open(&path).unwrap();
-    let fallocate = |mode, offset, len| {
-        // SAFETY: open descriptor
-        match unsafe { libc::fallocate(file.as_raw_fd(), mode, offset, len) } {
-            0 => Ok(()),
-            _ => Err(io::Error::last_os_error().raw_os_error().unwrap()),
-        }
+    let shape = || {
+        let meta = fs::metadata(&path).unwrap();
+        (meta.len(), meta.blocks() / 8)
     };
-    let len = || fs::metadata(&path).unwrap().len();
 
-    assert_eq!(fallocate(libc::FALLOC_FL_KEEP_SIZE, 0, 1 << 20), Ok(()));
-    assert_eq!(len(), 3);
+    allocate(&file, libc::FALLOC_FL_KEEP_SIZE, 0, 1 << 20).unwrap();
+    assert_eq!(shape(), (3, 1));
     // libc's way. refused, it writes a byte per block
     let writes = served(&bench, "write");
     // SAFETY: open descriptor
-    assert_eq!(
-        unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, 1 << 20) },
-        0
-    );
+    let done = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, 1 << 20) };
+    assert_eq!(done, 0);
     assert_eq!(served(&bench, "write"), writes);
-    assert_eq!(len(), 1 << 20);
+    assert_eq!(shape(), (1 << 20, 256));
     let mut expected = vec![0u8; 1 << 20];
     expected[..3].copy_from_slice(b"abc");
     assert_eq!(fs::read(&path).unwrap(), expected);
-    assert_eq!(fallocate(0, 4096, 4096), Ok(()));
-    assert_eq!(len(), 1 << 20);
-    let punch = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
-    assert_eq!(fallocate(punch, 0, 4096), Err(libc::EOPNOTSUPP));
+    allocate(&file, 0, 4096, 4096).unwrap();
+    assert_eq!(shape(), (1 << 20, 256));
+    let shift = allocate(&file, libc::FALLOC_FL_COLLAPSE_RANGE, 0, 4096);
+    assert_eq!(shift.unwrap_err().raw_os_error(), Some(libc::EOPNOTSUPP));
     assert_eq!(fs::read(&path).unwrap(), expected);
+}
+
+fn allocate(file: &File, mode: i32, from: u64, len: u64) -> io::Result<()> {
+    // SAFETY: open descriptor
+    match unsafe { libc::fallocate(file.as_raw_fd(), mode, from as i64, len as i64) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[test]
+fn punched_ranges_read_zero_and_hold_no_blocks() {
+    let Some(mut bench) = Bench::new("punch") else {
+        return;
+    };
+    bench.mount();
+    let path = bench.mnt().join("f");
+    let mut expected: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8 + 1).collect();
+    fs::write(&path, &expected).unwrap();
+    let held = |path: &Path| fs::metadata(path).unwrap().blocks() / 8;
+    assert_eq!(held(&path), 10);
+    bench.seal(1);
+    let copy = bench.vol(bench.fork(1)).join("f");
+    let file = OpenOptions::new().write(true).open(&copy).unwrap();
+    let zero = |mode, from: usize, to: usize, expected: &mut Vec<u8>| {
+        allocate(&file, mode, from as u64, (to - from) as u64).unwrap();
+        if mode & libc::FALLOC_FL_KEEP_SIZE == 0 && to > expected.len() {
+            expected.resize(to, 0);
+        }
+        let end = to.min(expected.len());
+        expected[from.min(end)..end].fill(0);
+        assert!(fs::read(&copy).unwrap() == *expected, "{from}..{to}");
+    };
+    let punch = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+    // whole blocks, inside one, across edges, over the end
+    zero(punch, 4096, 12288, &mut expected);
+    assert_eq!(held(&copy), 8);
+    zero(punch, 13000, 13100, &mut expected);
+    assert_eq!(held(&copy), 8);
+    zero(punch, 17000, 25000, &mut expected);
+    assert_eq!(held(&copy), 7);
+    zero(punch, 36000, 50_000, &mut expected);
+    assert_eq!(held(&copy), 6);
+    // zeroed, and room kept for all of it
+    zero(libc::FALLOC_FL_ZERO_RANGE, 30_000, 60_000, &mut expected);
+    assert_eq!(held(&copy), 12);
+    // parent keeps its data
+    assert_eq!(held(&path), 10);
+    drop(file);
+    bench.unmount();
+    bench.mount();
+    assert!(fs::read(&copy).unwrap() == expected);
+    assert_eq!(held(&copy), 12);
 }
 
 /// kernel caches listings: every change must show

@@ -2,7 +2,7 @@
 
 use crate::abi::*;
 use crate::request::{decode, fixed_len, read, Errno, Op, Out};
-use crate::uring;
+use crate::uring::{self, LongWork, Posts};
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -28,13 +28,27 @@ pub trait Serve: Send + Sync + 'static {
 
     /// every request, unknown opcodes too
     fn served(&self, _opcode: u32, _took: Duration) {}
+
+    /// for whoever runs the server
+    fn say(&self, text: &str) {
+        eprintln!("{text}");
+    }
 }
 
 /// for what the server says unasked
-#[derive(Clone, Copy)]
-pub struct Kernel(RawFd);
+#[derive(Clone)]
+pub struct Kernel {
+    dev: RawFd,
+    posts: Arc<Posts>,
+}
 
 impl Kernel {
+    /// queue threads yield their core to any other task. not to the
+    /// server's own long work, while the guard is there
+    pub fn long_work(&self) -> LongWork {
+        LongWork::begin(self.posts.clone())
+    }
+
     /// kernel drops the name and all below
     pub fn forget_name(&self, parent: u64, name: &[u8]) -> io::Result<()> {
         let head = NotifyInvalEntryOut {
@@ -66,7 +80,7 @@ impl Kernel {
     }
 
     fn notify(&self, code: i32, body: &[u8]) -> io::Result<()> {
-        match send(self.0, 0, code, body) {
+        match send(self.dev, 0, code, body) {
             // nothing was cached
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
             done => done,
@@ -195,7 +209,8 @@ fn receive(dev: RawFd, request: &mut [u8]) -> io::Result<Option<usize>> {
         }
         match io::Error::last_os_error().raw_os_error() {
             Some(libc::ENOENT | libc::EINTR | libc::EAGAIN) => continue,
-            Some(libc::ENODEV) => return Ok(None),
+            // ECONNABORTED: it had a request in hand as the mount went
+            Some(libc::ENODEV | libc::ECONNABORTED) => return Ok(None),
             _ => return Err(io::Error::last_os_error()),
         }
     }
@@ -215,18 +230,16 @@ fn buffer() -> Vec<u8> {
 const LINGER: Duration = Duration::from_millis(1);
 
 /// under queues `/dev/fuse` brings only forgets: read lazily
+#[derive(Default)]
 struct Leftovers {
-    carries: Option<Arc<AtomicBool>>,
+    carries: AtomicBool,
     turn: Mutex<()>,
 }
 
 fn read_and_answer<S: Serve>(dev: RawFd, server: &S, rest: &Leftovers) -> io::Result<()> {
     let (mut request, mut reply) = (buffer(), vec![0u8; MAX_IO]);
     loop {
-        let queued = rest
-            .carries
-            .as_ref()
-            .is_some_and(|carries| carries.load(Ordering::Relaxed));
+        let queued = rest.carries.load(Ordering::Relaxed);
         // one reader, pausing between reads: forgets batch
         let turn = queued.then(|| {
             rest.turn
@@ -246,9 +259,15 @@ fn read_and_answer<S: Serve>(dev: RawFd, server: &S, rest: &Leftovers) -> io::Re
     }
 }
 
-pub fn serve<S: Serve>(dev: OwnedFd, server: Arc<S>, options: Options) -> io::Result<()> {
-    let dev = dev.as_raw_fd();
-    server.attach(Kernel(dev));
+/// until unmounted. no request is being answered after it, and `device`
+/// was open for the last of them
+pub fn serve<S: Serve>(device: OwnedFd, server: Arc<S>, options: Options) -> io::Result<()> {
+    let dev = device.as_raw_fd();
+    let posts = Arc::<Posts>::default();
+    server.attach(Kernel {
+        dev,
+        posts: posts.clone(),
+    });
     // kernel sends INIT first
     let mut request = buffer();
     let Some(got) = receive(dev, &mut request)? else {
@@ -259,20 +278,19 @@ pub fn serve<S: Serve>(dev: OwnedFd, server: Arc<S>, options: Options) -> io::Re
         return Err(io::Error::other("the kernel did not start with INIT"));
     }
     let offered = init(dev, &first, body, options)?;
-    let carries = offered.then(|| uring::spawn(dev, &server, options.require_io_uring));
     if !offered {
-        eprintln!("firnfs: no io_uring for FUSE here: small files will be several times slower");
-        eprintln!("firnfs: Linux 6.14 or later, as root: echo Y > /sys/module/fuse/parameters/enable_uring");
+        server.say("requests go over /dev/fuse, which makes small files several times slower than io_uring; on Linux 6.14 or later, before mounting: echo Y > /sys/module/fuse/parameters/enable_uring");
     }
-    let rest = Leftovers {
-        carries,
-        turn: Mutex::default(),
-    };
+    let rest = Leftovers::default();
     drop(request);
-    // what io_uring does not carry still comes here
-    thread::scope(|readers| {
+    thread::scope(|threads| {
+        if offered {
+            let required = options.require_io_uring;
+            uring::spawn(threads, dev, &*server, &rest.carries, &posts, required);
+        }
+        // what io_uring does not carry still comes here
         let readers: Vec<_> = (0..READERS)
-            .map(|_| readers.spawn(|| read_and_answer(dev, &*server, &rest)))
+            .map(|_| threads.spawn(|| read_and_answer(dev, &*server, &rest)))
             .collect();
         (readers.into_iter())
             .map(|reader| reader.join().expect("reader panicked"))

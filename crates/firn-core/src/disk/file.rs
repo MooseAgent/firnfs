@@ -1,12 +1,14 @@
-use super::piece::{fetch, Piece};
+use super::piece::{fetch, Fault, Found};
 #[cfg(verus_keep_ghost)]
 use super::piece::{fits, gathered};
+use super::stage::{Stage, Writer};
 #[cfg(verus_keep_ghost)]
 use super::DiskView;
 use super::{Crashed, Disk, IoError, Pending};
+use crate::wire::{get_head, HEAD_LEN};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io;
-use std::os::unix::fs::FileExt;
+use std::io::{self, Seek, SeekFrom};
+use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::path::Path;
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -14,15 +16,29 @@ use vstd::prelude::*;
 /// own block per slot: no tearing neighbours
 const SLOT: u64 = 4096;
 
+/// partition tables and filesystems have their marks in here
+const SIGNED: usize = 128 << 10;
+
+/// a head is twice in its block, half a block apart
+const AGAIN: usize = SLOT as usize / 2;
+
 const BODY_AT: u64 = 2 * SLOT;
+
+/// byte of the image an address stands for
+pub fn image_offset(addr: u64) -> u64 {
+    BODY_AT + addr
+}
 
 verus! {
 
 /// trusted. assumes sync_data makes earlier writes durable
 #[verifier::external_body]
 pub struct FileDisk {
-    file: Arc<File>,
+    stage: Arc<Stage>,
     cap: u64,
+    /// None: a reader's
+    #[allow(dead_code)]
+    writer: Option<Writer>,
 }
 
 impl Disk for FileDisk {
@@ -35,12 +51,19 @@ impl Disk for FileDisk {
 
     #[verifier::external_body]
     fn read_head(&self, slot: u64) -> Result<Vec<u8>, IoError> {
-        self.read_at(slot * SLOT, crate::wire::HEAD_LEN)
+        let mut block = vec![0; SLOT as usize];
+        self.stage.read(slot * SLOT, &mut block).map_err(|_| IoError)?;
+        let copy = |at: usize| &block[at..at + HEAD_LEN];
+        let first = match get_head(copy(0)).is_none() && get_head(copy(AGAIN)).is_some() {
+            true => copy(AGAIN),
+            false => copy(0),
+        };
+        Ok(first.to_vec())
     }
 
     #[verifier::external_body]
-    fn read(&self, off: u64, len: usize) -> Result<Vec<u8>, IoError> {
-        self.read_at(BODY_AT + off, len)
+    fn read(&self, off: u64, len: usize, out: &mut [u8], at: usize) -> Result<(), IoError> {
+        self.stage.read(BODY_AT + off, &mut out[at..at + len]).map_err(|_| IoError)
     }
 
     #[verifier::external_body]
@@ -48,7 +71,7 @@ impl Disk for FileDisk {
         (),
         IoError,
     > {
-        self.file.write_all_at(data, BODY_AT + off).map_err(|_| IoError)
+        self.stage.write(BODY_AT + off, data, 0).map_err(|_| IoError)
     }
 
     #[verifier::external_body]
@@ -59,7 +82,7 @@ impl Disk for FileDisk {
         pad: usize,
         Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
     ) -> Result<(), IoError> {
-        self.padded(BODY_AT + off, data, pad).map_err(|_| IoError)
+        self.stage.write(BODY_AT + off, data, pad).map_err(|_| IoError)
     }
 
     #[verifier::external_body]
@@ -67,18 +90,22 @@ impl Disk for FileDisk {
         (),
         IoError,
     > {
-        self.file.write_all_at(head, slot * SLOT).map_err(|_| IoError)
+        let mut block = [0; SLOT as usize];
+        for at in [0, AGAIN] {
+            block[at..at + HEAD_LEN].copy_from_slice(head);
+        }
+        self.stage.write(slot * SLOT, &block, 0).map_err(|_| IoError)
     }
 
     #[verifier::external_body]
     fn sync(&mut self) -> Result<(), IoError> {
-        self.file.sync_data().map_err(|_| IoError)
+        self.stage.flush().map_err(|_| IoError)
     }
 
     #[verifier::external_body]
     fn flush_begin(&mut self) -> Pending {
-        let file = self.file.clone();
-        Pending::new(move || file.sync_data().map_err(|_| IoError))
+        let stage = self.stage.clone();
+        Pending::new(move || stage.flush().map_err(|_| IoError))
     }
 
     #[verifier::external_body]
@@ -97,7 +124,7 @@ impl FileDisk {
         ensures
             reader.body() == self.model().body,
     {
-        Reader { disk: FileDisk { file: self.file.clone(), cap: self.cap } }
+        Reader { disk: FileDisk { stage: self.stage.clone(), cap: self.cap, writer: None } }
     }
 }
 
@@ -106,37 +133,66 @@ impl Reader {
         self.disk.model().body
     }
 
-    pub fn fetch(&self, pieces: &[Piece]) -> (data: Result<Vec<u8>, IoError>)
+    /// see `fetch`
+    pub fn fetch(&self, found: &Found, out: &mut [u8]) -> (len: Result<usize, Fault>)
         requires
-            fits(pieces@, self.body().len()),
-            gathered(pieces@, self.body()).len() <= usize::MAX,
+            fits(found.pieces@, self.body().len()),
+            gathered(found.pieces@, self.body()).len() <= old(out)@.len() <= usize::MAX,
         ensures
-            data matches Ok(data) ==> data@ == gathered(pieces@, self.body()),
+            final(out)@.len() == old(out)@.len(),
+            len matches Ok(len) ==> {
+                let data = gathered(found.pieces@, self.body());
+                len == data.len() && final(out)@.take(len as int) == data
+            },
     {
-        fetch(&self.disk, pieces)
+        fetch(&self.disk, found, out)
+    }
+
+    /// so that a read under a lock finds these bytes in memory
+    #[verifier::external_body]
+    pub fn warm(&self, at: u64, len: usize) {
+        let _ = self.disk.stage.read(BODY_AT + at, &mut vec![0; len]);
     }
 }
 
 } // verus!
 impl FileDisk {
     pub fn open(path: &Path) -> io::Result<FileDisk> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         file.try_lock().map_err(|e| match e {
             TryLockError::WouldBlock => {
                 io::Error::new(io::ErrorKind::WouldBlock, "image in use by another process")
             }
             TryLockError::Error(e) => e,
         })?;
-        let cap = file.metadata()?.len().checked_sub(BODY_AT).ok_or_else(|| {
+        // a device's metadata has no length
+        let len = file.seek(SeekFrom::End(0))?;
+        let cap = len.checked_sub(BODY_AT).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "image smaller than its head blocks",
             )
         })?;
-        Ok(FileDisk {
-            file: Arc::new(file),
-            cap,
-        })
+        let stage = Stage::new(file);
+        let writer = Some(Writer::start(&stage));
+        Ok(FileDisk { stage, cap, writer })
+    }
+
+    /// a device as large as it is. what it holds is lost
+    pub fn device(path: &Path, force: bool) -> io::Result<FileDisk> {
+        let kind = std::fs::metadata(path)?.file_type();
+        if !kind.is_block_device() {
+            let text = "a size is needed: only a block device has one already";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+        }
+        let disk = Self::open(path)?;
+        let mut first = vec![0; SIGNED];
+        let holds = disk.stage.read(0, &mut first).is_ok() && first.iter().any(|byte| *byte != 0);
+        if holds && !force {
+            let text = "it holds data; --force writes over it";
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, text));
+        }
+        Ok(disk)
     }
 
     /// non-sparse: host fs slow on first write per block
@@ -165,33 +221,5 @@ impl FileDisk {
         };
         File::open(dir)?.sync_all()?;
         Self::open(path)
-    }
-
-    /// `data` then `pad` zeros. no write ends inside a block the pad completes
-    fn padded(&self, at: u64, data: &[u8], pad: usize) -> io::Result<()> {
-        let mut last = [0u8; SLOT as usize];
-        // bytes of `data` in the block the zeros finish
-        let tail = match pad < last.len() {
-            true => (last.len() - pad).min(data.len()),
-            false => 0,
-        };
-        if pad == 0 || tail == 0 {
-            self.file.write_all_at(data, at)?;
-            return self
-                .file
-                .write_all_at(&vec![0; pad], at + data.len() as u64);
-        }
-        let (whole, rest) = data.split_at(data.len() - tail);
-        if !whole.is_empty() {
-            self.file.write_all_at(whole, at)?;
-        }
-        last[..tail].copy_from_slice(rest);
-        (self.file).write_all_at(&last[..tail + pad], at + whole.len() as u64)
-    }
-
-    fn read_at(&self, at: u64, len: usize) -> Result<Vec<u8>, IoError> {
-        let mut buf = vec![0; len];
-        self.file.read_exact_at(&mut buf, at).map_err(|_| IoError)?;
-        Ok(buf)
     }
 }

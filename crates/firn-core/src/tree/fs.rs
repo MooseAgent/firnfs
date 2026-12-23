@@ -11,7 +11,7 @@ use super::xattrs::Xattrs;
 use crate::disk::below;
 #[cfg(verus_keep_ghost)]
 use crate::disk::{drawn_from, fits, gathered};
-use crate::disk::{Extent, Piece};
+use crate::disk::{Extent, Found};
 #[cfg(verus_keep_ghost)]
 use crate::model::Tree;
 #[cfg(verus_keep_ghost)]
@@ -22,9 +22,9 @@ use crate::model::{
     born, reset, set_id, Edit, Error, Ino, Link, Meta, Vol, BLOCK, FILE_MAX, NAME_MAX, ROOT,
     SCRATCH, XATTR_MAX,
 };
-use crate::stored::StoredEdit;
 #[cfg(verus_keep_ghost)]
 use crate::stored::{edit_covered, joined, joined_len, resolve_edit, shaped, total, total_grows};
+use crate::stored::{Placed, StoredEdit};
 use vstd::prelude::*;
 use vstd::slice::slice_to_vec;
 
@@ -113,7 +113,7 @@ impl Fs {
         nodes.put(
             ROOT,
             Node {
-                meta: Meta { mode: 0o40755, rdev: 0, uid: 0, gid: 0, mtime: 0, ctime: 0 },
+                meta: Meta { mode: 0o40755, rdev: 0, uid: 0, gid: 0, mtime: 0, ctime: 0, atime: 0 },
                 links: Vec::new(),
                 body: Body::Dir(Names::new()),
                 xattrs: Xattrs::new(),
@@ -537,12 +537,12 @@ impl Fs {
         Ok(())
     }
 
-    fn write(&mut self, by: Vol, ino: Ino, off: u64, runs: &[Extent], time: u64, Ghost(body): Ghost<Seq<u8>>) -> (done:
+    fn write(&mut self, by: Vol, ino: Ino, off: u64, data: &Placed, time: u64, Ghost(body): Ghost<Seq<u8>>) -> (done:
         Result<(), Error>)
         requires
             old(self).inv(body),
-            forall|r: int| 0 <= r < runs@.len() ==> (#[trigger] runs@[r]).within(body.len()),
-            shaped(runs@),
+            forall|r: int| 0 <= r < data.runs@.len() ==> (#[trigger] data.runs@[r]).within(body.len()),
+            shaped(data.runs@),
             body.len() <= u64::MAX,
         ensures
             final(self).sound(),
@@ -550,20 +550,20 @@ impl Fs {
                 old(self).tree(body),
                 final(self).tree(body),
                 done,
-                model::write(old(self).tree(body), by, ino, off, joined(runs@, body), time),
+                model::write(old(self).tree(body), by, ino, off, joined(data.runs@, body), time),
             ),
             forall|allowed: spec_fn(int) -> bool|
                 old(self).confined(allowed) && (forall|r: int, a: int|
-                    #![trigger runs@[r], allowed(a)]
-                    0 <= r < runs@.len() && runs@[r].holds(a) ==> allowed(a)) ==> #[trigger] final(self).confined(
+                    #![trigger data.runs@[r], allowed(a)]
+                    0 <= r < data.runs@.len() && data.runs@[r].holds(a) ==> allowed(a)) ==> #[trigger] final(self).confined(
                     allowed,
                 ),
     {
         let size = self.size_of(ino, Ghost(body))?;
         proof {
-            joined_len(runs@, body);
+            joined_len(data.runs@, body);
         }
-        let len = match length(runs) {
+        let len = match length(data.runs.as_slice()) {
             Some(len) if off <= FILE_MAX - len => len,
             _ => return Err(Error::TooBig),
         };
@@ -571,7 +571,7 @@ impl Fs {
             return Err(Error::Invalid);
         }
         let mut node = self.take(ino, Ghost(body));
-        node.write(off, runs, time, by, Ghost(body));
+        node.write(off, data, time, by, Ghost(body));
         self.put(ino, node, Ghost(body));
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
         Ok(())
@@ -596,6 +596,59 @@ impl Fs {
         }
         let mut node = self.take(ino, Ghost(body));
         node.resize(len, time, by, Ghost(body));
+        self.put(ino, node, Ghost(body));
+        assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
+        Ok(())
+    }
+
+    fn punch(&mut self, by: Vol, ino: Ino, off: u64, len: u64, time: u64, Ghost(body): Ghost<Seq<u8>>) -> (done:
+        Result<(), Error>)
+        requires
+            old(self).inv(body),
+        ensures
+            final(self).sound(),
+            Self::keeps(old(self), final(self)),
+            refines(
+                old(self).tree(body),
+                final(self).tree(body),
+                done,
+                model::punch(old(self).tree(body), by, ino, off, len, time),
+            ),
+    {
+        let size = self.size_of(ino, Ghost(body))?;
+        if off > FILE_MAX || len > FILE_MAX - off {
+            return Err(Error::TooBig);
+        }
+        if (off + len) % BLOCK != 0 && off + len < size {
+            return Err(Error::Invalid);
+        }
+        let mut node = self.take(ino, Ghost(body));
+        node.punch(off, len, time, by, Ghost(body));
+        self.put(ino, node, Ghost(body));
+        assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
+        Ok(())
+    }
+
+    fn reserve(&mut self, by: Vol, ino: Ino, off: u64, len: u64, time: u64, Ghost(body): Ghost<Seq<u8>>) -> (done:
+        Result<(), Error>)
+        requires
+            old(self).inv(body),
+        ensures
+            final(self).sound(),
+            Self::keeps(old(self), final(self)),
+            refines(
+                old(self).tree(body),
+                final(self).tree(body),
+                done,
+                model::reserve(old(self).tree(body), by, ino, off, len, time),
+            ),
+    {
+        self.size_of(ino, Ghost(body))?;
+        if off > FILE_MAX || len > FILE_MAX - off {
+            return Err(Error::TooBig);
+        }
+        let mut node = self.take(ino, Ghost(body));
+        node.reserve(off, len, time, by, Ghost(body));
         self.put(ino, node, Ghost(body));
         assert(self.tree(body) =~= old(self).tree(body).insert(ino, node.model(body)));
         Ok(())
@@ -726,21 +779,21 @@ impl Fs {
         len: usize,
         Ghost(body): Ghost<Seq<u8>>,
         Ghost(allowed): Ghost<spec_fn(int) -> bool>,
-    ) -> (pieces: Result<Vec<Piece>, Error>)
+    ) -> (found: Result<Found, Error>)
         requires
             self.inv(body),
             self.confined(allowed),
             body.len() <= u64::MAX,
             forall|a: int| #[trigger] allowed(a) ==> 0 <= a < body.len(),
         ensures
-            match pieces {
-                Ok(pieces) => {
+            match found {
+                Ok(found) => {
                     &&& model::read(self.tree(body), ino, off as nat, len as nat) == Ok::<Seq<u8>, Error>(
-                        gathered(pieces@, body),
+                        gathered(found.pieces@, body),
                     )
-                    &&& fits(pieces@, body.len())
-                    &&& gathered(pieces@, body).len() <= len
-                    &&& drawn_from(pieces@, allowed)
+                    &&& fits(found.pieces@, body.len())
+                    &&& gathered(found.pieces@, body).len() <= len
+                    &&& drawn_from(found.pieces@, allowed)
                 },
                 Err(e) => model::read(self.tree(body), ino, off as nat, len as nat) == Err::<Seq<u8>, Error>(e),
             },
@@ -842,8 +895,10 @@ impl Fs {
             Edit::Unlink { at, time } => self.unlink(by, at, *time, Ghost(body)),
             Edit::Rename { from, to, time } => self.rename(by, from, to, *time, Ghost(body)),
             Edit::Link { ino, at, time } => self.link(by, *ino, at, *time, Ghost(body)),
-            Edit::Write { ino, off, data, time } => self.write(by, *ino, *off, data.as_slice(), *time, Ghost(body)),
+            Edit::Write { ino, off, data, time } => self.write(by, *ino, *off, data, *time, Ghost(body)),
             Edit::Truncate { ino, len, time } => self.truncate(by, *ino, *len, *time, Ghost(body)),
+            Edit::Punch { ino, off, len, time } => self.punch(by, *ino, *off, *len, *time, Ghost(body)),
+            Edit::Reserve { ino, off, len, time } => self.reserve(by, *ino, *off, *len, *time, Ghost(body)),
             Edit::SetMeta { ino, meta } => self.set_meta(by, *ino, *meta, Ghost(body)),
             Edit::SetXattr { ino, name, value, time } => self.set_xattr(by, *ino, name, value, *time, Ghost(body)),
             Edit::Reap { ino } => self.reap(*ino, Ghost(body)),

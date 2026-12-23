@@ -7,6 +7,12 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/firnfs/firnfs"
 
+# A server that lost a thread would leave callers waiting for good.
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+
 # The crash test replays each workload once per device call.
 [profile.test]
 opt-level = 3

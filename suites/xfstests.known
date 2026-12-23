@@ -1,0 +1,18 @@
+# test       why. docs/limits.md has more on each
+generic/015  # dd is told of the full device at the write, and again at close
+generic/193  # a write to a set-id file is refused, its bits are not cleared
+generic/355  # the same, direct I/O
+generic/683  # the same, fallocate
+generic/684  # the same, punch hole
+generic/685  # the same, zero range
+generic/426  # no file handles that outlive the kernel's cache
+generic/467  # the same
+generic/477  # the same
+generic/756  # the same
+generic/777  # the same
+generic/634  # times end in 2262
+generic/250  # a direct write is answered before the device fails, fsync is told
+generic/252  # the same
+generic/441  # after a failed write every change fails until a remount
+generic/484  # the same
+generic/563  # what the server writes is not charged to the caller's cgroup

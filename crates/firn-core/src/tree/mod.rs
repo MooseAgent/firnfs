@@ -1,10 +1,8 @@
 //! in-memory trees. refines `model`
 
-mod arc;
 mod blocks;
 mod file;
 mod fs;
-
 mod names;
 mod node;
 mod nodes;
@@ -12,6 +10,7 @@ mod plan;
 mod volumes;
 mod xattrs;
 
+pub use blocks::Block;
 pub use file::*;
 pub use fs::*;
 pub use names::*;

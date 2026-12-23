@@ -3,6 +3,8 @@
 // each test binary uses its part
 #![allow(dead_code)]
 
+pub mod device;
+
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -30,6 +32,7 @@ const MOUNT_OPTIONS: Option<&str> = option_env!("FIRNFS_MOUNT_OPTIONS");
 /// image, mountpoint, reference tree. cleaned on drop
 pub struct Bench {
     pub root: PathBuf,
+    pub image: PathBuf,
     pub server: Option<Child>,
     pub options: &'static [&'static str],
 }
@@ -54,6 +57,7 @@ impl Bench {
             .status();
         assert!(mkfs.unwrap().success());
         Some(Bench {
+            image: root.join("img"),
             root,
             server: None,
             options: &[],
@@ -109,7 +113,7 @@ impl Bench {
         let mut server = Command::new(env!("CARGO_BIN_EXE_firnfs"));
         server
             .arg("mount")
-            .arg(self.root.join("img"))
+            .arg(&self.image)
             .arg(self.top())
             .args(MOUNT_OPTIONS.unwrap_or_default().split_whitespace())
             .args(self.options)
@@ -146,10 +150,11 @@ impl Bench {
             server.kill().unwrap();
             server.wait().unwrap();
         }
+        // not mounted: nothing to say about it
         let _ = Command::new("fusermount3")
             .arg("-u")
             .arg(self.top())
-            .status();
+            .output();
     }
 }
 

@@ -1,0 +1,40 @@
+name: long
+
+# hours of the suites that take a time: once a week, and when asked
+on:
+  schedule:
+    - cron: "17 3 * * 6"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: how long each runs
+        default: "18000"
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [soak, age]
+        machine: [ubuntu-24.04, ubuntu-24.04-arm]
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release -p firnfs
+      - name: Install what the suites need
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            automake libacl1-dev libaio-dev libtool-bin uuid-dev xfslibs-dev
+      - name: Run it
+        env:
+          SECONDS_EACH: ${{ inputs.seconds || '18000' }}
+        run: |
+          sudo modprobe fuse
+          flag=/sys/module/fuse/parameters/enable_uring
+          if [ -e "$flag" ]; then echo Y | sudo tee "$flag"; fi
+          sudo "suites/${{ matrix.suite }}.sh" target/release/firnfs "$SECONDS_EACH"

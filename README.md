@@ -189,7 +189,7 @@ $ cargo test --workspace
 $ sudo suites/pjdfstest.sh target/release/firnfs
 ```
 
-`suites/` holds what runs other people's tests and programs on a mount: pjdfstest, xfstests, PostgreSQL with the server killed under it, and a soak that runs for as long as asked. CI runs all four.
+`suites/` holds what runs other people's tests and programs on a mount: pjdfstest, xfstests, PostgreSQL with the server killed under it, a soak that compares every byte after each kill, and a run that ages one server and looks for anything it does not give back. CI runs all five on every push, and the last two for five hours every week.
 
 Checking the proofs needs Verus `0.2026.12.06.d8ac11a`, with `verus` and `cargo-verus` on `PATH`. A plain `cargo build` ignores the proofs, so Verus is not needed to build or run firnfs.
 

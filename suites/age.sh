@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Age a server. What it has been through counts in requests, forks and
+# checkpoints, not in days, so all of them come as fast as they can: small
+# requests of many kinds, sandboxes forked and dropped, streams. The server is
+# never restarted. After a round all that was made in it is removed, and what
+# the server holds has to be back where it was.
+#
+#   sudo suites/age.sh <firnfs binary> [seconds] [seed]
+. "$(dirname "$0")/rig.sh"
+
+ltp=$(fstests)/ltp
+end=$((SECONDS + ${2:-900})) seed=${3:-$RANDOM}
+rig "$1" 8G device
+echo "seed $seed"
+
+# what every sandbox starts from: 2,000 files in 40 directories
+for dir in $(seq 40); do
+    mkdir "$vol/$dir"
+    for file in $(seq 50); do
+        head -c $((RANDOM % 12000)) /dev/urandom >"$vol/$dir/$file"
+    done
+done
+sync -f "$vol"
+"$firnfs" seal "$top" 1
+work_in=$top/$("$firnfs" fork "$top" 1)
+
+sandboxes() {
+    local until=$((SECONDS + 30)) box n=0
+    while [ "$SECONDS" -lt "$until" ]; do
+        box=$("$firnfs" fork "$top" 1)
+        cp -r "$top/$box/$((RANDOM % 40 + 1))" "$top/$box/new"
+        rm -r "${top:?}/$box/$((RANDOM % 40 + 1))"
+        echo changed >>"$top/$box/new/1"
+        "$firnfs" drop "$top" "$box"
+        n=$((n + 1))
+    done
+    echo "$n" >"$work/boxes.log"
+}
+
+streams() {
+    local until=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$until" ]; do
+        dd if=/dev/zero of="$work_in/stream" bs=1M count=$((RANDOM % 200)) conv=notrunc status=none
+        sleep 4
+    done
+}
+
+round() {
+    mkdir "$work_in/stress"
+    "$ltp/fsstress" -d "$work_in/stress" -n 100000 -p 4 -s "$seed" -f setxattr=5 -f fsync=1 \
+        >"$work/stress.log" 2>&1 &
+    local stress=$!
+    sandboxes &
+    local boxes=$!
+    streams
+    wait "$boxes"
+    kill "$stress" 2>/dev/null || true
+    wait "$stress" || true
+    find "$work_in" -mindepth 1 -maxdepth 1 \( -name stress -o -name stream \) -exec rm -r {} +
+    sync -f "$work_in"
+}
+
+# free blocks, descriptors, threads, MiB of memory
+holds() {
+    echo "$(stat -f -c %f "$work_in") $(ls "/proc/$server/fd" | wc -l) $(ls "/proc/$server/task" | wc -l)" \
+        "$(awk '/VmRSS/ { print int($2 / 1024) }' "/proc/$server/status")"
+}
+
+requests() {
+    "$firnfs" stats "$top" | awk '$1 != "request" && $1 != "checkpoint" { n += $2 } END { print n + 0 }'
+}
+
+round
+read -r blocks files threads memory <<<"$(holds)"
+rounds=1 boxes=$(cat "$work/boxes.log")
+while [ "$SECONDS" -lt "$end" ]; do
+    seed=$((seed + 1))
+    round
+    rounds=$((rounds + 1)) boxes=$((boxes + $(cat "$work/boxes.log")))
+    # the kernel lets go of removed files a moment later
+    for _ in $(seq 50); do
+        read -r blocks_now files_now threads_now memory_now <<<"$(holds)"
+        [ "$blocks_now" = "$blocks" ] && break
+        sleep 0.2
+    done
+    echo "$rounds rounds, $(requests) requests, $boxes sandboxes: $blocks_now blocks free," \
+        "$files_now descriptors, $threads_now threads, $memory_now MiB"
+    # twice as much is a leak long before it is a problem
+    if [ "$blocks_now" != "$blocks" ] || [ "$files_now" -gt "$files" ] ||
+        [ "$threads_now" -gt "$threads" ] || [ "$memory_now" -gt $((2 * memory + 64)) ]; then
+        echo "after the first round: $blocks blocks free, $files descriptors, $threads threads, $memory MiB"
+        exit 1
+    fi
+done
+"$firnfs" check "$top"
+unmount
+serve
+"$firnfs" check "$top"

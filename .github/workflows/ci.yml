@@ -24,8 +24,13 @@ jobs:
           echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
       - run: cargo verus verify -p firn-core
 
+  # ARM reorders loads and stores that x86 keeps in order
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, ubuntu-24.04-arm]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -63,6 +68,8 @@ jobs:
           - suite: postgres
             needs: postgresql
           - suite: soak
+            needs: automake libacl1-dev libaio-dev libtool-bin uuid-dev xfslibs-dev
+          - suite: age
             needs: automake libacl1-dev libaio-dev libtool-bin uuid-dev xfslibs-dev
     name: suite (${{ matrix.suite }})
     timeout-minutes: 45

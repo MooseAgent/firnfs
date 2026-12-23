@@ -337,7 +337,9 @@ impl Blocks {
                 _ => true,
             })
             .flat_map(move |(c, new, old)| {
-                (0..CHUNK).map(move |r| (c * CHUNK + r, block(new, r), block(old, r)))
+                let len = |chunk: Option<&Arc<Vec<Block>>>| chunk.map_or(0, |chunk| chunk.len());
+                (0..len(new).max(len(old)))
+                    .map(move |r| (c * CHUNK + r, block(new, r), block(old, r)))
             })
             .filter(|(_, new, old)| !new.same(old))
             .map(|(k, new, _)| (k, new))

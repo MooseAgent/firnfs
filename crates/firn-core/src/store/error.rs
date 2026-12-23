@@ -6,7 +6,10 @@ verus! {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StoreError {
     Fs(Error),
+    /// no free block
     NoSpace,
+    /// no log room this op may use
+    LogFull,
     Io,
     Corrupt,
     /// device size differs from mkfs
@@ -18,3 +21,19 @@ pub enum StoreError {
 }
 
 } // verus!
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            StoreError::Fs(e) => return write!(f, "{e:?}"),
+            StoreError::NoSpace => "no free block",
+            StoreError::LogFull => "the metadata log is full",
+            StoreError::Io => "the device failed a read or a write",
+            StoreError::Corrupt => {
+                "damaged, or not a firnfs image: no head block names a log that matches its digest"
+            }
+            StoreError::Resized => "its size is not what mkfs made it",
+            StoreError::Unsupported => "it uses a feature this firnfs does not know",
+            StoreError::BadPlan => "the checkpoint planner is wrong about this filesystem, a bug",
+        })
+    }
+}

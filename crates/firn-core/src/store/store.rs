@@ -127,6 +127,26 @@ pub struct Store<D: Disk> {
 /// about what one core hashes per device round trip
 pub const HASH_BUDGET: u64 = 128 * 1024;
 
+/// share of a log half that growth leaves free
+pub const GROWTH_KEEPS: u64 = 16;
+
+/// share that removals leave free: in a fork a removal is a record too
+pub const REMOVAL_KEEPS: u64 = 64;
+
+/// a full log still takes what empties it
+fn kept_back(op: &StoredOp, room: u64) -> u64 {
+    match op {
+        Op::Drop { .. } => 0,
+        Op::Seal { .. } => room / REMOVAL_KEEPS,
+        Op::Edit { edit, .. } => match edit {
+            Edit::Unlink { .. } | Edit::Reap { .. } | Edit::Truncate { .. } | Edit::SetMeta { .. } => room / REMOVAL_KEEPS,
+            Edit::SetXattr { value: None, .. } => room / REMOVAL_KEEPS,
+            _ => room / GROWTH_KEEPS,
+        },
+        Op::Fork { .. } => room / GROWTH_KEEPS,
+    }
+}
+
 impl<D: Disk> View for Store<D> {
     type V = Space;
 
@@ -501,8 +521,8 @@ impl<D: Disk> Store<D> {
     {
         let free = self.free();
         match op_len(op) {
-            Some(len) if len as u64 <= free => {},
-            _ => return Err(StoreError::NoSpace),
+            Some(len) if len as u64 <= free && kept_back(op, self.layout.room) <= free - len as u64 => {},
+            _ => return Err(StoreError::LogFull),
         }
         let ghost body = self.disk.model().body;
         let ghost ops = self.all();
@@ -567,8 +587,8 @@ impl<D: Disk> Store<D> {
             },
     {
         let free = self.free();
-        if free < WRITE_LEN as u64 {
-            return Err(StoreError::NoSpace);
+        if free < WRITE_LEN as u64 || free - (WRITE_LEN as u64) < self.layout.room / GROWTH_KEEPS {
+            return Err(StoreError::LogFull);
         }
         let ghost idle = self.disk.model();
         let ghost ops = self.all();
@@ -769,6 +789,18 @@ impl<D: Disk> Store<D> {
     /// of them, what the last checkpoint wrote
     pub fn compacted(&self) -> u64 {
         self.head.base
+    }
+
+    /// log bytes free, counting what is not committed yet as used
+    pub fn log_free(&self) -> u64
+        requires
+            self.inv(),
+    {
+        if self.failed {
+            0
+        } else {
+            self.free()
+        }
     }
 
     /// bytes one log half holds

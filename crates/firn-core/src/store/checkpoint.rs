@@ -46,7 +46,7 @@ impl<D: Disk> Store<D> {
                     &&& all_encodable(ops@)
                     &&& log@.len() <= self.layout.room
                 },
-                Err(e) => e == StoreError::NoSpace || e == StoreError::BadPlan,
+                Err(e) => e == StoreError::LogFull || e == StoreError::BadPlan,
             },
     {
         let ghost body = self.disk.model().body;
@@ -84,7 +84,7 @@ impl<D: Disk> Store<D> {
                 let op = &steps[n];
                 match op_len(op) {
                     Some(len) if len as u64 <= self.layout.room - log.len() as u64 => {},
-                    _ => return Err(StoreError::NoSpace),
+                    _ => return Err(StoreError::LogFull),
                 }
                 if image.absorb(op, Ghost(ops), Ghost(body)).is_err() {
                     return Err(StoreError::BadPlan);
@@ -127,7 +127,7 @@ impl<D: Disk> Store<D> {
                     &&& final(self).flushing() == Seq::<SpecOp>::empty()
                     &&& final(self).pending() == Seq::<SpecOp>::empty()
                 },
-                Err(StoreError::NoSpace) | Err(StoreError::BadPlan) => {
+                Err(StoreError::LogFull) | Err(StoreError::BadPlan) => {
                     &&& !final(self).failed()
                     &&& final(self)@ == old(self)@
                     &&& final(self).durable() == old(self).durable() + old(self).flushing()
@@ -163,7 +163,7 @@ impl<D: Disk> Store<D> {
                     &&& final(self).flushing() == Seq::<SpecOp>::empty()
                     &&& final(self).pending() == Seq::<SpecOp>::empty()
                 },
-                Err(StoreError::NoSpace) | Err(StoreError::BadPlan) => {
+                Err(StoreError::LogFull) | Err(StoreError::BadPlan) => {
                     &&& !final(self).failed()
                     &&& final(self)@ == old(self)@
                     &&& final(self).durable() == old(self).durable()

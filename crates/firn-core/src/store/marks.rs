@@ -190,6 +190,9 @@ impl Marks {
                     run.addr <= a < run.addr + run.len ==> !old(self).marked(a) && final(self).marked(a)
             },
     {
+        if self.free == 0 {
+            return None;
+        }
         let n = self.bits.len();
         let found = match self.search(self.cursor, n) {
             Some(k) => Some(k),

@@ -47,6 +47,9 @@ pub struct Mount {
     taking: AtomicUsize,
 }
 
+/// kernel's limit on a symlink's target
+const LINK_MAX: usize = 4096;
+
 /// kernel's limit
 const XATTR_LIST_MAX: usize = 1 << 16;
 
@@ -848,8 +851,9 @@ impl Serve for Mount {
             Op::Setattr(set) => out.put(&self.setattr(header, &set)?),
             Op::Readlink => {
                 let (vol, ino) = within(self.key(id)?)?;
-                let target = self.engine.read(vol, ino, 0, usize::MAX);
-                out.bytes(&target.map_err(errno)?)
+                let target = self.engine.read(vol, ino, 0, out.room(LINK_MAX)?);
+                out.filled(target.map_err(errno)?);
+                Ok(())
             }
             Op::Symlink { name, target } => {
                 out.put(&self.create(header, name, false, (libc::S_IFLNK | 0o777, 0), target)?)
@@ -895,8 +899,10 @@ impl Serve for Mount {
             Op::Release => Ok(()),
             Op::Read(args) => {
                 let (vol, ino) = within(self.key(id)?)?;
-                let data = self.engine.read(vol, ino, args.offset, args.size as usize);
-                out.bytes(&data.map_err(errno)?)
+                let into = out.room(args.size as usize)?;
+                let len = self.engine.read(vol, ino, args.offset, into);
+                out.filled(len.map_err(errno)?);
+                Ok(())
             }
             Op::Write { args, data } => {
                 let (vol, ino) = match self.key(id)? {

@@ -121,8 +121,9 @@ impl Disk for SimDisk {
     }
 
     #[verifier::external_body]
-    fn read(&self, off: u64, len: usize) -> Result<Vec<u8>, IoError> {
-        Ok(self.0.borrow().body[off as usize..off as usize + len].to_vec())
+    fn read(&self, off: u64, len: usize, out: &mut [u8], at: usize) -> Result<(), IoError> {
+        out[at..at + len].copy_from_slice(&self.0.borrow().body[off as usize..off as usize + len]);
+        Ok(())
     }
 
     #[verifier::external_body]

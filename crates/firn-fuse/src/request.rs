@@ -274,6 +274,16 @@ impl<'a> Out<'a> {
         Ok(())
     }
 
+    /// room for `len` more. `filled` says how much of it was used
+    pub fn room(&mut self, len: usize) -> Result<&mut [u8], Errno> {
+        let end = self.len.checked_add(len).ok_or(libc::ERANGE)?;
+        self.buf.get_mut(self.len..end).ok_or(libc::ERANGE)
+    }
+
+    pub fn filled(&mut self, len: usize) {
+        self.len = (self.len + len).min(self.buf.len());
+    }
+
     pub fn put<T: Pod>(&mut self, value: &T) -> Result<(), Errno> {
         // SAFETY: `Pod` has no padding
         self.bytes(unsafe {

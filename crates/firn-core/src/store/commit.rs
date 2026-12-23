@@ -31,6 +31,28 @@ use vstd::set_lib::{range_set_properties, set_int_range};
 
 verus! {
 
+/// `tail` written at the log's end extends it
+proof fn log_grows(d: DiskView, half: u64, len: u64, tail: Seq<u8>)
+    requires
+        half <= 1,
+        ({
+            let layout = Layout::of(d.body.len());
+            &&& layout.log_at(half) + len + tail.len() <= d.body.len()
+            &&& 0 <= layout.log_at(half)
+        }),
+        len + tail.len() <= u64::MAX,
+    ensures
+        ({
+            let at = Layout::of(d.body.len()).log_at(half) + len;
+            log_in(d.write(at, tail).body, half, (len + tail.len()) as u64) == log_in(d.body, half, len) + tail
+        }),
+{
+    let at = Layout::of(d.body.len()).log_at(half) + len;
+    let w = d.write(at, tail);
+    assert(w.body.len() == d.body.len());
+    assert(log_in(w.body, half, (len + tail.len()) as u64) =~= log_in(d.body, half, len) + tail);
+}
+
 impl<D: Disk> Store<D> {
     /// head never names unflushed data unless its digest vouches
     pub fn seal_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (ticket: Result<
@@ -227,11 +249,7 @@ impl<D: Disk> Store<D> {
             assert(self.queue() =~= mid + fresh);
             reads_append(mid, fresh, idle.body);
             reads_append(mid, fresh, written.body);
-            assert(log_in(written.body, self.head.half, (self.head.len + tail@.len()) as u64) =~= log_in(
-                idle.body,
-                self.head.half,
-                self.head.len,
-            ) + tail@);
+            log_grows(idle, self.head.half, self.head.len, tail@);
             assert(enc_log(none) =~= Seq::<u8>::empty());
         }
         if self.disk.write(at, tail.as_slice(), Ghost(allowed)).is_err() {

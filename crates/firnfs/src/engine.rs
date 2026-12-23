@@ -169,16 +169,17 @@ impl Engine {
         self.shared
     }
 
-    /// device read outside `state`: writers do not wait for it
-    pub fn read(&self, vol: Vol, ino: Ino, off: u64, len: usize) -> Result<Vec<u8>, StoreError> {
+    /// into `out`, as much as it holds. device read outside `state`:
+    /// writers do not wait for it
+    pub fn read(&self, vol: Vol, ino: Ino, off: u64, out: &mut [u8]) -> Result<usize, StoreError> {
         let state = self.view();
-        let pieces = state.store.locate(vol, ino, off, len)?;
+        let pieces = state.store.locate(vol, ino, off, out.len())?;
         // no checkpoint waits here: it would hold `state`
         let epoch = self.epoch.read();
         drop(state);
-        let data = self.reader.fetch(&pieces).map_err(|_| StoreError::Io);
+        let len = (self.reader.fetch(&pieces, out)).map_err(|_| StoreError::Io);
         drop(epoch);
-        data
+        len
     }
 
     /// shared file: (owner, ino), one kernel inode for all forks

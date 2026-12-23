@@ -1,5 +1,7 @@
 //! where a read's bytes are, apart from reading them
 
+#[cfg(verus_keep_ghost)]
+use super::put_in;
 use super::{Disk, IoError};
 #[cfg(verus_keep_ghost)]
 use crate::model::zeros;
@@ -103,49 +105,111 @@ proof fn gathered_grows(pieces: Seq<Piece>, body: Seq<u8>, i: int)
     }
 }
 
-/// one device read per piece
-pub fn fetch<D: Disk>(disk: &D, pieces: &[Piece]) -> (data: Result<Vec<u8>, IoError>)
+/// `len` bytes of `out` from `at` become zeros
+#[verifier::external_body]
+fn blank(out: &mut [u8], at: usize, len: usize)
+    requires
+        at + len <= old(out)@.len(),
+    ensures
+        final(out)@.len() == old(out)@.len(),
+        final(out)@ == put_in(old(out)@, at as int, zeros(len as nat)),
+{
+    out[at..at + len].fill(0);
+}
+
+/// bytes the pieces hold together
+pub fn span(pieces: &[Piece], Ghost(body): Ghost<Seq<u8>>) -> (len: usize)
+    requires
+        fits(pieces@, body.len()),
+        gathered(pieces@, body).len() <= usize::MAX,
+    ensures
+        len == gathered(pieces@, body).len(),
+{
+    let mut len: usize = 0;
+    let mut i = 0;
+    assert(pieces@.subrange(0, 0) =~= Seq::<Piece>::empty());
+    while i < pieces.len()
+        invariant
+            i <= pieces@.len(),
+            fits(pieces@, body.len()),
+            gathered(pieces@, body).len() <= usize::MAX,
+            len == gathered(pieces@.subrange(0, i as int), body).len(),
+        decreases pieces@.len() - i,
+    {
+        proof {
+            let (done, more) = (pieces@.subrange(0, i as int), pieces@.subrange(0, i + 1));
+            assert(more =~= done.push(pieces@[i as int]));
+            gathered_push(done, pieces@[i as int], body);
+            gathered_grows(pieces@, body, i + 1);
+            assert(pieces@[i as int].within(body.len()));
+        }
+        len += pieces[i].len as usize;
+        i += 1;
+    }
+    assert(pieces@.subrange(0, i as int) =~= pieces@);
+    len
+}
+
+/// into the start of `out`, one device read per piece. how many bytes
+pub fn fetch<D: Disk>(disk: &D, pieces: &[Piece], out: &mut [u8]) -> (len: Result<usize, IoError>)
     requires
         fits(pieces@, disk.model().body.len()),
-        gathered(pieces@, disk.model().body).len() <= usize::MAX,
+        gathered(pieces@, disk.model().body).len() <= old(out)@.len() <= usize::MAX,
     ensures
-        data matches Ok(data) ==> data@ == gathered(pieces@, disk.model().body),
+        final(out)@.len() == old(out)@.len(),
+        len matches Ok(len) ==> {
+            let data = gathered(pieces@, disk.model().body);
+            len == data.len() && final(out)@.take(len as int) == data
+        },
 {
     let ghost body = disk.model().body;
-    let mut out: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
     let mut i = 0;
+    assert(out@.take(0) =~= gathered(pieces@.subrange(0, 0), body));
     while i < pieces.len()
         invariant
             i <= pieces@.len(),
             body == disk.model().body,
             fits(pieces@, body.len()),
-            gathered(pieces@, body).len() <= usize::MAX,
-            out@ == gathered(pieces@.subrange(0, i as int), body),
+            gathered(pieces@, body).len() <= out@.len() <= usize::MAX,
+            out@.len() == old(out)@.len(),
+            at <= out@.len(),
+            out@.take(at as int) == gathered(pieces@.subrange(0, i as int), body),
         decreases pieces@.len() - i,
     {
         let piece = pieces[i];
+        let ghost before = out@;
         proof {
             let (done, more) = (pieces@.subrange(0, i as int), pieces@.subrange(0, i + 1));
             assert(more =~= done.push(piece));
             gathered_push(done, piece, body);
             gathered_grows(pieces@, body, i + 1);
             assert(pieces@[i as int].within(body.len()));
+            assert(piece.of(body).len() == piece.len);
         }
-        let ghost before = out@;
+        let len = piece.len as usize;
         match piece.at {
-            Some(at) => {
-                let mut got = disk.read(at, piece.len as usize)?;
-                out.append(&mut got);
-            },
-            None => {
-                out.resize(out.len() + piece.len as usize, 0);
-                assert(out@ =~= before + zeros(piece.len as nat));
-            },
+            Some(from) => disk.read(from, len, out, at)?,
+            None => blank(out, at, len),
         }
+        assert(out@.take(at + len) =~= before.take(at as int) + piece.of(body));
+        at += len;
         i += 1;
     }
     assert(pieces@.subrange(0, i as int) =~= pieces@);
-    Ok(out)
+    Ok(at)
+}
+
+pub fn read_vec<D: Disk>(disk: &D, off: u64, len: usize) -> (data: Result<Vec<u8>, IoError>)
+    requires
+        off + len <= disk.model().body.len(),
+    ensures
+        data matches Ok(data) ==> data@ == disk.model().body.subrange(off as int, off + len),
+{
+    let mut data: Vec<u8> = vec![0; len];
+    disk.read(off, len, data.as_mut_slice(), 0)?;
+    assert(data@ =~= disk.model().body.subrange(off as int, off + len));
+    Ok(data)
 }
 
 } // verus!

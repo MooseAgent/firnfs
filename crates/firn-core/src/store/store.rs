@@ -11,7 +11,7 @@ use super::recovered::*;
 use crate::disk::DiskView;
 #[cfg(verus_keep_ghost)]
 use crate::disk::{drawn_from, fits, gathered, gathered_reads_drawn};
-use crate::disk::{fetch, Crashed, Disk, Extent, IoError, Pending, Piece};
+use crate::disk::{fetch, span, Crashed, Disk, Extent, IoError, Pending, Piece};
 use crate::hash::Hasher;
 #[cfg(verus_keep_ghost)]
 use crate::model::FILE_MAX;
@@ -700,8 +700,13 @@ impl<D: Disk> Store<D> {
             },
     {
         let pieces = self.locate(vol, ino, off, len)?;
-        match fetch(&self.disk, pieces.as_slice()) {
-            Ok(data) => Ok(data),
+        let len = span(pieces.as_slice(), Ghost(self.disk.model().body));
+        let mut data: Vec<u8> = vec![0; len];
+        match fetch(&self.disk, pieces.as_slice(), data.as_mut_slice()) {
+            Ok(_) => {
+                assert(data@.take(len as int) =~= data@);
+                Ok(data)
+            },
             Err(_) => Err(StoreError::Io),
         }
     }

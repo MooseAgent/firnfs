@@ -8,7 +8,7 @@ use super::layout::Layout;
 #[cfg(verus_keep_ghost)]
 use super::recovered::*;
 use super::store::*;
-use crate::disk::{Crashed, Disk};
+use crate::disk::{read_vec, Crashed, Disk};
 #[cfg(verus_keep_ghost)]
 use crate::hash::blake3;
 use crate::hash::Hasher;
@@ -208,7 +208,7 @@ impl<D: Disk> Store<D> {
         } else {
             layout.room
         };
-        let Ok(bytes) = disk.read(at, h.len as usize) else {
+        let Ok(bytes) = read_vec(disk, at, h.len as usize) else {
             return Err(StoreError::Io);
         };
         let mut log = Hasher::new();
@@ -269,7 +269,7 @@ impl<D: Disk> Store<D> {
                         assert(!runs(new[k as int])[r as int].within(body.len()));
                         return Ok(None);
                     }
-                    let Ok(chunk) = disk.read(at.addr, at.len as usize) else {
+                    let Ok(chunk) = read_vec(disk, at.addr, at.len as usize) else {
                         return Err(StoreError::Io);
                     };
                     data.feed(chunk.as_slice());

@@ -136,7 +136,7 @@ A container host runs many forks of a few sealed volumes. Three things should co
 
 A volume's nodes are a 64-way trie behind shared pointers. A fork takes a reference to its parent's root. A change copies the path to one node and the node. The trie is as deep as the volume's largest inode number needs: four levels of 64 pointers up to 16 million, eleven at most.
 
-A file's node holds its block map in chunks of 512 blocks, shared the same way, so a write copies one chunk. File blocks are never copied: a fork's file names the same extents until a write replaces some of them with new blocks.
+A file's node holds its block map, a tree over block numbers shared the same way. Its leaves hold 256 blocks, which is 1 MiB of file, and its branches are 16 wide, so a write copies one leaf and the few branches above it. A hole is not in the tree: a file of 1 TiB that holds one block has a map with one entry. File blocks are never copied: a fork's file names the same extents until a write replaces some of them with new blocks.
 
 Measured: 1,000 forks of a volume with 30,000 files took 75 microseconds each, most of it the commit, and added no measurable memory. A mount with those 1,000 forks present is ready in 0.14 seconds.
 

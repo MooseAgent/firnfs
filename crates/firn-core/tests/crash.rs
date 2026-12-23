@@ -983,7 +983,7 @@ fn a_damaged_block_is_never_read() {
     let place = |store: &Store<SimDisk>, k: usize| {
         let node = store.vols().volume(vol).unwrap().fs.nodes().get(file);
         match &node.unwrap().body {
-            Body::File(file) => file.blocks(k).next().unwrap().addr,
+            Body::File(file) => file.block(k).addr,
             Body::Dir(_) => unreachable!(),
         }
     };

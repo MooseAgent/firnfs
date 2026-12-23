@@ -918,6 +918,41 @@ fn bench_file(bench: &Bench, i: usize) -> PathBuf {
     bench.mnt().join(format!("f{i}"))
 }
 
+/// any user can make one, by accident too
+#[test]
+fn a_long_file_costs_the_server_what_it_holds() {
+    let Some(mut bench) = Bench::new("long") else {
+        return;
+    };
+    bench.mount();
+    let path = bench.mnt().join("f");
+    let file = File::create_new(&path).unwrap();
+    let ends: Vec<u64> = (13..=40).map(|bits| (1 << bits) - 1).collect();
+    for end in &ends {
+        file.write_all_at(b"x", *end).unwrap();
+    }
+    file.sync_all().unwrap();
+    let small = |bench: &Bench| {
+        let pid = bench.server.as_ref().unwrap().id();
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let line = status.lines().find(|line| line.starts_with("VmHWM"));
+        let peak = line.unwrap().split_whitespace().nth(1).unwrap();
+        assert!(peak.parse::<u64>().unwrap() < 64 << 10, "{peak} KiB");
+    };
+    small(&bench);
+    drop(file);
+    bench.unmount();
+    bench.mount();
+    let file = File::open(&path).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 1 << 40);
+    for end in &ends {
+        let mut there = [0; 2];
+        file.read_exact_at(&mut there, end - 1).unwrap();
+        assert_eq!(&there, b"\0x");
+    }
+    small(&bench);
+}
+
 #[test]
 fn fallocate_moves_the_end_of_a_file() {
     let Some(mut bench) = Bench::new("fallocate") else {

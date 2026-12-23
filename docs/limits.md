@@ -102,8 +102,8 @@ The rest are caveats or costs:
 
 - Metadata is held in memory: the trees, one entry per file block, and one bit per device block for the allocator (32 MiB per TiB).
 - A file costs about 590 bytes with its name, measured with 300,000 empty files in 300 directories after a mount, and about 120 more while the kernel holds it. A block of data adds 16 bytes. Forks share what they have not changed.
-- A block map holds one entry per block, 4 MiB for a 1 GiB file, however few runs the file is in on the device.
-- A change to a file in a fork copies 8 KiB of its block map, plus 8 bytes per 2 MiB of the file's length. A change to a directory copies its table of names if a fork shares it.
+- A block map holds one entry per block that the file holds or has reserved, 4 MiB for a 1 GiB file, however few runs the file is in on the device. Holes take no memory. Blocks scattered one by one over a long file cost up to 4 KiB each, because a leaf of the map covers 1 MiB.
+- A change to a file in a fork copies about 4 KiB of its block map, whatever the file's length. A change to a directory copies its table of names if a fork shares it.
 - Extended attributes are held in memory and in the log whole, with the rest of the metadata.
 - A checkpoint needs about as much memory as the metadata again while it runs, because it builds the new log's tree beside the live one to check them equal. What changes in the meantime is held in both forms. With 300,000 files the server had 205 MiB at rest and 706 at the peak, while a program changed every file over and over.
 - A file's data can be in the page cache twice, once under the mount and once under the image. The kernel lets go of what was not used lately, whichever it is.

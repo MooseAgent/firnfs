@@ -10,6 +10,7 @@ use crate::disk::Extent;
 use crate::model::{born, Edit, Ino, Link, Meta, Op, Vol, BLOCK, ROOT, SCRATCH};
 use crate::stored::{Placed, StoredEdit, StoredOp};
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use vstd::prelude::*;
 
 /// times set last by SetMeta
@@ -116,17 +117,20 @@ fn end(edits: &[StoredEdit]) -> u64 {
 
 /// blocks before `first` in place
 fn refill(edits: &mut Vec<StoredEdit>, ino: Ino, file: &File, first: usize, size: u64, time: u64) {
-    let rest = writes(ino, time, (first..).zip(file.blocks(first).copied()));
+    let mut blocks = Vec::new();
+    file.each(first..usize::MAX, |k, block| {
+        blocks.push((k, *block));
+        ControlFlow::Continue(())
+    });
+    let rest = writes(ino, time, blocks.iter().copied());
     let size = size.max(end(&rest));
     edits.extend(rest);
     if file.len() != size {
         let len = file.len();
         edits.push(Edit::Truncate { ino, len, time });
     }
-    let kept = (first..)
-        .zip(file.blocks(first))
-        .filter(|(_, block)| block.is_kept());
-    edits.extend(reserves(ino, file, kept.map(|(k, _)| k), time));
+    let kept = blocks.iter().filter(|(_, block)| block.is_kept());
+    edits.extend(reserves(ino, file, kept.map(|(k, _)| *k), time));
 }
 
 /// one per run of blocks. ends with the file at the latest
@@ -158,13 +162,13 @@ fn repoint(edits: &mut Vec<StoredEdit>, ino: Ino, old: &File, new: &File) {
     let whole = (old.len() / BLOCK) as usize;
     let mut cut = (new.len() < old.len()).then_some((new.len() / BLOCK) as usize);
     let (mut over, mut holes, mut kept) = (Vec::new(), Vec::<(u64, u64)>::new(), Vec::new());
-    for (k, block) in new.changed(old, 0) {
+    new.changed(old, 0..usize::MAX, |k, block| {
         if cut.is_some_and(|cut| k >= cut) {
-            break;
+            return ControlFlow::Break(());
         }
         if k >= whole || block.len > 0 && (block.of as u64) < BLOCK {
             cut = Some(k);
-            continue;
+            return ControlFlow::Break(());
         }
         let (start, end) = (k as u64 * BLOCK, (k as u64 + 1) * BLOCK);
         let hole = start + block.len as u64;
@@ -173,14 +177,15 @@ fn repoint(edits: &mut Vec<StoredEdit>, ino: Ino, old: &File, new: &File) {
         }
         if block.len > 0 {
             let len = block.of;
-            over.push((k, Block { len, ..block }));
+            over.push((k, Block { len, ..*block }));
         }
         match holes.last_mut() {
             _ if hole == end => {}
             Some((_, last)) if *last == hole => *last = end,
             _ => holes.push((hole, end)),
         }
-    }
+        ControlFlow::Continue(())
+    });
     edits.extend(writes(ino, 0, over.into_iter()));
     edits.extend(holes.into_iter().map(|(off, end)| Edit::Punch {
         ino,

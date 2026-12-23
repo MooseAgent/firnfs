@@ -23,7 +23,7 @@ Experimental. firnfs passes its tests, other people's test suites with the excep
 ## Features
 
 - Fork a volume in 75 µs, durably, whatever it holds. 1,000 forks of a 30,000-file volume added no measurable memory.
-- Write into a forked 4 GiB file in 0.3 ms. The write copies 8 KiB of block map and no data.
+- Write into a forked 4 GiB file in 0.3 ms. The write copies about 4 KiB of block map and no data.
 - One page cache for all forks: a file read through one fork is in memory when another opens it.
 - Lookups that do not slow down with depth: a fork 30 layers deep answers as fast as one 1 layer deep.
 - Atomic operations, including a write that spans many blocks. Write-then-rename is safe without `fsync`, and all volumes come back from a crash at the same moment in time.
@@ -145,11 +145,11 @@ Results collected on a 2-core cloud VM running Linux 6.18, with firnfs over io_u
 
 ## What is proved
 
-`firn-core` holds the trees, writes the log, and recovers after a crash. It is about 17,400 lines of Rust in which the code and statements about the code sit side by side. [Verus](https://github.com/verus-lang/verus) checks the statements when it builds the code:
+`firn-core` holds the trees, writes the log, and recovers after a crash. It is about 18,500 lines of Rust in which the code and statements about the code sit side by side. [Verus](https://github.com/verus-lang/verus) checks the statements when it builds the code:
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 588 verified, 0 errors
+verification results:: 629 verified, 0 errors
 ```
 
 Some of what they say:
@@ -162,7 +162,7 @@ Some of what they say:
 - A caller who may not keep a set-uid bit cannot change that file's bytes.
 - A write never touches a block that any file, in any volume, still refers to.
 
-The proofs are stated against a model of about 1,800 lines in `crates/firn-core/src/model`, which is the part to read to judge them. They assume the device behaves as `disk/mod.rs` describes and that nobody can find two inputs with the same BLAKE3 digest. They do not cover the FUSE layer and the server around the engine, about 6,300 lines that are tested and not verified. [docs/proof.md](docs/proof.md) has the full list.
+The proofs are stated against a model of about 1,800 lines in `crates/firn-core/src/model`, which is the part to read to judge them. They assume the device behaves as `disk/mod.rs` describes and that nobody can find two inputs with the same BLAKE3 digest. They do not cover the FUSE layer and the server around the engine, about 6,400 lines that are tested and not verified. [docs/proof.md](docs/proof.md) has the full list.
 
 The tests also crash a simulated device at random points and check what recovery returns, and run thousands of random operations against firnfs and a plain directory side by side.
 

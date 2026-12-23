@@ -34,3 +34,10 @@ pub fn shared<T>(a: &Arc<T>, b: &Arc<T>) -> (same: bool)
 }
 
 } // verus!
+/// their counts are apart in memory. loads of them overlap, the locked
+/// increments would wait for one miss after another
+pub fn copied<T>(kids: &[Option<Arc<T>>]) -> Vec<Option<Arc<T>>> {
+    let counts: usize = kids.iter().flatten().map(Arc::strong_count).sum();
+    std::hint::black_box(counts);
+    kids.to_vec()
+}

@@ -11,11 +11,11 @@ use firn_core::disk::{image_offset, Fault, FileDisk, Reader};
 use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, BLOCK, ROOT};
 use firn_core::store::{heal, Store, StoreError, REMOVAL_KEEPS};
 use firn_core::stored::{StoredEdit, StoredOp};
-use firn_core::tree::{Block, Body, Node, Volume};
+use firn_core::tree::{Block, Body, File, Node, Volume};
 use firn_fuse::Kernel;
 use std::collections::BTreeSet;
 use std::io;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{
@@ -387,27 +387,26 @@ impl State {
     /// ones and kept ones. a parent's stay
     fn letting_go(&self, vol: Vol, ino: Ino, blocks: Range<u64>) -> (u64, u64) {
         let file = |vol| match self.node(vol, ino).map(|node| &node.body) {
-            Some(Body::File(file)) if file.len() > blocks.start * BLOCK => Some(file),
+            Some(Body::File(file)) => Some(file),
             _ => None,
         };
         let Some(own) = file(vol) else {
             return (0, 0);
         };
-        let first = blocks.start as usize;
-        let own = (own.blocks(first)).take((blocks.end - blocks.start) as usize);
-        let below = self.volume(vol).and_then(|volume| file(volume.parent));
-        let below = below.into_iter().flat_map(|below| below.blocks(first));
+        let empty = File::new();
+        let below = (self.volume(vol)).and_then(|volume| file(volume.parent));
+        let below = below.unwrap_or(&empty);
+        let blocks = blocks.start as usize..blocks.end as usize;
         let mut gone = (0, 0);
-        for (own, below) in own.zip(below.map(Some).chain(std::iter::repeat(None))) {
-            if own.is_hole() || below.is_some_and(|below| own.same(below)) {
-                continue;
-            }
-            match own.is_kept() {
-                true => gone.1 += 1,
+        own.changed(below, blocks, |k, own| {
+            if own.is_kept() {
+                gone.1 += 1;
+            } else if !own.is_hole() {
                 // cut in the fork, or not
-                false => gone.0 += below.is_none_or(|below| below.addr != own.addr) as u64,
+                gone.0 += (below.block(k).addr != own.addr) as u64;
             }
-        }
+            ControlFlow::Continue(())
+        });
         gone
     }
 
@@ -419,18 +418,17 @@ impl State {
     /// blocks of the volume's own: written and kept
     fn own_blocks(&self, vol: Vol) -> (u64, u64) {
         let (mut written, mut kept) = (0, 0);
-        let mut count = |block: &Block| {
+        let mut count = |_, block: &Block| {
             written += (block.len > 0) as u64;
             kept += block.is_kept() as u64;
+            ControlFlow::Continue(())
         };
         for (_, was, now) in self.changes(vol) {
             match (was.map(|was| &was.body), now.map(|now| &now.body)) {
                 (Some(Body::File(was)), Some(Body::File(file))) => {
-                    (file.changed(was, 0)).for_each(|(_, block)| count(&block))
+                    file.changed(was, 0..usize::MAX, &mut count)
                 }
-                (_, Some(Body::File(file))) if file.held() > 0 => {
-                    file.blocks(0).for_each(&mut count)
-                }
+                (_, Some(Body::File(file))) => file.each(0..usize::MAX, &mut count),
                 _ => {}
             }
         }
@@ -560,9 +558,11 @@ impl State {
         };
         let blocks = from / BLOCK..to.div_ceil(BLOCK);
         let taken = blocks.end - blocks.start;
-        let held = (file.blocks(blocks.start as usize).take(taken as usize))
-            .filter(|block| !block.is_hole())
-            .count() as u64;
+        let mut held = 0;
+        file.each(blocks.start as usize..blocks.end as usize, |_, _| {
+            held += 1;
+            ControlFlow::Continue(())
+        });
         if taken > held && self.spare_blocks() < taken - held + self.kept_blocks() {
             return Err(StoreError::NoSpace);
         }

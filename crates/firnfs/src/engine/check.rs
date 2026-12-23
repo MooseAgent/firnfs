@@ -5,6 +5,7 @@ use firn_core::disk::{image_offset, Fault, Found, Piece};
 use firn_core::model::{Ino, Vol, BLOCK, ROOT};
 use firn_core::tree::{Block, Body, File};
 use std::fmt::Write;
+use std::ops::ControlFlow;
 use std::ptr;
 
 /// how far a check is
@@ -139,23 +140,23 @@ impl State {
                         Some(Body::File(was)) => was,
                         _ => &empty,
                     };
-                    let own = file
-                        .changed(was, at.block as usize)
-                        .map(|(k, block)| {
-                            (
-                                Place {
-                                    block: k as u64,
-                                    ..at
-                                },
-                                block,
-                            )
-                        })
-                        .filter(|(place, block)| place.block >= at.block && block.len > 0);
-                    for (place, block) in own {
+                    let mut next = None;
+                    file.changed(was, at.block as usize..usize::MAX, |k, block| {
+                        let block_at = Place {
+                            block: k as u64,
+                            ..at
+                        };
                         if wanted.len() == BLOCKS {
-                            return (Some(place), wanted);
+                            next = Some(block_at);
+                            return ControlFlow::Break(());
                         }
-                        wanted.push((place, block));
+                        if block.len > 0 {
+                            wanted.push((block_at, *block));
+                        }
+                        ControlFlow::Continue(())
+                    });
+                    if next.is_some() {
+                        return (next, wanted);
                     }
                 }
                 (at.ino, at.block) = (ino + 1, 0);

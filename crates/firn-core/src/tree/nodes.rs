@@ -1,19 +1,17 @@
 //! inode map, O(1) copy, deep as its largest inode needs
 
 use super::node::Node;
+#[cfg(verus_keep_ghost)]
+use super::radix::{key_splits, slot_in_range, tier_above, tiered};
+use super::radix::{split, FAN};
 use crate::arc::{edit, own, shared};
 use crate::model::Ino;
 use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
-use vstd::arithmetic::div_mod::{
-    lemma_div_by_multiple_is_strongly_ordered, lemma_div_multiples_vanish,
-    lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse,
-};
+use vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse;
 use vstd::prelude::*;
 
 verus! {
-
-const FAN: usize = 64;
 
 /// tallest root's slot: eleven levels cover u64
 #[cfg(verus_keep_ghost)]
@@ -47,13 +45,6 @@ spec fn find(l: Level, span: nat, key: nat) -> Option<Node>
     }
 }
 
-/// power of 64
-spec fn tiered(span: nat) -> bool
-    decreases span,
-{
-    span == 1 || (span > 1 && span % 64 == 0 && tiered(span / 64))
-}
-
 spec fn wf(l: Level, span: nat) -> bool
     decreases span,
 {
@@ -64,44 +55,6 @@ spec fn wf(l: Level, span: nat) -> bool
         &&& l.kids@.len() == FAN
         &&& forall|i: int| 0 <= i < FAN ==> (#[trigger] l.kids@[i] matches Some(k) ==> wf(*k, span / 64))
     }
-}
-
-proof fn slot_in_range(span: nat, key: nat)
-    requires
-        span > 0,
-        key < 64 * span,
-    ensures
-        key / span < 64,
-{
-    lemma_div_by_multiple_is_strongly_ordered(key as int, 64 * span as int, 64, span as int);
-    lemma_div_multiples_vanish(64, span as int);
-}
-
-proof fn key_splits(span: nat, a: nat, b: nat)
-    requires
-        span > 0,
-    ensures
-        (a == b) == (a / span == b / span && a % span == b % span),
-{
-    lemma_fundamental_div_mod(a as int, span as int);
-    lemma_fundamental_div_mod(b as int, span as int);
-}
-
-/// no power of 64 lies strictly between
-proof fn tier_above(span: nat, top: nat)
-    requires
-        tiered(span),
-        tiered(top),
-        span < top,
-    ensures
-        64 * span <= top,
-        tiered(64 * span),
-    decreases span,
-{
-    if span > 1 {
-        tier_above(span / 64, top / 64);
-    }
-    assert((64 * span) / 64 == span);
 }
 
 /// keys past a level's reach
@@ -203,8 +156,9 @@ fn seek(l: &Level, span: u64, key: u64) -> (found: Option<&Node>)
         proof {
             slot_in_range(span as nat, key as nat);
         }
-        match &l.kids[(key / span) as usize] {
-            Some(k) => seek(k.as_ref(), span / 64, key % span),
+        let (at, rest) = split(key, span);
+        match &l.kids[at as usize] {
+            Some(k) => seek(k.as_ref(), span / 64, rest),
             None => None,
         }
     }
@@ -239,7 +193,8 @@ fn set(l: &mut Level, span: u64, key: u64, val: Option<Arc<Node>>) -> (was: Opti
         proof {
             slot_in_range(span as nat, key as nat);
         }
-        let at = (key / span) as usize;
+        let (at, rest) = split(key, span);
+        let at = at as usize;
         let ghost before = *l;
         let mut slot = None;
         core::mem::swap(&mut slot, &mut l.kids[at]);
@@ -249,7 +204,7 @@ fn set(l: &mut Level, span: u64, key: u64, val: Option<Arc<Node>>) -> (was: Opti
         };
         let ghost below = kid;
         let clearing = val.is_none();
-        let was = set(edit(&mut kid), span / 64, key % span, val);
+        let was = set(edit(&mut kid), span / 64, rest, val);
         let ghost after = kid;
         // emptied level goes: equal maps, equal shapes
         l.kids[at] = if clearing && hollow(kid.as_ref(), span / 64) {

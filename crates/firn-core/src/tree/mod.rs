@@ -7,6 +7,7 @@ mod names;
 mod node;
 mod nodes;
 mod plan;
+mod radix;
 mod volumes;
 mod xattrs;
 

@@ -102,7 +102,7 @@ A 4 GiB file in a sealed volume, 200 forks, and one 4 KiB write at a random plac
 | Server memory after the 200 writes | 28 MiB |
 | Mount afterwards | 0.11 s |
 
-A write copies one chunk of the block map, a checkpoint restates the blocks that changed, and its check passes over the chunks a fork's file shares with its parent's.
+A write copies one leaf of the block map, a checkpoint restates the blocks that changed, and its check passes over the parts of the map a fork's file shares with its parent's.
 
 ## Against overlayfs
 

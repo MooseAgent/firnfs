@@ -4,7 +4,7 @@
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 588 verified, 0 errors
+verification results:: 629 verified, 0 errors
 ```
 
 The crate contains no `assume` and no `admit`. What it does take on trust is listed under [Assumptions](#assumptions).
@@ -66,7 +66,7 @@ Together: the bytes under a set-id bit change only at the hands of a caller the 
 ### Data structures
 
 - The nodes of a tree are a persistent 64-way trie that grows a level when an inode number needs it, proved against a plain map (`tree/nodes.rs`). A fork shares the whole trie and a change copies one path, so a fork copies no node.
-- A file's block map is a vector in chunks behind shared pointers, proved against a plain sequence (`tree/blocks.rs`). A copy shares every chunk and a change copies one.
+- A file's block map is a tree of shared pointers without its holes, proved against a plain sequence (`tree/blocks.rs`). A copy shares the root and a change copies one path. The two walks that the checkpoint planner and the accounting use are tested against an ordered map, not proved.
 - The directory map is a hash table proved against a plain map (`tree/names.rs`), for any hash that is a function of the name.
 - The check a checkpoint runs, that the new log rebuilds the current state, compares a fork with its parent and skips what the two share (`levels_alike_since`). The skipping is proved sound, so the check takes time in what volumes changed.
 

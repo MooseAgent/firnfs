@@ -1,5 +1,5 @@
 diff --git a/common/rc b/common/rc
-index 750a8d8..1285431 100644
+index 750a8d8..4093fda 100644
 --- a/common/rc
 +++ b/common/rc
 @@ -310,6 +310,15 @@ _has_dmesg_since_option()
@@ -55,7 +55,7 @@ index 750a8d8..1285431 100644
      _df_device $1 | $AWK_PROG '{ print $2 }' | \
          sed -e 's/nfs4/nfs/' -e 's/fuse.glusterfs/glusterfs/' \
 -            -e 's/fuse.ceph-fuse/ceph-fuse/'
-+            -e 's/fuse.ceph-fuse/ceph-fuse/' -e 's/fuse.firnfs/fuse/'
++            -e 's/fuse.ceph-fuse/ceph-fuse/' -e 's/fuse\(blk\)\?.firnfs/fuse/'
  }
  
  # return the FS mount options of a mounted device

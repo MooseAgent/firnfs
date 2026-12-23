@@ -4,7 +4,7 @@ pub mod check;
 mod compact;
 mod upkeep;
 
-use crate::handles::{Handles, Key};
+use crate::handles::{Handles, Key, Room};
 use crate::log::say;
 use crate::Failure;
 use firn_core::disk::{image_offset, Fault, FileDisk, Reader};
@@ -406,6 +406,15 @@ impl State {
     /// many blocks as this
     pub fn kept_blocks(&self) -> u64 {
         (self.store.data_blocks() / 256).min(1 << 16)
+    }
+
+    pub fn room(&self) -> Room {
+        (self.spare_blocks(), self.store.log_free())
+    }
+
+    /// nothing left for a file that owns no block yet
+    pub fn full(&self) -> bool {
+        self.spare_blocks() <= self.kept_blocks()
     }
 
     fn mutate(&mut self, op: StoredOp) -> Result<(), StoreError> {

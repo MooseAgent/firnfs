@@ -12,10 +12,10 @@ use firn_core::store::StoreError;
 use firn_core::tree::{Body, Xattrs};
 use firn_fuse::abi::ROOT_ID;
 use firn_fuse::abi::{
-    Attr, AttrOut, EntryOut, FallocateIn, GetxattrIn, InHeader, IoctlOut, OpenOut, ReadIn,
-    SetattrIn, StatfsOut, WriteOut, FATTR_ATIME, FATTR_ATIME_NOW, FATTR_CTIME, FATTR_FH, FATTR_GID,
-    FATTR_KILL_SUIDGID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID,
-    FOPEN_KEEP_CACHE, WRITE_CACHE, WRITE_KILL_SUIDGID,
+    Attr, AttrOut, EntryOut, FallocateIn, GetattrIn, GetxattrIn, InHeader, IoctlOut, OpenOut,
+    ReadIn, SetattrIn, StatfsOut, WriteOut, FATTR_ATIME, FATTR_ATIME_NOW, FATTR_CTIME, FATTR_FH,
+    FATTR_GID, FATTR_KILL_SUIDGID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID,
+    FOPEN_KEEP_CACHE, GETATTR_FH, WRITE_CACHE, WRITE_KILL_SUIDGID,
 };
 use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
 use std::collections::HashMap;
@@ -27,6 +27,9 @@ use std::time::Duration;
 
 /// sole writer inside a volume: any TTL is safe
 const TTL: u64 = 3600;
+
+/// `fh` of a descriptor that can write
+const WRITER: u64 = 1;
 
 /// what the kernel caches and must ask for again
 enum Stale {
@@ -97,6 +100,16 @@ fn stamps_only(set: &SetattrIn) -> bool {
     set.valid & !FATTR_FH == FATTR_MTIME | FATTR_CTIME
 }
 
+/// an empty file, and no block to give it
+fn starved(state: &State, key: Key) -> bool {
+    let Key::Node { vol, ino } = key else {
+        return false;
+    };
+    state.full()
+        && (state.node(vol, ino))
+            .is_some_and(|node| matches!(&node.body, Body::File(file) if file.held() == 0))
+}
+
 fn within(key: Key) -> Result<(Vol, Ino), Errno> {
     match key {
         Key::Top | Key::Intake { .. } => Err(libc::EPERM),
@@ -130,9 +143,46 @@ impl Mount {
         }
     }
 
+    /// 0: kernel asks again before each write, see `writable`
+    fn attr_ttl(&self, state: &State, key: Key) -> u64 {
+        match starved(state, key) {
+            true => 0,
+            false => TTL,
+        }
+    }
+
+    /// what a write is about to run into. the kernel takes its pages and
+    /// sends them later, when nobody waits for the answer
+    fn writable(&self, id: u64, key: Key, args: &GetattrIn) -> Result<(), Errno> {
+        if args.getattr_flags & GETATTR_FH == 0 {
+            return Ok(());
+        }
+        let writer = args.fh == WRITER;
+        // without open requests a descriptor has no `fh`
+        let told = writer || !self.engine.shared();
+        let why = |state: &State| {
+            let refused = self.engine.handles().refused(id, state.room());
+            let starved = (writer && starved(state, key)).then_some(libc::ENOSPC);
+            refused.filter(|_| told).or(starved)
+        };
+        if why(&self.engine.view()).is_none() {
+            return Ok(());
+        }
+        let last = self.engine.with_space(|state| match why(state) {
+            Some(libc::ENOSPC) => Err(StoreError::NoSpace),
+            why => Ok(why),
+        });
+        self.engine.handles().told(id);
+        match last {
+            Ok(None) => Ok(()),
+            Ok(Some(why)) => Err(why),
+            Err(e) => Err(errno(e)),
+        }
+    }
+
     fn attr_out(&self, state: &State, key: Key) -> Result<AttrOut, Errno> {
         Ok(AttrOut {
-            attr_valid: TTL,
+            attr_valid: self.attr_ttl(state, key),
             attr: self.attr_of(state, key)?,
             ..Default::default()
         })
@@ -242,7 +292,7 @@ impl Mount {
         Ok(EntryOut {
             nodeid: self.engine.handles().remember(key),
             entry_valid: ttl,
-            attr_valid: TTL,
+            attr_valid: self.attr_ttl(state, key),
             attr,
             ..Default::default()
         })
@@ -874,7 +924,11 @@ impl Serve for Mount {
                     .forget(forgets(items).map(|one| (one.nodeid, one.nlookup)));
                 Ok(())
             }
-            Op::Getattr => out.put(&self.attr_out(&self.engine.view(), self.key(id)?)?),
+            Op::Getattr(args) => {
+                let key = self.key(id)?;
+                self.writable(id, key, &args)?;
+                out.put(&self.attr_out(&self.engine.view(), key)?)
+            }
             Op::Setattr(set) => out.put(&self.setattr(header, &set)?),
             Op::Readlink => {
                 let (vol, ino) = within(self.key(id)?)?;
@@ -914,11 +968,12 @@ impl Serve for Mount {
                 out.put(&OpenOut::default())
             }
             Op::Open(args) => {
-                let reads = args.flags as i32 & libc::O_ACCMODE == libc::O_RDONLY;
-                if !reads || args.flags as i32 & libc::O_TRUNC != 0 {
+                let writes = args.flags as i32 & libc::O_ACCMODE != libc::O_RDONLY;
+                if writes || args.flags as i32 & libc::O_TRUNC != 0 {
                     self.changeable(&self.engine.view(), header, self.key(id)?)?;
                 }
                 out.put(&OpenOut {
+                    fh: if writes { WRITER } else { 0 },
                     open_flags: FOPEN_KEEP_CACHE,
                     ..Default::default()
                 })
@@ -951,7 +1006,15 @@ impl Serve for Mount {
                     };
                     state.write(vol, ino, args.offset, data, time, fsetid)
                 });
-                written.map_err(errno)?;
+                if let Err(e) = written {
+                    let why = errno(e);
+                    if args.io_flags & WRITE_CACHE != 0 {
+                        let room = self.engine.view().room();
+                        self.engine.handles().refuse(id, why, room);
+                        self.forget(Stale::Attr { id });
+                    }
+                    return Err(why);
+                }
                 out.put(&WriteOut {
                     size: data.len() as u32,
                     padding: 0,
@@ -993,7 +1056,9 @@ impl Serve for Mount {
                     (regular(args.mode, args.umask), 0),
                     &[],
                 )?)?;
+                let writes = args.flags as i32 & libc::O_ACCMODE != libc::O_RDONLY;
                 out.put(&OpenOut {
+                    fh: if writes { WRITER } else { 0 },
                     open_flags: FOPEN_KEEP_CACHE,
                     ..Default::default()
                 })

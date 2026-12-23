@@ -113,7 +113,7 @@ impl Serve for Device {
                 ..Default::default()
             }),
             Op::Lookup { .. } => Err(libc::ENOENT),
-            Op::Getattr | Op::Setattr(_) => out.put(&AttrOut {
+            Op::Getattr(_) | Op::Setattr(_) => out.put(&AttrOut {
                 attr_valid: 60,
                 attr: attr(header.nodeid, medium.now.len()),
                 ..Default::default()

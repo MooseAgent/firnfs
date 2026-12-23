@@ -26,6 +26,15 @@ struct Break {
     refused: bool,
 }
 
+struct Refused {
+    why: Errno,
+    /// what there was to give then
+    room: Room,
+}
+
+/// free blocks, free bytes of the log
+pub type Room = (u64, u64);
+
 pub struct Handles {
     ids: HashMap<Key, u64>,
     /// key, lookups held by kernel
@@ -33,6 +42,8 @@ pub struct Handles {
     next: u64,
     /// by caller thread. see `Handles::stale`
     breaks: HashMap<u32, Break>,
+    /// why the kernel's write of pages it had taken failed. see `refuse`
+    refused: HashMap<u64, Refused>,
 }
 
 /// abandoned breaks dropped at this many
@@ -52,6 +63,7 @@ impl Handles {
             held: HashMap::from([(ROOT_ID, (root, 1))]),
             next: ROOT_ID + 1,
             breaks: HashMap::new(),
+            refused: HashMap::new(),
         }
     }
 }
@@ -96,7 +108,26 @@ impl Handles {
         }
         let key = self.held.remove(&id)?.0;
         self.ids.remove(&key);
+        self.refused.remove(&id);
         Some(key)
+    }
+
+    /// the write returned long ago, before its pages came here. the next
+    /// one on the file is told
+    pub fn refuse(&mut self, id: u64, why: Errno, room: Room) {
+        self.refused.insert(id, Refused { why, room });
+    }
+
+    /// not for want of space if there is more by now
+    pub fn refused(&self, id: u64, room: Room) -> Option<Errno> {
+        let Refused { why, room: then } = self.refused.get(&id)?;
+        let more = room.0 > then.0 || room.1 > then.1;
+        (*why != libc::ENOSPC || !more).then_some(*why)
+    }
+
+    /// once is enough
+    pub fn told(&mut self, id: u64) {
+        self.refused.remove(&id);
     }
 
     /// ESTALE: kernel re-looks the name up, which names the fork

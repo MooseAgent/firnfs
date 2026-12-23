@@ -15,7 +15,7 @@ pub enum Op<'a> {
     BatchForget {
         items: &'a [u8],
     },
-    Getattr,
+    Getattr(GetattrIn),
     Setattr(SetattrIn),
     Readlink,
     Symlink {
@@ -115,6 +115,7 @@ pub fn fixed_len(opcode: u32) -> usize {
     match opcode {
         FORGET => size_of::<ForgetIn>(),
         BATCH_FORGET => size_of::<BatchForgetIn>(),
+        GETATTR => size_of::<GetattrIn>(),
         SETATTR => size_of::<SetattrIn>(),
         MKNOD => size_of::<MknodIn>(),
         MKDIR => size_of::<MkdirIn>(),
@@ -148,7 +149,7 @@ pub fn decode<'a>(opcode: u32, fixed: &[u8], rest: &'a [u8]) -> Option<Op<'a>> {
                 items: rest.get(..count.checked_mul(size_of::<ForgetOne>())?)?,
             }
         }
-        GETATTR => Op::Getattr,
+        GETATTR => Op::Getattr(read(fixed)?),
         SETATTR => Op::Setattr(read(fixed)?),
         READLINK => Op::Readlink,
         SYMLINK => {

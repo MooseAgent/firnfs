@@ -141,6 +141,9 @@ pub const FATTR_MTIME_NOW: u32 = 1 << 8;
 pub const FATTR_CTIME: u32 = 1 << 10;
 pub const FATTR_KILL_SUIDGID: u32 = 1 << 11;
 
+/// sent for a descriptor: before a write, a read at the end or a seek
+pub const GETATTR_FH: u32 = 1 << 0;
+
 pub const WRITE_CACHE: u32 = 1 << 0;
 pub const WRITE_KILL_SUIDGID: u32 = 1 << 2;
 
@@ -342,6 +345,12 @@ pod!(StatfsOut (80) {
     frsize: u32,
     padding: u32,
     spare: [u32; 6],
+});
+
+pod!(GetattrIn (16) {
+    getattr_flags: u32,
+    dummy: u32,
+    fh: u64,
 });
 
 pod!(ForgetIn (8) {

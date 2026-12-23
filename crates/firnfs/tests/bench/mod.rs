@@ -150,9 +150,9 @@ impl Bench {
             server.kill().unwrap();
             server.wait().unwrap();
         }
-        // not mounted: nothing to say about it
+        // lazy: a sibling's child may hold it. not mounted: fine too
         let _ = Command::new("fusermount3")
-            .arg("-u")
+            .arg("-uz")
             .arg(self.top())
             .output();
     }

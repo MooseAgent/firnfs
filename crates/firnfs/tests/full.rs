@@ -4,20 +4,25 @@ mod bench;
 
 use bench::Bench;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
 
 const PIECE: usize = 64 << 10;
 
-/// until the device takes no more
+/// until the device takes no more, not a block
 fn fill(path: &Path) {
     let file = File::create(path).unwrap();
     let mut at = 0;
-    while file.write_all_at(&[0xaa; PIECE], at).is_ok() && file.sync_all().is_ok() {
-        at += PIECE as u64;
-    }
+    let mut put = |piece: usize| {
+        let done = (file.write_all_at(&vec![0xaa; piece], at)).and_then(|()| file.sync_all());
+        at += if done.is_ok() { piece as u64 } else { 0 };
+        done.is_ok()
+    };
+    while put(PIECE) {}
+    // once more is told of the piece that did not fit
+    while put(4096) || put(4096) {}
 }
 
 fn no_space(done: io::Result<()>) -> bool {
@@ -120,6 +125,45 @@ fn data_already_there_can_be_written_over_on_a_full_device() {
     }
     // 6400 blocks went by, the reserve is some 60
     assert!(checkpoints(&bench) - before < 400);
+}
+
+/// the kernel takes a write before anyone knows if there is room
+#[test]
+fn a_writer_that_never_syncs_is_told_of_a_full_device() {
+    for (name, options) in [("runaway", &[][..]), ("runaway-unshared", &["--unshared"])] {
+        let Some(mut bench) = Bench::new(name) else {
+            return;
+        };
+        bench.options = options;
+        bench.mount();
+        let log = bench.mnt().join("log");
+        let mut file = File::options()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        let written = (0..64 << 10)
+            .take_while(|_| file.write_all(&[1; PIECE]).is_ok())
+            .count();
+        assert!(written < 64 << 10, "4 GiB went into 64 MiB");
+        let size = || fs::metadata(&log).unwrap().len();
+        assert!(size() > 0);
+        // told of the device, or that the last ones were lost
+        assert!(no_space(file.sync_all()) || file.sync_all().is_ok());
+        fill(&bench.mnt().join("fill"));
+
+        // an empty file: the first write is refused, close is not needed
+        let new = bench.mnt().join("new");
+        let refused = File::create(&new).unwrap().write(b"x");
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(fs::read(&new).unwrap(), b"");
+        fs::remove_file(bench.mnt().join("fill")).unwrap();
+        drop(file);
+        fs::remove_file(&log).unwrap();
+        fs::write(&new, "x").unwrap();
+        File::open(&new).unwrap().sync_all().unwrap();
+        assert_eq!(fs::read(&new).unwrap(), b"x");
+    }
 }
 
 /// every request waits for a checkpoint

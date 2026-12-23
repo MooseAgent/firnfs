@@ -90,8 +90,8 @@ fn main() -> ExitCode {
     let (name, args) = args.split_first().unwrap_or((&"firnfs", &[]));
     let done = match args {
         args if name.ends_with("mount.fuse.firnfs") => serve::helper(args),
-        ["mkfs", device] => mkfs(device, FileDisk::device(Path::new(device), false)),
-        ["mkfs", device, "--force"] => mkfs(device, FileDisk::device(Path::new(device), true)),
+        ["mkfs", device] => take(device, false),
+        ["mkfs", device, "--force"] => take(device, true),
         ["mkfs", image, size] => create(image, size, false),
         ["mkfs", image, size, "--sparse"] => create(image, size, true),
         ["mount", image, mountpoint, options @ ..] => {
@@ -184,6 +184,11 @@ fn check(at: &Path) -> Result<(), Failure> {
 fn stats(mountpoint: &Path) -> Result<(), Failure> {
     print!("{}", tally::table(&control::stats(mountpoint)?));
     Ok(())
+}
+
+fn take(device: &str, force: bool) -> Result<(), Failure> {
+    let disk = serve::released(|| FileDisk::device(Path::new(device), force));
+    mkfs(device, disk)
 }
 
 fn create(image: &str, size: &str, sparse: bool) -> Result<(), Failure> {

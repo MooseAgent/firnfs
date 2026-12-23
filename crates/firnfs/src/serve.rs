@@ -163,7 +163,7 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
     }
     let named = |e: &dyn std::fmt::Display| format!("cannot mount {}: {e}", image.display());
     let engine = Engine::open(
-        || open(image),
+        || released(|| FileDisk::open(image)),
         options.durability,
         !options.unshared,
         options.tuning,
@@ -190,7 +190,7 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
 pub fn engine(image: &Path) -> Result<Arc<Engine>, Failure> {
     let options = Options::default();
     let engine = Engine::open(
-        || FileDisk::open(image),
+        || released(|| FileDisk::open(image)),
         options.durability,
         true,
         options.tuning,
@@ -201,11 +201,15 @@ pub fn engine(image: &Path) -> Result<Arc<Engine>, Failure> {
 /// umount(8) returns before the server's last commit
 const LEAVING: Duration = Duration::from_secs(10);
 
-fn open(image: &Path) -> io::Result<FileDisk> {
+/// an image is locked by its server, a device is held
+pub fn released(open: impl Fn() -> io::Result<FileDisk>) -> io::Result<FileDisk> {
     let start = Instant::now();
     loop {
-        match FileDisk::open(image) {
-            Err(e) if e.kind() == ErrorKind::WouldBlock && start.elapsed() < LEAVING => {
+        match open() {
+            Err(e)
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::ResourceBusy)
+                    && start.elapsed() < LEAVING =>
+            {
                 thread::sleep(Duration::from_millis(5));
             }
             done => return done,

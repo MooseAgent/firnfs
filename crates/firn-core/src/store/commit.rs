@@ -161,6 +161,7 @@ impl<D: Disk> Store<D> {
         self.wait.append(&mut self.pend);
         let flush = self.disk.flush_begin();
         self.waiting = true;
+        self.loose = false;
         self.serial = self.serial.wrapping_add(1);
         self.data = Hasher::new();
         self.hashing = true;
@@ -764,48 +765,6 @@ impl<D: Disk> Store<D> {
         assert(durable + first + self.pending() =~= durable + pending);
         let _ = self.seal_within(Ghost(allowed))?;
         assert(self.flushing() + none =~= self.flushing());
-        self.drain()
-    }
-
-    /// commits, then says all of the log arrived: a later change to it
-    /// or to data is damage, never a torn batch to leave out
-    pub fn rest(&mut self) -> (done: Result<(), StoreError>)
-        requires
-            old(self).inv(),
-        ensures
-            !final(self).failed() ==> final(self).keeps(old(self)),
-            final(self).inv(),
-            done is Ok ==> !final(self).failed() && final(self)@ == old(self)@ && final(self).durable() == old(
-                self,
-            ).durable() + old(self).flushing() + old(self).pending() && final(self).pending() == Seq::<
-                SpecOp,
-            >::empty(),
-    {
-        self.commit()?;
-        if self.head.safe == self.head.len || self.head.seq >= u64::MAX - 1 {
-            return Ok(());
-        }
-        let ghost sure = self.durable();
-        let ghost before = *self;
-        let nothing: Vec<u8> = Vec::new();
-        proof {
-            let (body, half, len) = (self.disk.model().body, self.head.half, self.head.len);
-            assert(self.queue().len() == self.pending().len());
-            assert(self.held_ops@ =~= Seq::<SpecStoredOp>::empty());
-            assert(self.pend_ops@ =~= Seq::<SpecStoredOp>::empty());
-            assert(self.held@ =~= Seq::<u8>::empty());
-            assert(nothing@ =~= self.held@ + Seq::<u8>::empty());
-            assert(log_in(body, half, len) + nothing@ =~= log_in(body, half, len));
-            assert(sure + self.carried() =~= sure);
-            assert(sure + self.pending() =~= sure);
-        }
-        self.propose(nothing.as_slice(), false, Ghost(|c: Crashed| recovered(c) == Some(sure)))?;
-        proof {
-            assert(self.batch() =~= Seq::<SpecStoredOp>::empty());
-            assert(self.flushing() =~= Seq::<SpecOp>::empty());
-            assert(self.queue() =~= Seq::<SpecStoredOp>::empty());
-            assert(self.durable() + self.flushing() =~= sure);
-        }
         self.drain()
     }
 

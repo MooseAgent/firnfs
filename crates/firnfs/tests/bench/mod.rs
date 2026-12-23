@@ -3,7 +3,7 @@
 // each test binary uses its part
 #![allow(dead_code)]
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -101,13 +101,19 @@ impl Bench {
     }
 
     pub fn mount(&mut self) {
+        let said = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join("said"))
+            .unwrap();
         let mut server = Command::new(env!("CARGO_BIN_EXE_firnfs"));
         server
             .arg("mount")
             .arg(self.root.join("img"))
             .arg(self.top())
             .args(MOUNT_OPTIONS.unwrap_or_default().split_whitespace())
-            .args(self.options);
+            .args(self.options)
+            .stderr(said);
         self.server = Some(server.spawn().unwrap());
         let device = fs::metadata(&self.root).unwrap().dev();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -150,6 +156,10 @@ impl Bench {
 impl Drop for Bench {
     fn drop(&mut self) {
         self.kill();
+        if std::thread::panicking() {
+            let said = fs::read_to_string(self.root.join("said"));
+            eprintln!("the server said:\n{}", said.unwrap_or_default());
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }

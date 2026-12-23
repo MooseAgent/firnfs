@@ -106,6 +106,12 @@ pub struct Store<D: Disk> {
     pub(super) failed: bool,
     /// recovery left out a batch that was not whole
     pub(super) torn: bool,
+    /// log bytes compared with their copy, and a hash of them. see `twin`
+    pub(super) twinned: u64,
+    pub(super) twin: Hasher,
+    /// some of the copy is not flushed
+    pub(super) loose: bool,
+    pub(super) rotten: bool,
     /// durable history: `base`, then `last`, batch `head` committed
     #[allow(dead_code)]
     pub(super) base: Ghost<Seq<SpecStoredOp>>,
@@ -890,7 +896,23 @@ impl<D: Disk> Store<D> {
             },
     {
         let ghost found = recovered(Crashed { head: disk.model().head, body: disk.model().body });
-        Self::recover_within(disk, Ghost(|c: Crashed| recovered(c) == found))
+        Self::recover_within(disk, false, Ghost(|c: Crashed| recovered(c) == found))
+    }
+
+    /// Corrupt if the newest head's batch is not whole: writes nothing then
+    pub fn recover_newest(disk: D) -> (store: Result<Store<D>, StoreError>)
+        ensures
+            store matches Ok(store) ==> {
+                &&& store.inv()
+                &&& !store.failed()
+                &&& recovered(Crashed { head: disk.model().head, body: disk.model().body }) == Some(
+                    store.durable(),
+                )
+                &&& store.pending() == Seq::<SpecOp>::empty()
+            },
+    {
+        let ghost found = recovered(Crashed { head: disk.model().head, body: disk.model().body });
+        Self::recover_within(disk, true, Ghost(|c: Crashed| recovered(c) == found))
     }
 
     /// tightest contract

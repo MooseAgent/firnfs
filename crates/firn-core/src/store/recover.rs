@@ -147,6 +147,10 @@ impl<D: Disk> Store<D> {
             data: Hasher::new(),
             failed: false,
             torn: false,
+            twinned: 0,
+            twin: Hasher::new(),
+            loose: false,
+            rotten: false,
             base: Ghost(Seq::empty()),
             last: Ghost(Seq::empty()),
             mid: Ghost(Seq::empty()),
@@ -307,8 +311,9 @@ impl<D: Disk> Store<D> {
         Ok(Some((ops, Ghost(old), Ghost(new), log)))
     }
 
-    /// also: whether other slot holds a head not older
-    pub(super) fn pick(disk: &D, layout: Layout) -> (out: Result<
+    /// also: whether other slot holds a head not older. `strict`: the
+    /// newest or none
+    pub(super) fn pick(disk: &D, layout: Layout, strict: bool) -> (out: Result<
         (Head, u64, Vec<StoredOp>, Ghost<Seq<SpecStoredOp>>, Ghost<Seq<SpecStoredOp>>, Hasher, bool),
         StoreError,
     >)
@@ -363,6 +368,9 @@ impl<D: Disk> Store<D> {
                 None => false,
             };
             return Ok((first, slot, ops, old, new, log, stale));
+        }
+        if strict {
+            return Err(StoreError::Corrupt);
         }
         let Some(second) = second else {
             return Err(StoreError::Corrupt);
@@ -466,7 +474,7 @@ impl<D: Disk> Store<D> {
     }
 
     /// torn newer head replaced: later writes must not revive it
-    pub fn recover_within(mut disk: D, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (store: Result<
+    pub fn recover_within(mut disk: D, strict: bool, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (store: Result<
         Store<D>,
         StoreError,
     >)
@@ -491,7 +499,7 @@ impl<D: Disk> Store<D> {
         let layout = Layout::new(disk.capacity());
         let ghost quiet = disk.model();
         let ghost body = quiet.body;
-        let (head, slot, ops, Ghost(old), Ghost(new), log, stale) = Self::pick(&disk, layout)?;
+        let (head, slot, ops, Ghost(old), Ghost(new), log, stale) = Self::pick(&disk, layout, strict)?;
         if head.seq == 0 || head.seq == u64::MAX {
             return Err(StoreError::Corrupt);
         }
@@ -540,6 +548,10 @@ impl<D: Disk> Store<D> {
             data: Hasher::new(),
             failed: false,
             torn: stale,
+            twinned: 0,
+            twin: Hasher::new(),
+            loose: false,
+            rotten: false,
             base: Ghost(old),
             last: Ghost(new),
             mid: Ghost(Seq::empty()),

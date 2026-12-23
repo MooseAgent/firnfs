@@ -7,6 +7,7 @@ use firn_core::disk::{Crashed, Disk, IoError, Pending};
 use firn_core::model::{Edit, Ino, Link, Meta, Op, Vol, BLOCK, ROOT, SCRATCH};
 use firn_core::store::{Store, StoreError};
 use firn_core::tree::Body;
+use firn_core::wire::get_head;
 use std::cell::RefCell;
 use std::rc::Rc;
 use vstd::prelude::*;
@@ -410,6 +411,16 @@ fn pipeline(
     Ok(())
 }
 
+/// the log's second copy complete, and no batch left to roll back
+fn commit_and_rest(store: &mut Store<SimDisk>) -> Result<(), StoreError> {
+    store.commit()?;
+    while store.twin()? {}
+    match store.rest()? {
+        Some(ticket) => store.settle(ticket.wait()),
+        None => Ok(()),
+    }
+}
+
 /// returns: device failed, crashed device, legal recoveries
 fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
     let mut rng = Rng(seed);
@@ -440,7 +451,7 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
                     Err(e) => Err(io(e)),
                 },
                 1 => store.commit().map(|()| true).map_err(io),
-                2 => store.rest().map(|()| true).map_err(io),
+                2 => commit_and_rest(&mut store).map(|()| true).map_err(io),
                 _ => pipeline(&mut rng, &mut store, &mut fresh, &mut trail).map(|()| false),
             };
             match outcome {
@@ -882,7 +893,6 @@ fn a_checkpoint_restates_a_big_file_by_what_changed() {
 /// a block that changed on the device is refused, wherever its record is
 #[test]
 fn a_damaged_block_is_never_read() {
-    let mut rng = Rng(7);
     let disk = SimDisk::new(8 << 20);
     let mut store = Store::format(disk.clone()).unwrap();
     let (vol, file) = (1, 2);
@@ -1027,4 +1037,83 @@ fn a_device_of_another_size_is_refused() {
     grown.resize(2 << 20, 0);
     let moved = SimDisk::quiet(sim.head.clone(), grown);
     assert!(matches!(Store::recover(moved), Err(StoreError::Resized)));
+}
+
+#[test]
+fn a_damaged_log_is_put_back_from_its_second_copy() {
+    let mut rng = Rng(17);
+    let disk = SimDisk::new(2 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let mut fresh = Fresh::new();
+    for round in 0..6 {
+        for _ in 0..200 {
+            step(&mut rng, &mut store, &mut fresh).unwrap();
+        }
+        // the log is in the one half, then in the other
+        match round % 2 {
+            0 => {}
+            _ => store.checkpoint().unwrap(),
+        }
+        commit_and_rest(&mut store).unwrap();
+        let whole = dump(&store);
+        let len = store.committed() as usize;
+        let room = store.log_room() as usize;
+        let halves = len / (2 * BLOCK as usize) * BLOCK as usize;
+        let newest = |sim: &Sim| {
+            let heads = [0, 1].map(|slot| get_head(&sim.head[slot]).unwrap());
+            heads.into_iter().max_by_key(|head| head.seq).unwrap()
+        };
+        // one copy, the other, both in different places
+        for hurt in [vec![0], vec![1], vec![0, 1]] {
+            if hurt.len() > 1 && halves == 0 {
+                continue;
+            }
+            let rotten = disk.crash(&mut rng);
+            for (n, copy) in hurt.iter().enumerate() {
+                for _ in 0..2 {
+                    let at = n * halves + rng.below(halves.max(100) as u64) as usize;
+                    rotten.rot(|sim| {
+                        let half = newest(sim).half as usize ^ copy;
+                        &mut sim.body[half * room + at]
+                    });
+                }
+            }
+            let healed = firn_core::store::heal(&mut rotten.clone()).unwrap();
+            assert_eq!(healed.log_bytes > 0, hurt.contains(&0), "{hurt:?}");
+            let recovered = Store::recover_newest(rotten).unwrap();
+            assert_eq!(dump(&recovered), whole);
+        }
+        // the same bytes in both: nothing to do but say so
+        let lost = disk.crash(&mut rng);
+        for at in [100, room + 100] {
+            lost.rot(|sim| &mut sim.body[at]);
+        }
+        assert_eq!(
+            firn_core::store::heal(&mut lost.clone()).unwrap(),
+            Default::default()
+        );
+        assert!(matches!(Store::recover(lost), Err(StoreError::Corrupt)));
+    }
+}
+
+/// memory still has it whole: a checkpoint writes it anew
+#[test]
+fn a_log_damaged_under_a_running_store_is_noticed() {
+    let mut rng = Rng(23);
+    let disk = SimDisk::new(2 << 20);
+    let mut store = Store::format(disk.clone()).unwrap();
+    let mut fresh = Fresh::new();
+    for _ in 0..200 {
+        step(&mut rng, &mut store, &mut fresh).unwrap();
+    }
+    store.commit().unwrap();
+    disk.rot(|sim| &mut sim.body[500]);
+    disk.rot(|sim| &mut sim.stable[500]);
+    while store.twin().unwrap() {}
+    assert!(store.rotten());
+    let whole = dump(&store);
+    store.checkpoint().unwrap();
+    commit_and_rest(&mut store).unwrap();
+    assert!(!store.rotten());
+    assert_eq!(dump(&Store::recover(disk.crash(&mut rng)).unwrap()), whole);
 }

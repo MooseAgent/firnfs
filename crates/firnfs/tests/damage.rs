@@ -59,3 +59,89 @@ fn a_damaged_block_fails_its_reads_and_nothing_else() {
     bench.mount();
     assert_eq!(fs::read(&hurt).unwrap(), whole);
 }
+
+/// what a server said is kept beside the image
+fn said(bench: &Bench) -> String {
+    fs::read_to_string(bench.root.join("said")).unwrap()
+}
+
+fn image(bench: &Bench) -> File {
+    (OpenOptions::new().read(true).write(true))
+        .open(bench.root.join("img"))
+        .unwrap()
+}
+
+/// log halves start after the two head blocks. 1 MiB each on a small image
+const HALVES: [u64; 2] = [8192, 8192 + (1 << 20)];
+
+#[test]
+fn a_damaged_metadata_log_is_put_back_at_mount() {
+    let Some(mut bench) = Bench::new("log") else {
+        return;
+    };
+    bench.mount();
+    for i in 0..500 {
+        fs::write(bench.mnt().join(format!("f{i}")), i.to_string()).unwrap();
+    }
+    bench.unmount();
+    let zeros = [0; 16384];
+    for half in HALVES {
+        // sixteen kilobytes gone, where there is log
+        let mut was = [0; 16384];
+        image(&bench).read_exact_at(&mut was, half + 8192).unwrap();
+        assert!(was.iter().any(|byte| *byte != 0));
+        image(&bench).write_all_at(&zeros, half + 8192).unwrap();
+        bench.mount();
+        for i in 0..500 {
+            let kept = fs::read_to_string(bench.mnt().join(format!("f{i}"))).unwrap();
+            assert_eq!(kept, i.to_string());
+        }
+        bench.unmount();
+        let mut now = [0; 16384];
+        image(&bench).read_exact_at(&mut now, half + 8192).unwrap();
+        assert!(now == was, "both copies are whole after an unmount");
+    }
+    assert!(said(&bench).contains("16384 bytes of the metadata log were damaged"));
+}
+
+/// a sealed head of an older commit is there: the newest still counts
+#[test]
+fn a_damaged_head_block_loses_nothing_after_an_unmount() {
+    let Some(mut bench) = Bench::new("head") else {
+        return;
+    };
+    for slot in 0..2 {
+        bench.mount();
+        fs::write(bench.mnt().join(format!("f{slot}")), "kept").unwrap();
+        bench.unmount();
+        image(&bench).write_all_at(&[7; 4096], slot * 4096).unwrap();
+        bench.mount();
+        for slot in 0..=slot {
+            let kept = fs::read_to_string(bench.mnt().join(format!("f{slot}")));
+            assert_eq!(kept.unwrap(), "kept");
+        }
+        bench.unmount();
+    }
+}
+
+#[test]
+fn a_metadata_log_damaged_under_a_mount_is_written_anew() {
+    let Some(mut bench) = Bench::new("live") else {
+        return;
+    };
+    bench.mount();
+    for i in 0..500 {
+        fs::write(bench.mnt().join(format!("f{i}")), "kept").unwrap();
+    }
+    File::open(bench.mnt()).unwrap().sync_all().unwrap();
+    for half in HALVES {
+        image(&bench).write_all_at(&[0; 4096], half + 4096).unwrap();
+    }
+    bench.unmount();
+    bench.mount();
+    for i in 0..500 {
+        let kept = fs::read_to_string(bench.mnt().join(format!("f{i}")));
+        assert_eq!(kept.unwrap(), "kept");
+    }
+    assert!(said(&bench).contains("writing it anew from memory"));
+}

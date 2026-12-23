@@ -162,9 +162,13 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
         depended_on();
     }
     let named = |e: &dyn std::fmt::Display| format!("cannot mount {}: {e}", image.display());
-    let disk = open(image).map_err(|e| named(&e))?;
-    let engine = Engine::open(disk, options.durability, !options.unshared, options.tuning)
-        .map_err(|e| named(&e))?;
+    let engine = Engine::open(
+        || open(image),
+        options.durability,
+        !options.unshared,
+        options.tuning,
+    )
+    .map_err(|e| named(&e))?;
     if let Some(vol) = options.volume {
         if engine.view().volume(vol).is_none() {
             return Err(named(&format!("it has no volume {vol}")).into());

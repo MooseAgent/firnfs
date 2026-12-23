@@ -5,6 +5,7 @@ use super::stage::{Stage, Writer};
 #[cfg(verus_keep_ghost)]
 use super::DiskView;
 use super::{Crashed, Disk, IoError, Pending};
+use crate::wire::{get_head, HEAD_LEN};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -14,6 +15,9 @@ use vstd::prelude::*;
 
 /// own block per slot: no tearing neighbours
 const SLOT: u64 = 4096;
+
+/// a head is twice in its block, half a block apart
+const AGAIN: usize = SLOT as usize / 2;
 
 const BODY_AT: u64 = 2 * SLOT;
 
@@ -44,9 +48,14 @@ impl Disk for FileDisk {
 
     #[verifier::external_body]
     fn read_head(&self, slot: u64) -> Result<Vec<u8>, IoError> {
-        let mut head = vec![0; crate::wire::HEAD_LEN];
-        self.stage.read(slot * SLOT, &mut head).map_err(|_| IoError)?;
-        Ok(head)
+        let mut block = vec![0; SLOT as usize];
+        self.stage.read(slot * SLOT, &mut block).map_err(|_| IoError)?;
+        let copy = |at: usize| &block[at..at + HEAD_LEN];
+        let first = match get_head(copy(0)).is_none() && get_head(copy(AGAIN)).is_some() {
+            true => copy(AGAIN),
+            false => copy(0),
+        };
+        Ok(first.to_vec())
     }
 
     #[verifier::external_body]
@@ -78,7 +87,11 @@ impl Disk for FileDisk {
         (),
         IoError,
     > {
-        self.stage.write(slot * SLOT, head, 0).map_err(|_| IoError)
+        let mut block = [0; SLOT as usize];
+        for at in [0, AGAIN] {
+            block[at..at + HEAD_LEN].copy_from_slice(head);
+        }
+        self.stage.write(slot * SLOT, &block, 0).map_err(|_| IoError)
     }
 
     #[verifier::external_body]
@@ -130,6 +143,12 @@ impl Reader {
             },
     {
         fetch(&self.disk, found, out)
+    }
+
+    /// so that a read under a lock finds these bytes in memory
+    #[verifier::external_body]
+    pub fn warm(&self, at: u64, len: usize) {
+        let _ = self.disk.stage.read(BODY_AT + at, &mut vec![0; len]);
     }
 }
 

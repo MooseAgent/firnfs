@@ -1,0 +1,134 @@
+//! what happens beside requests: commits, and the log's second copy
+
+use super::{Engine, State};
+use crate::log::say;
+use firn_core::store::{StoreError, Ticket, TWIN_STEP};
+use std::sync::{Arc, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+/// intervals without a commit until the log is completed at rest
+const QUIET: u32 = 20;
+
+/// copy steps in one interval, while changes arrive and at rest
+const STEPS: u32 = 4;
+const STEPS_AT_REST: u32 = 32;
+
+impl Engine {
+    /// one flush in flight
+    fn turn(&self) -> MutexGuard<'_, ()> {
+        self.committing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// flush waits without `state`
+    fn land(&self, ticket: Ticket) -> Result<(), StoreError> {
+        let flushed = ticket.wait();
+        self.lock().store.settle(flushed)
+    }
+
+    pub fn commit(&self) -> Result<(), StoreError> {
+        let _turn = self.turn();
+        // unhashed data rides first flush, second round commits it
+        for _ in 0..2 {
+            let Some(ticket) = self.lock().store.seal()? else {
+                break;
+            };
+            let partial = ticket.partial();
+            self.land(ticket)?;
+            if !partial {
+                break;
+            }
+        }
+        let mut state = self.lock();
+        if state.due() {
+            state.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// some more of the log's second copy. false: complete
+    fn twin(&self) -> Result<bool, StoreError> {
+        let _turn = self.turn();
+        let (log, copy) = self.view().store.next_twin();
+        for at in [log, copy] {
+            self.reader.warm(at, TWIN_STEP as usize);
+        }
+        let mut state = self.lock();
+        let more = state.store.twin()?;
+        if more && state.store.rotten() {
+            state.renew_log()?;
+        }
+        Ok(more)
+    }
+
+    /// everything committed, the log twice on the image and known to be:
+    /// what goes wrong with the image after this is told as damage
+    pub fn rest(&self) -> Result<(), StoreError> {
+        self.commit()?;
+        while self.twin()? {}
+        self.settle_log()
+    }
+
+    fn settle_log(&self) -> Result<(), StoreError> {
+        let _turn = self.turn();
+        let ticket = self.lock().store.rest()?;
+        ticket.map_or(Ok(()), |ticket| self.land(ticket))
+    }
+
+    /// each interval. `pause`: length of the log, and since how many
+    fn tend(&self, pause: &mut (u64, u32)) -> Result<(), StoreError> {
+        self.commit()?;
+        let len = self.view().store.committed();
+        *pause = match *pause {
+            (was, since) if was == len => (len, since.saturating_add(1)),
+            _ => (len, 0),
+        };
+        let quiet = pause.1 >= QUIET;
+        let steps = match quiet {
+            true => STEPS_AT_REST,
+            false => STEPS,
+        };
+        for _ in 0..steps {
+            let left = self.view().store.untwinned();
+            // small pieces while busy would write the same block over and over
+            if left == 0 || (left < TWIN_STEP && !quiet) {
+                break;
+            }
+            self.twin()?;
+        }
+        match quiet && self.view().store.untwinned() == 0 {
+            true => self.settle_log(),
+            false => Ok(()),
+        }
+    }
+
+    pub(super) fn spawn_upkeep(self: &Arc<Self>, every: Duration) {
+        let engine = Arc::downgrade(self);
+        let mut pause = (0, 0);
+        thread::spawn(move || loop {
+            thread::sleep(every);
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
+            if let Err(e) = engine.tend(&mut pause) {
+                say(&format!(
+                    "no more commits, every change from here on fails: {e}"
+                ));
+                return;
+            }
+        });
+    }
+}
+
+impl State {
+    fn renew_log(&mut self) -> Result<(), StoreError> {
+        say("the metadata log was damaged on the image: writing it anew from memory");
+        self.checkpoint()?;
+        if self.store.rotten() {
+            say("there is no room to write the log anew: unmount, and the next mount repairs it from its second copy");
+        }
+        Ok(())
+    }
+}

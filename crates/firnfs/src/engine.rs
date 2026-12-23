@@ -1,13 +1,17 @@
 //! store behind one lock, plus inode, volume and kernel bookkeeping
 
+mod upkeep;
+
 use crate::handles::{Handles, Key};
 use crate::log::say;
+use crate::Failure;
 use firn_core::disk::{image_offset, Fault, FileDisk, Reader};
 use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, BLOCK, ROOT};
-use firn_core::store::{Store, StoreError, REMOVAL_KEEPS};
+use firn_core::store::{heal, Store, StoreError, REMOVAL_KEEPS};
 use firn_core::stored::{StoredEdit, StoredOp};
 use firn_core::tree::{Body, File, Node, Volume};
 use std::collections::BTreeSet;
+use std::io;
 use std::ops::Range;
 use std::sync::{
     Arc, LockResult, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
@@ -116,20 +120,46 @@ fn told(vol: Vol, ino: Ino, error: StoreError) -> StoreError {
 /// replays what one left: about 12 ms per MiB
 const SLACK: (u64, u64) = (1 << 20, 32 << 20);
 
+/// the newest commit if the image has it, as it is or by the log's
+/// second copy, else the one before
+fn recovered(
+    open: impl Fn() -> io::Result<FileDisk>,
+) -> Result<(Store<FileDisk>, Reader), Failure> {
+    let disk = open()?;
+    let reader = disk.reader();
+    match Store::recover_newest(disk) {
+        Err(StoreError::Corrupt | StoreError::Io) => drop(reader),
+        store => return Ok((store?, reader)),
+    }
+    let healed = heal(&mut open()?)?;
+    if healed.log_bytes > 0 {
+        say(&format!(
+            "{} bytes of the metadata log were damaged on the image: put back from its second copy",
+            healed.log_bytes
+        ));
+    }
+    if healed.heads > 0 {
+        say("a head block of the image could not be read, and is written anew");
+    }
+    let disk = open()?;
+    let reader = disk.reader();
+    let store = Store::recover(disk)?;
+    if store.torn() {
+        say("the newest commit is not whole on the image and is left out: usual after a power loss, a sign of damage otherwise");
+    }
+    Ok((store, reader))
+}
+
 impl Engine {
     pub fn open(
-        disk: FileDisk,
+        open: impl Fn() -> io::Result<FileDisk>,
         durability: Durability,
         shared: bool,
         tuning: Tuning,
-    ) -> Result<Arc<Engine>, StoreError> {
-        let reader = disk.reader();
+    ) -> Result<Arc<Engine>, Failure> {
+        let (mut store, reader) = recovered(open)?;
         let epoch = Arc::new(Epoch::default());
-        let mut store = Store::recover(disk)?;
         release_freed();
-        if store.torn() {
-            say("the newest commit is not whole on the image and is left out: usual after a power loss, a sign of damage otherwise");
-        }
         store.set_hash_budget(tuning.hash_budget);
         let next_ino = (store.vols().iter())
             .filter_map(|(_, volume)| volume.fs.nodes().last())
@@ -175,7 +205,7 @@ impl Engine {
             reader,
             epoch,
         });
-        engine.spawn_committer(tuning.commit_every);
+        engine.spawn_upkeep(tuning.commit_every);
         Ok(engine)
     }
 
@@ -282,53 +312,6 @@ impl Engine {
             Durability::Strict => self.commit(),
             Durability::Relaxed => Ok(()),
         }
-    }
-
-    /// flush waits without `state`
-    pub fn commit(&self) -> Result<(), StoreError> {
-        let _turn = self
-            .committing
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // unhashed data rides first flush, second round commits it
-        for _ in 0..2 {
-            let Some(ticket) = self.lock().store.seal()? else {
-                break;
-            };
-            let partial = ticket.partial();
-            let flushed = ticket.wait();
-            self.lock().store.settle(flushed)?;
-            if !partial {
-                break;
-            }
-        }
-        let mut state = self.lock();
-        if state.due() {
-            state.checkpoint()?;
-        }
-        Ok(())
-    }
-
-    /// last commit. what the image loses after it is told as damage
-    pub fn rest(&self) -> Result<(), StoreError> {
-        self.commit()?;
-        self.lock().store.rest()
-    }
-
-    fn spawn_committer(self: &Arc<Self>, every: Duration) {
-        let engine = Arc::downgrade(self);
-        thread::spawn(move || loop {
-            thread::sleep(every);
-            let Some(engine) = engine.upgrade() else {
-                return;
-            };
-            if let Err(e) = engine.commit() {
-                say(&format!(
-                    "no more commits, every change from here on fails: {e}"
-                ));
-                return;
-            }
-        });
     }
 }
 

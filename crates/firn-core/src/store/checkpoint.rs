@@ -356,6 +356,10 @@ impl<D: Disk> Store<D> {
         self.hashing = true;
         self.spare = self.budget;
         self.data = Hasher::new();
+        self.twinned = 0;
+        self.twin = Hasher::new();
+        self.loose = false;
+        self.rotten = false;
         proof {
             self.base@ = ops;
             self.last@ = none;

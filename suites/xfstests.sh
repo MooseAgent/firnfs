@@ -70,4 +70,6 @@ for said in $(sed -n 's/^Failures: //p' "$work/log"); do
     [ -f "$said" ] && { echo "$said:"; grep -m1 -A25 -E 'WARNING:|BUG:|Oops|INFO:' "$said" || tail -5 "$said"; }
 done
 grep -E '^(Failed|Passed)' "$work/log"
+count() { sed -n "s/^$1: //p" "$work/log" | wc -w; }
+echo "$(($(count Ran) - $(count 'Not run'))) apply here"
 sed -n 's/^Failures: //p' "$work/log" | tr ' ' '\n' | awk NF | judge "$here/xfstests.known"

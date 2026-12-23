@@ -134,6 +134,7 @@ pub fn errno(error: StoreError) -> Errno {
         | StoreError::Corrupt
         | StoreError::Resized
         | StoreError::Unsupported
-        | StoreError::BadPlan => libc::EIO,
+        | StoreError::BadPlan
+        | StoreError::Overtaken => libc::EIO,
     }
 }

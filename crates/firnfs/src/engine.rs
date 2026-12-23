@@ -1,5 +1,6 @@
 //! store behind one lock, plus inode, volume and kernel bookkeeping
 
+mod compact;
 mod upkeep;
 
 use crate::handles::{Handles, Key};
@@ -10,12 +11,15 @@ use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, BLOCK, ROOT};
 use firn_core::store::{heal, Store, StoreError, REMOVAL_KEEPS};
 use firn_core::stored::{StoredEdit, StoredOp};
 use firn_core::tree::{Body, File, Node, Volume};
+use firn_fuse::Kernel;
 use std::collections::BTreeSet;
 use std::io;
 use std::ops::Range;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{
-    Arc, LockResult, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
-    TryLockResult,
+    Arc, LockResult, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    TryLockError, TryLockResult,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,6 +44,11 @@ pub struct Engine {
     shared: bool,
     reader: Reader,
     epoch: Arc<Epoch>,
+    /// wakes the compactor
+    due: SyncSender<()>,
+    /// last commit is being made: nothing long begins
+    leaving: AtomicBool,
+    kernel: OnceLock<Kernel>,
 }
 
 /// shared across a fetch. checkpoint takes it alone, under `state`
@@ -196,6 +205,7 @@ impl Engine {
             state.checkpoint()?;
         }
         release_freed();
+        let (due, wake) = sync_channel(1);
         let engine = Arc::new(Engine {
             state: RwLock::new(state),
             handles: Mutex::default(),
@@ -204,9 +214,17 @@ impl Engine {
             shared,
             reader,
             epoch,
+            due,
+            leaving: AtomicBool::new(false),
+            kernel: OnceLock::new(),
         });
+        engine.spawn_compactor(wake);
         engine.spawn_upkeep(tuning.commit_every);
         Ok(engine)
+    }
+
+    pub fn attach(&self, kernel: Kernel) {
+        let _ = self.kernel.set(kernel);
     }
 
     pub fn lock(&self) -> RwLockWriteGuard<'_, State> {
@@ -498,39 +516,40 @@ impl State {
         Some((nodes, blocks))
     }
 
-    /// log doubled since it was last compact, and then some
+    /// log doubled since it was last compact, and then some, or is half
+    /// way from there to full. or more blocks wait for a checkpoint than
+    /// are free
     fn due(&self) -> bool {
         let compact = self.store.compacted().max(self.stuck);
-        let slack = (self.store.log_room() / 4).clamp(SLACK.0, SLACK.1);
-        self.store.committed() > 2 * compact + slack
+        let room = self.store.log_room();
+        let slack = (room / 4).clamp(SLACK.0, SLACK.1);
+        let enough = (2 * compact + slack).min(compact + (room.saturating_sub(compact)) / 2);
+        let blocks = self.store.free_blocks().max(self.store.data_blocks() / 64);
+        self.store.committed() > enough || self.released > blocks
     }
 
-    /// no room, or a plan that did not replay: log stays
-    fn checkpoint(&mut self) -> Result<(), StoreError> {
-        let start = Instant::now();
-        let done = self.compact();
+    /// what every request waited for since `start`
+    fn pause(&mut self, start: Instant) {
         self.paused[0] += 1;
         self.paused[1] += start.elapsed().as_nanos() as u64;
-        done
     }
 
-    fn compact(&mut self) -> Result<(), StoreError> {
+    /// here and now. no room, or a plan that did not replay: log stays
+    fn checkpoint(&mut self) -> Result<(), StoreError> {
+        let start = Instant::now();
         let done = {
             let _alone = self.epoch.write();
             self.store.checkpoint()
         };
         match done {
             Ok(()) => (self.released, self.unlogged) = (0, 0),
-            Err(e @ (StoreError::LogFull | StoreError::BadPlan)) => {
-                if e == StoreError::BadPlan {
-                    say("the log could not be compacted, a bug in the checkpoint planner: no data is lost, but writes fail once the log is full");
-                }
-                self.stuck = self.store.committed();
-            }
+            Err(e @ (StoreError::LogFull | StoreError::BadPlan)) => self.uncompacted(e),
             Err(e) => return Err(e),
         }
         release_freed();
-        self.store.commit()
+        let done = self.store.commit();
+        self.pause(start);
+        done
     }
 
     pub fn alloc_ino(&mut self) -> Ino {

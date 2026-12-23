@@ -9,7 +9,7 @@ use std::mem::size_of;
 use std::os::fd::RawFd;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -299,6 +299,54 @@ struct Post {
     gone: AtomicBool,
     /// watchdog keeps it in the normal class for now
     firm: AtomicBool,
+    /// so does work of the server's own
+    held: AtomicBool,
+}
+
+impl Post {
+    fn yields(&self) -> bool {
+        !self.firm.load(Ordering::Relaxed) && !self.held.load(Ordering::Relaxed)
+    }
+
+    fn class(&self) {
+        let policy = match self.yields() {
+            true => libc::SCHED_IDLE,
+            false => libc::SCHED_OTHER,
+        };
+        match self.tid.load(Ordering::Relaxed) {
+            0 => {}
+            tid => classed(tid, policy),
+        }
+    }
+}
+
+/// of every queue thread, once there are any
+#[derive(Default)]
+pub(crate) struct Posts(OnceLock<Vec<Arc<Post>>>);
+
+impl Posts {
+    fn hold(&self, held: bool) {
+        for post in self.0.get().into_iter().flatten() {
+            post.held.store(held, Ordering::Relaxed);
+            post.class();
+        }
+    }
+}
+
+/// see `Kernel::long_work`
+pub struct LongWork(Arc<Posts>);
+
+impl LongWork {
+    pub(crate) fn begin(posts: Arc<Posts>) -> LongWork {
+        posts.hold(true);
+        LongWork(posts)
+    }
+}
+
+impl Drop for LongWork {
+    fn drop(&mut self) {
+        self.0.hold(false);
+    }
 }
 
 /// how often the watchdog looks at a queue thread that serves requests
@@ -350,7 +398,7 @@ impl Watched {
         match &mut self.standing {
             Standing::Firm(until) if Instant::now() >= *until => {
                 post.firm.store(false, Ordering::Relaxed);
-                classed(tid, libc::SCHED_IDLE);
+                post.class();
                 (self.standing, self.since) = (Standing::Yielding(None), Instant::now());
             }
             Standing::Firm(_) => {}
@@ -460,7 +508,7 @@ fn work<S: Serve>(
                 }
                 entry.answer(server, &mut aside);
                 // back before the reply: the caller wakes in place
-                if heavy && !post.firm.load(Ordering::Relaxed) {
+                if heavy && post.yields() {
                     classed(0, libc::SCHED_IDLE);
                 }
                 carries.store(true, Ordering::Relaxed);
@@ -502,6 +550,7 @@ pub(crate) fn spawn<'a, S: Serve>(
     dev: RawFd,
     server: &'a S,
     carries: &'a AtomicBool,
+    all: &Posts,
     required: bool,
 ) {
     let posts: Vec<Arc<Post>> = (0..LANES * possible_cpus())
@@ -530,5 +579,6 @@ pub(crate) fn spawn<'a, S: Serve>(
             }
         });
     }
+    let _ = all.0.set(posts.clone());
     thread::spawn(move || watch(posts));
 }

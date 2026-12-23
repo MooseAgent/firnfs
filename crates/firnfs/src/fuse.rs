@@ -817,7 +817,8 @@ impl Mount {
 
 impl Serve for Mount {
     fn attach(&self, kernel: Kernel) {
-        let _ = self.kernel.set(kernel);
+        let _ = self.kernel.set(kernel.clone());
+        self.engine.attach(kernel.clone());
         let (stale, all) = channel::<Stale>();
         if self.stale.set(Mutex::new(stale)).is_ok() {
             thread::spawn(move || {

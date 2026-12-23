@@ -1,8 +1,9 @@
 //! what happens beside requests: commits, and the log's second copy
 
-use super::{Engine, State};
+use super::{release_freed, Engine, State};
 use crate::log::say;
 use firn_core::store::{StoreError, Ticket, TWIN_STEP};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
 use std::thread;
 use std::time::Duration;
@@ -16,7 +17,7 @@ const STEPS_AT_REST: u32 = 32;
 
 impl Engine {
     /// one flush in flight
-    fn turn(&self) -> MutexGuard<'_, ()> {
+    pub(super) fn turn(&self) -> MutexGuard<'_, ()> {
         self.committing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -41,9 +42,9 @@ impl Engine {
                 break;
             }
         }
-        let mut state = self.lock();
-        if state.due() {
-            state.checkpoint()?;
+        if self.view().due() {
+            // awake already, or at it
+            let _ = self.due.try_send(());
         }
         Ok(())
     }
@@ -66,12 +67,13 @@ impl Engine {
     /// everything committed, the log twice on the image and known to be:
     /// what goes wrong with the image after this is told as damage
     pub fn rest(&self) -> Result<(), StoreError> {
+        self.leaving.store(true, Ordering::Relaxed);
         self.commit()?;
         while self.twin()? {}
         self.settle_log()
     }
 
-    fn settle_log(&self) -> Result<(), StoreError> {
+    pub(super) fn settle_log(&self) -> Result<(), StoreError> {
         let _turn = self.turn();
         let ticket = self.lock().store.rest()?;
         ticket.map_or(Ok(()), |ticket| self.land(ticket))
@@ -86,6 +88,9 @@ impl Engine {
             _ => (len, 0),
         };
         let quiet = pause.1 >= QUIET;
+        if pause.1 == QUIET {
+            release_freed();
+        }
         let steps = match quiet {
             true => STEPS_AT_REST,
             false => STEPS,

@@ -2,7 +2,7 @@
 
 use crate::abi::*;
 use crate::request::{decode, fixed_len, read, Errno, Op, Out};
-use crate::uring;
+use crate::uring::{self, LongWork, Posts};
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -36,10 +36,19 @@ pub trait Serve: Send + Sync + 'static {
 }
 
 /// for what the server says unasked
-#[derive(Clone, Copy)]
-pub struct Kernel(RawFd);
+#[derive(Clone)]
+pub struct Kernel {
+    dev: RawFd,
+    posts: Arc<Posts>,
+}
 
 impl Kernel {
+    /// queue threads yield their core to any other task. not to the
+    /// server's own long work, while the guard is there
+    pub fn long_work(&self) -> LongWork {
+        LongWork::begin(self.posts.clone())
+    }
+
     /// kernel drops the name and all below
     pub fn forget_name(&self, parent: u64, name: &[u8]) -> io::Result<()> {
         let head = NotifyInvalEntryOut {
@@ -71,7 +80,7 @@ impl Kernel {
     }
 
     fn notify(&self, code: i32, body: &[u8]) -> io::Result<()> {
-        match send(self.0, 0, code, body) {
+        match send(self.dev, 0, code, body) {
             // nothing was cached
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
             done => done,
@@ -253,7 +262,11 @@ fn read_and_answer<S: Serve>(dev: RawFd, server: &S, rest: &Leftovers) -> io::Re
 /// was open for the last of them
 pub fn serve<S: Serve>(device: OwnedFd, server: Arc<S>, options: Options) -> io::Result<()> {
     let dev = device.as_raw_fd();
-    server.attach(Kernel(dev));
+    let posts = Arc::<Posts>::default();
+    server.attach(Kernel {
+        dev,
+        posts: posts.clone(),
+    });
     // kernel sends INIT first
     let mut request = buffer();
     let Some(got) = receive(dev, &mut request)? else {
@@ -272,7 +285,7 @@ pub fn serve<S: Serve>(device: OwnedFd, server: Arc<S>, options: Options) -> io:
     thread::scope(|threads| {
         if offered {
             let required = options.require_io_uring;
-            uring::spawn(threads, dev, &*server, &rest.carries, required);
+            uring::spawn(threads, dev, &*server, &rest.carries, &posts, required);
         }
         // what io_uring does not carry still comes here
         let readers: Vec<_> = (0..READERS)

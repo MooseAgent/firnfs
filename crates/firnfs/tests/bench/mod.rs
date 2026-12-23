@@ -37,6 +37,46 @@ pub struct Bench {
     pub options: &'static [&'static str],
     /// where the server's messages go, if not to a file beside the image
     pub said: Option<PathBuf>,
+    /// the server runs in this one
+    pub group: Option<Group>,
+}
+
+/// a control group with a limit on memory
+pub struct Group(PathBuf);
+
+impl Group {
+    /// None: not root, or this machine has none
+    pub fn limited(name: &str, bytes: u64) -> Option<Group> {
+        let name = format!("firnfs-{name}-{}", std::process::id());
+        let own = fs::read_to_string("/proc/self/cgroup").ok()?;
+        let old = own.lines().find_map(|line| line.split_once(":memory:"));
+        let (group, limit) = match old {
+            Some((_, path)) => {
+                let above = Path::new("/sys/fs/cgroup/memory").join(path.trim_start_matches('/'));
+                (above.join(name), "memory.limit_in_bytes")
+            }
+            None => (Path::new("/sys/fs/cgroup").join(name), "memory.max"),
+        };
+        fs::create_dir(&group).ok()?;
+        let group = Group(group);
+        fs::write(group.0.join(limit), bytes.to_string()).ok()?;
+        Some(group)
+    }
+
+    pub fn command(&self, program: &str) -> Command {
+        let mut inside = Command::new("sh");
+        inside
+            .args(["-c", "echo $$ > \"$0\" && exec \"$@\""])
+            .arg(self.0.join("cgroup.procs"))
+            .arg(program);
+        inside
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
 }
 
 impl Bench {
@@ -64,6 +104,7 @@ impl Bench {
             server: None,
             options: &[],
             said: None,
+            group: None,
         })
     }
 
@@ -113,7 +154,11 @@ impl Bench {
             .append(true)
             .open(self.said.as_deref().unwrap_or(&self.root.join("said")))
             .unwrap();
-        let mut server = Command::new(env!("CARGO_BIN_EXE_firnfs"));
+        let program = env!("CARGO_BIN_EXE_firnfs");
+        let mut server = match &self.group {
+            Some(group) => group.command(program),
+            None => Command::new(program),
+        };
         server
             .arg("mount")
             .arg(&self.image)

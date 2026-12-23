@@ -2,7 +2,7 @@
 
 mod bench;
 
-use bench::Bench;
+use bench::{Bench, Group};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::{symlink, MetadataExt};
@@ -70,6 +70,36 @@ fn messages_that_cannot_go_out_do_not_stop_it() {
     assert_eq!(there, "there");
     drop(open);
     assert!(server.wait().unwrap().success());
+}
+
+/// dirty pages could fill it, and to write them back the server needs
+/// some of it
+#[test]
+fn a_program_under_one_memory_limit_with_the_server_gets_done() {
+    let Some(mut bench) = Bench::sized("limit", "512M") else {
+        return;
+    };
+    bench.group = Group::limited("limit", 96 << 20);
+    let Some(_) = &bench.group else {
+        eprintln!("skipped: no control group to be had");
+        return;
+    };
+    bench.mount();
+    let mut writer = (bench.group.as_ref().unwrap().command("dd"))
+        .args(["if=/dev/zero", "bs=1M", "count=400", "conv=fsync"])
+        .arg(format!("of={}", bench.mnt().join("f").display()))
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        if let Some(done) = writer.try_wait().unwrap() {
+            break done;
+        }
+        assert!(Instant::now() < deadline, "the writer hangs");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(done.success());
+    bench.unmount();
 }
 
 /// as mount(8) calls it for a line in fstab

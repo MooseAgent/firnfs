@@ -59,7 +59,7 @@ $ zcat layer.tar.gz | firnfs apply /mnt/firn 4
 
 `apply` writes the tar to `/mnt/firn/4.tar`, a write-only file that is not listed, and the server unpacks it as containerd would unpack a layer. It works on a volume nothing has looked into yet, and the volume answers `EBUSY` to everything else until the stream ends. See [design.md](design.md#layers-as-streams).
 
-Mounted by root, the filesystem serves other users and allows setuid files, as a container's root needs, raises the kernel's read-ahead for the mount from 128 KiB to 1 MiB, and lifts the kernel's 1% cap on dirty pages for the mount. Mounted by anyone else it is `nosuid,nodev` and private to that user.
+Mounted by root, the filesystem serves other users and allows setuid files, as a container's root needs, raises the kernel's read-ahead for the mount from 128 KiB to 1 MiB, and lifts the kernel's 1% cap on dirty pages for the mount. If the server itself runs under a memory limit, the cap is a quarter of that limit instead: programs under the same limit could otherwise fill it with dirty pages that the server then has no memory to write back. The limit is read when the mount is made, so set it before. Mounted by anyone else it is `nosuid,nodev` and private to that user.
 
 ## A filesystem that is always there
 

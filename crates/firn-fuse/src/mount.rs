@@ -86,11 +86,51 @@ fn widen(at: &Path) {
     let Some(device) = device else {
         return;
     };
+    // programs under one memory limit with us can fill it with dirty
+    // pages, and then we find no memory to write them back
+    let (cap, value) = match memory_limit() {
+        None => ("max_ratio", "100".to_string()),
+        Some(limit) => ("max_bytes", (limit / 4).to_string()),
+    };
     // the second name is that of a mount backed by a device. not root:
     // both values stay
     for name in [device.clone(), format!("{device}-fuseblk")] {
-        let _ = fs::write(format!("/sys/class/bdi/{name}/max_ratio"), "100");
+        let _ = fs::write(format!("/sys/class/bdi/{name}/{cap}"), &value);
         let ahead = (crate::MAX_IO / 1024).to_string();
         let _ = fs::write(format!("/sys/class/bdi/{name}/read_ahead_kb"), ahead);
     }
+}
+
+/// smallest one set on a control group this process is in. None: only
+/// the machine's memory
+fn memory_limit() -> Option<u64> {
+    let groups = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let limits = groups.lines().flat_map(|line| {
+        // number, controllers (none in version 2), path
+        let mut fields = line.splitn(3, ':').skip(1);
+        let (controllers, path) = (fields.next()?, fields.next()?);
+        let path = path.trim_start_matches('/');
+        if controllers.is_empty() {
+            let group = Path::new("/sys/fs/cgroup").join(path);
+            return (group.ancestors())
+                .filter_map(|group| read_number(&group.join("memory.max"), ""))
+                .min();
+        }
+        if !controllers.split(',').any(|name| name == "memory") {
+            return None;
+        }
+        let top = Path::new("/sys/fs/cgroup/memory");
+        // inside a container its own group may be the top one
+        ([top.join(path), top.to_path_buf()].iter())
+            .find_map(|group| read_number(&group.join("memory.stat"), "hierarchical_memory_limit "))
+    });
+    let all = read_number(Path::new("/proc/meminfo"), "MemTotal:")? << 10;
+    limits.min().filter(|limit| *limit < all)
+}
+
+/// first number after `name`, at the start of a line
+fn read_number(file: &Path, name: &str) -> Option<u64> {
+    let text = fs::read_to_string(file).ok()?;
+    let rest = text.lines().find_map(|line| line.strip_prefix(name))?;
+    rest.split_whitespace().next()?.parse().ok()
 }

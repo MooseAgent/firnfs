@@ -261,6 +261,13 @@ impl<D: Disk> Store<D> {
         &&& forall|a: int| #[trigger] old.named(a) ==> self.named(a) && self.device().body[a] == old.device().body[a]
     }
 
+    /// since `old`: bytes it named are unchanged, named still or not. a
+    /// checkpoint does no less, and only a write after it can do more
+    pub open(super) spec fn leaves(&self, old: &Self) -> bool {
+        &&& self.device().body.len() == old.device().body.len()
+        &&& forall|a: int| #[trigger] old.named(a) ==> self.device().body[a] == old.device().body[a]
+    }
+
     /// a write into bytes nothing named
     pub(super) proof fn fresh_write_keeps(&self, old: &Self, run: Extent)
         requires
@@ -304,7 +311,7 @@ impl<D: Disk> Store<D> {
     /// pieces located in `old` read the same now
     pub proof fn located_stays(&self, old: &Self, pieces: Seq<Piece>)
         requires
-            self.keeps(old),
+            self.leaves(old),
             fits(pieces, old.device().body.len()),
             drawn_from(pieces, old.names()),
         ensures
@@ -972,6 +979,7 @@ impl<D: Disk> Store<D> {
             final(self).inv(),
             done is Ok ==> !final(self).failed() && final(self)@ == old(self)@ && replay(final(self).durable())
                 == Some(final(self)@) && final(self).pending() == Seq::<SpecOp>::empty(),
+            !final(self).failed() ==> final(self).leaves(old(self)),
     {
         let ghost (durable, flushing) = (self.durable(), self.flushing());
         let ghost tree = self@;

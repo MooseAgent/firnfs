@@ -118,6 +118,7 @@ impl<D: Disk> Store<D> {
             match done {
                 Ok(()) => {
                     &&& !final(self).failed()
+                    &&& final(self).leaves(old(self))
                     &&& final(self).idle()
                     &&& final(self)@ == old(self)@
                     &&& replay(final(self).durable()) == Some(final(self)@)
@@ -126,6 +127,7 @@ impl<D: Disk> Store<D> {
                 },
                 Err(StoreError::LogFull) | Err(StoreError::BadPlan) => {
                     &&& !final(self).failed()
+                    &&& final(self).leaves(old(self))
                     &&& final(self)@ == old(self)@
                     &&& final(self).durable() == old(self).durable() + old(self).flushing()
                     &&& final(self).pending() == old(self).pending()
@@ -154,6 +156,7 @@ impl<D: Disk> Store<D> {
             match done {
                 Ok(()) => {
                     &&& !final(self).failed()
+                    &&& final(self).leaves(old(self))
                     &&& final(self).idle()
                     &&& final(self)@ == old(self)@
                     &&& replay(final(self).durable()) == Some(final(self)@)
@@ -162,6 +165,7 @@ impl<D: Disk> Store<D> {
                 },
                 Err(StoreError::LogFull) | Err(StoreError::BadPlan) => {
                     &&& !final(self).failed()
+                    &&& final(self).leaves(old(self))
                     &&& final(self)@ == old(self)@
                     &&& final(self).durable() == old(self).durable()
                     &&& final(self).flushing() == old(self).flushing()
@@ -172,6 +176,7 @@ impl<D: Disk> Store<D> {
     {
         // whatever is being built beside: this comes first
         self.draft = None;
+        let ghost alone = *self;
         let ghost body = self.disk.model().body;
         proof {
             self.no_draft_rests(self.disk.model());
@@ -189,6 +194,7 @@ impl<D: Disk> Store<D> {
             assert(hash.fed() =~= log@);
             assert(none + log@ =~= log@);
             assert(log_in(body, (1 - self.head.half) as u64, 0) =~= none);
+            assert(forall|a: int| #[trigger] old(self).named(a) ==> alone.named(a));
         }
         match self.finish_beside(image, log.as_slice(), 0, hash, Ghost(none), Ghost(ops), Ghost(allowed)) {
             Ok(_) => Ok(()),
@@ -223,8 +229,10 @@ impl<D: Disk> Store<D> {
                     let (was, now) = (old(self).disk.model().body, final(self).disk.model().body);
                     let at = old(self).spare_at();
                     &&& !final(self).failed
+                    &&& final(self).leaves(old(self))
                     &&& !final(self).flying
                     &&& final(self).disk.model().quiet()
+                    &&& final(self).image == old(self).image
                     &&& final(self).head == old(self).head
                     &&& final(self).layout == old(self).layout
                     &&& final(self).draft is None
@@ -293,6 +301,7 @@ impl<D: Disk> Store<D> {
             match done {
                 Ok(_) => {
                     &&& !final(self).failed()
+                    &&& final(self).leaves(old(self))
                     &&& final(self).idle()
                     &&& final(self)@ == old(self)@
                     &&& replay(final(self).durable()) == Some(final(self)@)

@@ -742,6 +742,7 @@ impl<D: Disk> Store<D> {
             final(self).durable() == old(self).durable(),
             final(self).flushing() == old(self).flushing(),
             final(self).pending() == old(self).pending(),
+            !old(self).failed() ==> final(self).keeps(old(self)),
             behind matches Ok(behind) ==> behind.inv(),
     {
         if self.failed {
@@ -790,7 +791,7 @@ impl<D: Disk> Store<D> {
             final(self).inv(),
             done is Ok ==> !final(self).failed() && replay(final(self).durable()) == Some(final(self)@)
                 && final(self).pending() == Seq::<SpecOp>::empty(),
-            !final(self).failed() ==> final(self)@ == old(self)@,
+            !final(self).failed() ==> final(self)@ == old(self)@ && final(self).leaves(old(self)),
     {
         let ghost (durable, flushing, now) = (self.durable(), self.flushing(), self@);
         self.adopt_within(
@@ -824,7 +825,7 @@ impl<D: Disk> Store<D> {
                 &&& replay(final(self).durable()) == Some(final(self)@)
                 &&& final(self).pending() == Seq::<SpecOp>::empty()
             },
-            !final(self).failed() ==> final(self)@ == old(self)@,
+            !final(self).failed() ==> final(self)@ == old(self)@ && final(self).leaves(old(self)),
     {
         if self.drain().is_err() {
             return Err(StoreError::Io);
@@ -852,7 +853,7 @@ impl<D: Disk> Store<D> {
                 &&& replay(final(self).durable()) == Some(final(self)@)
                 &&& final(self).pending() == Seq::<SpecOp>::empty()
             },
-            !final(self).failed() ==> final(self)@ == old(self)@,
+            !final(self).failed() ==> final(self)@ == old(self)@ && final(self).leaves(old(self)),
     {
         hide(Store::inv);
         let ghost rested = *self;
@@ -872,6 +873,7 @@ impl<D: Disk> Store<D> {
         let ghost (body, all, first) = (self.disk.model().body, self.all(), draft.log@);
         proof {
             assert(all == rested.all());
+            assert(forall|a: int| #[trigger] rested.named(a) ==> self.named(a));
             Self::same_past(rested.draft, self.layout, self.head.half, self.image, all, self.disk.model(), draft);
         }
         let parked = draft.log.len() as u64;
@@ -932,6 +934,7 @@ impl<D: Disk> Store<D> {
             match done {
                 Ok(_) => {
                     &&& !final(self).failed()
+                    &&& final(self).leaves(old(self))
                     &&& final(self).idle()
                     &&& final(self)@ == old(self)@
                     &&& replay(final(self).durable()) == Some(final(self)@)
@@ -961,6 +964,7 @@ impl<D: Disk> Store<D> {
                 }
             }
             assert(log_in(now, other, len) =~= first + delta@);
+            assert(forall|a: int| #[trigger] old(self).named(a) ==> self.named(a));
         }
         self.turn(image, len, hash, Ghost(ops), Ghost(allowed))
     }

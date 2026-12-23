@@ -4,7 +4,8 @@
 #   sudo suites/xfstests.sh <firnfs binary> [arguments of check, or -g quick]
 #
 # Fails if a test fails that xfstests.known does not list. Adds the users the
-# tests want and links /sbin/mount.fuse.firnfs: for a machine to throw away.
+# tests want, links /sbin/mount.fuse.firnfs and turns cores off: for a machine
+# to throw away.
 # Results stay in the cache.
 . "$(dirname "$0")/rig.sh"
 
@@ -59,7 +60,9 @@ cd "$suite"
 # server that has it to leave
 twice=generic/409,generic/410,generic/411,generic/732
 [ $# -gt 0 ] || set -- -g quick -e "$twice"
-# some tests end in a signal on purpose, and a core file is a failure
+# some tests end in a signal on purpose, and a core is taken for a failure.
+# a handler gets one whatever the limit
+sysctl -qw kernel.core_pattern=core
 ulimit -c 0
 # CI ignores SIGPIPE, and tests count on it
 env --default-signal=PIPE ./check "$@" >"$work/log" 2>&1 || true

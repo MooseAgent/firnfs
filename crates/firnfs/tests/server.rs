@@ -167,11 +167,24 @@ fn a_block_device_is_taken_whole_and_not_by_accident() {
     assert!(firnfs(&["mkfs", name, "--force"]).0);
     bench.image = name.into();
     bench.mount();
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert!(mounts.contains(" - fuseblk.firnfs "), "{mounts}");
     fs::write(bench.mnt().join("file"), vec![7; 1 << 20]).unwrap();
+    // the server is told, and what follows is a crash
+    assert!(Command::new("sync").status().unwrap().success());
+    bench.kill();
+    bench.mount();
+    assert_eq!(
+        fs::read(bench.mnt().join("file")).unwrap(),
+        vec![7; 1 << 20]
+    );
     let (done, said) = firnfs(&["mkfs", name, "--force"]);
     assert!(!done && said.contains("busy"), "{said}");
+    // umount waits for the last commit: whoever opens the device next has it
+    fs::write(bench.mnt().join("last"), "x").unwrap();
     bench.unmount();
     bench.mount();
+    assert_eq!(fs::read(bench.mnt().join("last")).unwrap(), b"x");
     let kept = fs::read(bench.mnt().join("file")).unwrap();
     assert_eq!(kept, vec![7; 1 << 20]);
     bench.unmount();

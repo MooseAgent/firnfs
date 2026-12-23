@@ -51,6 +51,8 @@ pub const OPENDIR: u32 = 27;
 pub const READDIR: u32 = 28;
 pub const RELEASEDIR: u32 = 29;
 pub const FSYNCDIR: u32 = 30;
+pub const DESTROY: u32 = 38;
+pub const SYNCFS: u32 = 50;
 pub const CREATE: u32 = 35;
 pub const INTERRUPT: u32 = 36;
 pub const IOCTL: u32 = 39;
@@ -90,6 +92,8 @@ pub fn opcode_name(opcode: u32) -> Option<&'static str> {
         READDIR => "readdir",
         RELEASEDIR => "releasedir",
         FSYNCDIR => "fsyncdir",
+        DESTROY => "destroy",
+        SYNCFS => "syncfs",
         31 => "getlk",
         32 => "setlk",
         33 => "setlkw",
@@ -97,7 +101,6 @@ pub fn opcode_name(opcode: u32) -> Option<&'static str> {
         CREATE => "create",
         INTERRUPT => "interrupt",
         37 => "bmap",
-        38 => "destroy",
         IOCTL => "ioctl",
         40 => "poll",
         BATCH_FORGET => "batch_forget",
@@ -106,7 +109,6 @@ pub fn opcode_name(opcode: u32) -> Option<&'static str> {
         RENAME2 => "rename2",
         46 => "lseek",
         47 => "copy_file_range",
-        50 => "syncfs",
         51 => "tmpfile",
         52 => "statx",
         _ => return None,

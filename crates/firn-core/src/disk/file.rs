@@ -8,15 +8,13 @@ use super::{Crashed, Disk, IoError, Pending};
 use crate::wire::{get_head, HEAD_LEN};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Seek, SeekFrom};
-use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::path::Path;
 use std::sync::Arc;
 use vstd::prelude::*;
 
 /// own block per slot: no tearing neighbours
 const SLOT: u64 = 4096;
-
-const O_EXCL: i32 = 0o200;
 
 /// partition tables and filesystems have their marks in here
 const SIGNED: usize = 128 << 10;
@@ -160,14 +158,7 @@ impl Reader {
 } // verus!
 impl FileDisk {
     pub fn open(path: &Path) -> io::Result<FileDisk> {
-        // not a device that is mounted or part of another
-        let alone = match std::fs::metadata(path)?.file_type().is_block_device() {
-            true => O_EXCL,
-            false => 0,
-        };
-        let mut file = (OpenOptions::new().read(true).write(true))
-            .custom_flags(alone)
-            .open(path)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         file.try_lock().map_err(|e| match e {
             TryLockError::WouldBlock => {
                 io::Error::new(io::ErrorKind::WouldBlock, "image in use by another process")

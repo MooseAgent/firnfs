@@ -1055,6 +1055,9 @@ impl Serve for Mount {
                 }
                 self.engine.fsync().map_err(errno)
             }
+            // whatever the durability: somebody asked for this one
+            Op::Syncfs => self.engine.commit().map_err(errno),
+            Op::Destroy => self.engine.rest().map_err(errno),
             Op::Fallocate(range) => self.fallocate(header, &range),
             // ENOSYS: kernel stops asking, checks listings by mtime
             Op::Opendir | Op::Releasedir(_) => Err(libc::ENOSYS),

@@ -1,4 +1,5 @@
 mod attr;
+mod claim;
 mod control;
 mod engine;
 mod fuse;
@@ -10,6 +11,7 @@ mod serve;
 mod tally;
 mod tar;
 
+use claim::Claim;
 use engine::check::{Checked, Place};
 use firn_core::disk::FileDisk;
 use firn_core::model::{Edit, Meta, Op, Vol, BLOCK, ROOT, SCRATCH};
@@ -160,10 +162,13 @@ fn check(at: &Path) -> Result<(), Failure> {
     let mut step: Box<dyn FnMut(Place) -> Result<Checked, Failure>> = match at.is_dir() {
         true => Box::new(|from| Ok(control::check(at, from)?)),
         false => {
-            let engine = serve::engine(at)?;
+            let (engine, claim) = serve::engine(at)?;
             // the log and its second copy, by their digest
             engine.rest()?;
-            Box::new(move |from| Ok(engine.check(from)))
+            Box::new(move |from| {
+                let _held = &claim;
+                Ok(engine.check(from))
+            })
         }
     };
     let (mut next, mut blocks, mut damaged) = (Some(Place::default()), 0, 0);
@@ -187,7 +192,12 @@ fn stats(mountpoint: &Path) -> Result<(), Failure> {
 }
 
 fn take(device: &str, force: bool) -> Result<(), Failure> {
-    let disk = serve::released(|| FileDisk::device(Path::new(device), force));
+    let at = Path::new(device);
+    let claim = serve::released(|| Claim::on(at));
+    let disk = match &claim {
+        Ok(_) => serve::released(|| FileDisk::device(at, force)),
+        Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+    };
     mkfs(device, disk)
 }
 

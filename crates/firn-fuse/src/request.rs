@@ -80,6 +80,10 @@ pub enum Op<'a> {
     },
     Releasedir(ReleaseIn),
     Fsyncdir,
+    /// only for a mount backed by a device, as the next
+    Syncfs,
+    /// last request: `umount` waits for the answer
+    Destroy,
     /// restricted ioctl. reply carries up to `out_size`
     Ioctl {
         cmd: u32,
@@ -231,6 +235,8 @@ pub fn decode<'a>(opcode: u32, fixed: &[u8], rest: &'a [u8]) -> Option<Op<'a>> {
         },
         RELEASEDIR => Op::Releasedir(read(fixed)?),
         FSYNCDIR => Op::Fsyncdir,
+        SYNCFS => Op::Syncfs,
+        DESTROY => Op::Destroy,
         IOCTL => {
             let args: IoctlIn = read(fixed)?;
             Op::Ioctl {

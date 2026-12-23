@@ -1,11 +1,12 @@
 //! the mount command: its options, and how the server lives beside the host
 
+use crate::claim::Claim;
 use crate::engine::{Durability, Engine, Tuning};
 use crate::fuse::Mount;
 use crate::log::{say, to_syslog};
 use crate::{parse_size, volume, Failure, USAGE};
 use firn_core::disk::FileDisk;
-use firn_core::model::Vol;
+use firn_core::model::{Vol, BLOCK};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::zeroed;
@@ -53,7 +54,18 @@ const FLAGS: &[&str] = &[
 
 /// theirs alone
 const IGNORED: &[&str] = &[
-    "defaults", "auto", "noauto", "nofail", "_netdev", "user", "users", "nouser",
+    "defaults",
+    "auto",
+    "noauto",
+    "nofail",
+    "_netdev",
+    "user",
+    "users",
+    "nouser",
+    // reads move no access time, whatever is asked
+    "strictatime",
+    "lazytime",
+    "nolazytime",
 ];
 
 impl Options {
@@ -162,6 +174,7 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
         depended_on();
     }
     let named = |e: &dyn std::fmt::Display| format!("cannot mount {}: {e}", image.display());
+    let claim = released(|| Claim::on(image)).map_err(|e| named(&e))?;
     let engine = Engine::open(
         || released(|| FileDisk::open(image)),
         options.durability,
@@ -174,9 +187,13 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
             return Err(named(&format!("it has no volume {vol}")).into());
         }
     }
-    let flags = mount_flags(image, privileged, &options.flags);
+    // the kernel makes the device its own then: it tells of sync and
+    // syncfs, and umount waits for the last commit
+    let backed = privileged && claim.is_device();
+    let flags = mount_flags(image, privileged, backed, &options.flags);
     // resolved first: a path below the mount is a request to us
     let at = (mountpoint.canonicalize()).map_err(|e| format!("{}: {e}", mountpoint.display()))?;
+    let _claim = (!backed).then_some(claim);
     let dev = firn_fuse::mount(&at, &flags)?;
     signals.watch(engine.clone(), at);
     ready(starter);
@@ -187,22 +204,24 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
 }
 
 /// the filesystem of an image that is not mounted
-pub fn engine(image: &Path) -> Result<Arc<Engine>, Failure> {
+pub fn engine(image: &Path) -> Result<(Arc<Engine>, Claim), Failure> {
     let options = Options::default();
+    let failed = |e: &dyn std::fmt::Display| format!("cannot open {}: {e}", image.display());
+    let claim = released(|| Claim::on(image)).map_err(|e| failed(&e))?;
     let engine = Engine::open(
         || released(|| FileDisk::open(image)),
         options.durability,
         true,
         options.tuning,
     );
-    engine.map_err(|e| format!("cannot open {}: {e}", image.display()).into())
+    Ok((engine.map_err(|e| failed(&e))?, claim))
 }
 
 /// umount(8) returns before the server's last commit
 const LEAVING: Duration = Duration::from_secs(10);
 
-/// an image is locked by its server, a device is held
-pub fn released(open: impl Fn() -> io::Result<FileDisk>) -> io::Result<FileDisk> {
+/// an image is locked by its server, a device is claimed
+pub fn released<T>(open: impl Fn() -> io::Result<T>) -> io::Result<T> {
     let start = Instant::now();
     loop {
         match open() {
@@ -218,7 +237,7 @@ pub fn released(open: impl Fn() -> io::Result<FileDisk>) -> io::Result<FileDisk>
 }
 
 /// kernel checks permissions. root's mount serves container roots
-fn mount_flags(image: &Path, privileged: bool, asked: &[String]) -> String {
+fn mount_flags(image: &Path, privileged: bool, backed: bool, asked: &[String]) -> String {
     let source = image.canonicalize().unwrap_or_else(|_| image.to_path_buf());
     let source = source
         .to_string_lossy()
@@ -229,6 +248,9 @@ fn mount_flags(image: &Path, privileged: bool, asked: &[String]) -> String {
         false => "nosuid,nodev",
     };
     let mut flags = format!("fsname={source},subtype=firnfs,default_permissions,{rights}");
+    if backed {
+        flags.push_str(&format!(",blkdev,blksize={BLOCK}"));
+    }
     for flag in asked {
         flags.push(',');
         flags.push_str(flag);

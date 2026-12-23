@@ -1003,6 +1003,7 @@ impl Serve for Mount {
                 Ok(())
             }
             Op::Write { args, data } => {
+                self.engine.admit(data.len());
                 let (vol, ino) = match self.key(id)? {
                     Key::Intake { vol } => {
                         self.take(vol, &args, data)?;

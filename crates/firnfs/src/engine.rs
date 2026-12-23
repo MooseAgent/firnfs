@@ -2,6 +2,7 @@
 
 pub mod check;
 mod compact;
+mod pace;
 mod upkeep;
 
 use crate::handles::{Handles, Key, Room};
@@ -13,6 +14,7 @@ use firn_core::store::{heal, Store, StoreError, REMOVAL_KEEPS};
 use firn_core::stored::{StoredEdit, StoredOp};
 use firn_core::tree::{Block, Body, File, Node, Volume};
 use firn_fuse::Kernel;
+use pace::Pace;
 use std::collections::BTreeSet;
 use std::io;
 use std::ops::{ControlFlow, Range};
@@ -44,6 +46,7 @@ pub struct Engine {
     /// see `Engine::key`
     shared: bool,
     reader: Reader,
+    pace: Arc<Pace>,
     epoch: Arc<Epoch>,
     /// wakes the compactor
     due: SyncSender<()>,
@@ -224,6 +227,7 @@ impl Engine {
             durability,
             shared,
             reader,
+            pace: Arc::default(),
             epoch,
             due,
             leaving: AtomicBool::new(false),
@@ -336,9 +340,14 @@ impl Engine {
         change(&mut self.lock())
     }
 
+    /// before a write of `len`, with no lock held
+    pub fn admit(&self, len: usize) {
+        self.pace.admit(len);
+    }
+
     pub fn fsync(&self) -> Result<(), StoreError> {
         match self.durability {
-            Durability::Strict => self.commit(),
+            Durability::Strict => self.pace.called(|| self.commit()),
             Durability::Relaxed => Ok(()),
         }
     }

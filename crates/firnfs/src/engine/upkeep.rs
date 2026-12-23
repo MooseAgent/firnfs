@@ -33,11 +33,13 @@ impl Engine {
         let _turn = self.turn();
         // unhashed data rides first flush, second round commits it
         for _ in 0..2 {
+            let flush = self.pace.flush();
             let Some(ticket) = self.lock().store.seal()? else {
                 break;
             };
             let partial = ticket.partial();
             self.land(ticket)?;
+            self.pace.landed(flush);
             if !partial {
                 break;
             }
@@ -110,10 +112,10 @@ impl Engine {
     }
 
     pub(super) fn spawn_upkeep(self: &Arc<Self>, every: Duration) {
-        let engine = Arc::downgrade(self);
+        let (engine, pace) = (Arc::downgrade(self), self.pace.clone());
         let mut pause = (0, 0);
         thread::spawn(move || loop {
-            thread::sleep(every);
+            pace.pause(every);
             let Some(engine) = engine.upgrade() else {
                 return;
             };

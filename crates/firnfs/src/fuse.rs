@@ -915,14 +915,16 @@ impl Serve for Mount {
                     }
                     key => within(key)?,
                 };
-                let mut state = self.engine.lock();
                 let fsetid = args.io_flags & WRITE_KILL_SUIDGID == 0;
-                // from the page cache: kernel stamped, sends the stamp itself
-                let time = match args.io_flags & WRITE_CACHE {
-                    0 => now(),
-                    _ => state.node(vol, ino).ok_or(libc::ENOENT)?.meta.mtime,
-                };
-                (state.write(vol, ino, args.offset, data, time, fsetid)).map_err(errno)?;
+                let written = self.engine.with_space(|state| {
+                    // from the page cache: kernel stamped, sends the stamp itself
+                    let time = match args.io_flags & WRITE_CACHE {
+                        0 => now(),
+                        _ => state.node(vol, ino).map_or(0, |node| node.meta.mtime),
+                    };
+                    state.write(vol, ino, args.offset, data, time, fsetid)
+                });
+                written.map_err(errno)?;
                 out.put(&WriteOut {
                     size: data.len() as u32,
                     padding: 0,

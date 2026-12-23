@@ -53,6 +53,8 @@ pub struct State {
     released: u64,
     /// nodes of volumes dropped since: it leaves their records out
     unlogged: u64,
+    /// removed, and the kernel has not let go of them yet
+    lingering: u64,
     /// checkpoints, and nanoseconds every request waited for them
     paused: [u64; 2],
     epoch: Arc<Epoch>,
@@ -73,6 +75,10 @@ impl Default for Tuning {
         }
     }
 }
+
+/// how long a removed file may keep its blocks from a writer
+const LINGER: Duration = Duration::from_millis(2);
+const LINGERS: u32 = 10;
 
 /// a holder is done in microseconds, a sleeper wakes across cores
 const SPIN: Duration = Duration::from_micros(50);
@@ -126,6 +132,7 @@ impl Engine {
             stuck: 0,
             released: 0,
             unlogged: 0,
+            lingering: 0,
             paused: [0; 2],
             epoch: epoch.clone(),
         };
@@ -226,7 +233,27 @@ impl Engine {
     pub fn reap_if_unreferenced(&self, state: &mut State, vol: Vol, ino: Ino) {
         if !self.handles().holds(Key::Node { vol, ino }) {
             state.reap_if_orphan(vol, ino);
+        } else if state.orphan(vol, ino) {
+            state.lingering += 1;
         }
+    }
+
+    /// a file removed just now gives its blocks back when the kernel's
+    /// message arrives: a change refused for space waits a little for it
+    pub fn with_space<T>(
+        &self,
+        mut change: impl FnMut(&mut State) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        for _ in 0..LINGERS {
+            let mut state = self.lock();
+            match change(&mut state) {
+                Err(StoreError::NoSpace) if state.lingering > 0 => {}
+                done => return done,
+            }
+            drop(state);
+            thread::sleep(LINGER);
+        }
+        change(&mut self.lock())
     }
 
     pub fn fsync(&self) -> Result<(), StoreError> {
@@ -509,6 +536,7 @@ impl State {
         if self.orphan(vol, ino) {
             // failure: next mount reaps
             let _ = self.edit(vol, Edit::Reap { ino });
+            self.lingering = self.lingering.saturating_sub(1);
         }
     }
 

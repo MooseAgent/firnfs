@@ -63,13 +63,14 @@ twice=generic/409,generic/410,generic/411,generic/732
 ulimit -c 0
 # CI ignores SIGPIPE, and tests count on it
 env --default-signal=PIPE ./check "$@" >"$work/log" 2>&1 || true
-awk '/output mismatch|\[failed|^_check|damaged/ { shown = 12 } shown-- > 0' "$work/log"
-# what the kernel had to say, where a test failed for that
-for said in $(sed -n 's/^Failures: //p' "$work/log"); do
-    said=$cache/results/$said.dmesg
-    [ -f "$said" ] && { echo "$said:"; grep -m1 -A25 -E 'WARNING:|BUG:|Oops|INFO:' "$said" || tail -5 "$said"; }
+failures=$(sed -n 's/^Failures: //p' "$work/log" | tr ' ' '\n' | awk NF)
+# what check said of each, and what the kernel said where it failed for that
+for name in $failures; do
+    awk -v name="$name" '/^generic/ { on = $1 == name } on' "$work/log" | head -14
+    said=$cache/results/$name.dmesg
+    [ ! -f "$said" ] || grep -m1 -A25 -E 'WARNING:|BUG:|Oops|INFO:' "$said" || tail -5 "$said"
 done
 grep -E '^(Failed|Passed)' "$work/log"
 count() { sed -n "s/^$1: //p" "$work/log" | wc -w; }
 echo "$(($(count Ran) - $(count 'Not run'))) apply here"
-sed -n 's/^Failures: //p' "$work/log" | tr ' ' '\n' | awk NF | judge "$here/xfstests.known"
+echo "$failures" | judge "$here/xfstests.known"

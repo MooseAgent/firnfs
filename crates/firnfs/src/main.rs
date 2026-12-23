@@ -19,6 +19,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
+       firnfs mkfs <device> [--force]
        firnfs mount <image> <mountpoint> [options]
        firnfs fork <mountpoint> <volume> [<new volume>]
        firnfs seal <mountpoint> <volume>
@@ -30,7 +31,9 @@ usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
        firnfs probe <image>
 
 mkfs   creates <image> holding volume 1, empty, and writes every byte
-       of the image once; --sparse skips that and leaves writes slower
+       of the image once; --sparse skips that and leaves writes slower;
+       a block device is taken whole, and only with --force if there is
+       data at its start
 mount  serves <image> at <mountpoint> until it is unmounted; each
        volume is a directory there, named by its number; SIGTERM
        unmounts it
@@ -87,8 +90,10 @@ fn main() -> ExitCode {
     let (name, args) = args.split_first().unwrap_or((&"firnfs", &[]));
     let done = match args {
         args if name.ends_with("mount.fuse.firnfs") => serve::helper(args),
-        ["mkfs", image, size] => mkfs(Path::new(image), size, false),
-        ["mkfs", image, size, "--sparse"] => mkfs(Path::new(image), size, true),
+        ["mkfs", device] => mkfs(device, FileDisk::device(Path::new(device), false)),
+        ["mkfs", device, "--force"] => mkfs(device, FileDisk::device(Path::new(device), true)),
+        ["mkfs", image, size] => create(image, size, false),
+        ["mkfs", image, size, "--sparse"] => create(image, size, true),
         ["mount", image, mountpoint, options @ ..] => {
             serve::mount(Path::new(image), Path::new(mountpoint), options)
         }
@@ -181,10 +186,14 @@ fn stats(mountpoint: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
-    let disk = FileDisk::create(image, parse_size(size)?, sparse)?;
-    let mut store =
-        Store::format(disk).map_err(|e| format!("cannot format {}: {e}", image.display()))?;
+fn create(image: &str, size: &str, sparse: bool) -> Result<(), Failure> {
+    let disk = FileDisk::create(Path::new(image), parse_size(size)?, sparse);
+    mkfs(image, disk)
+}
+
+fn mkfs(image: &str, disk: std::io::Result<FileDisk>) -> Result<(), Failure> {
+    let failed = |e: &dyn std::fmt::Display| format!("cannot format {image}: {e}");
+    let mut store = Store::format(disk.map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
     // root to whoever made the image
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let now = attr::now();
@@ -206,12 +215,8 @@ fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
         edit: Edit::SetMeta { ino: ROOT, meta },
     };
     for op in [fork, own] {
-        store
-            .mutate(&op)
-            .map_err(|e| format!("cannot format {}: {e}", image.display()))?;
+        store.mutate(&op).map_err(|e| failed(&e))?;
     }
-    store
-        .commit()
-        .map_err(|e| format!("cannot format {}: {e}", image.display()))?;
+    store.commit().map_err(|e| failed(&e))?;
     Ok(())
 }

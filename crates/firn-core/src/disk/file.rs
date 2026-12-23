@@ -7,14 +7,19 @@ use super::DiskView;
 use super::{Crashed, Disk, IoError, Pending};
 use crate::wire::{get_head, HEAD_LEN};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io;
-use std::os::unix::fs::FileExt;
+use std::io::{self, Seek, SeekFrom};
+use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use vstd::prelude::*;
 
 /// own block per slot: no tearing neighbours
 const SLOT: u64 = 4096;
+
+const O_EXCL: i32 = 0o200;
+
+/// partition tables and filesystems have their marks in here
+const SIGNED: usize = 128 << 10;
 
 /// a head is twice in its block, half a block apart
 const AGAIN: usize = SLOT as usize / 2;
@@ -155,14 +160,23 @@ impl Reader {
 } // verus!
 impl FileDisk {
     pub fn open(path: &Path) -> io::Result<FileDisk> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        // not a device that is mounted or part of another
+        let alone = match std::fs::metadata(path)?.file_type().is_block_device() {
+            true => O_EXCL,
+            false => 0,
+        };
+        let mut file = (OpenOptions::new().read(true).write(true))
+            .custom_flags(alone)
+            .open(path)?;
         file.try_lock().map_err(|e| match e {
             TryLockError::WouldBlock => {
                 io::Error::new(io::ErrorKind::WouldBlock, "image in use by another process")
             }
             TryLockError::Error(e) => e,
         })?;
-        let cap = file.metadata()?.len().checked_sub(BODY_AT).ok_or_else(|| {
+        // a device's metadata has no length
+        let len = file.seek(SeekFrom::End(0))?;
+        let cap = len.checked_sub(BODY_AT).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "image smaller than its head blocks",
@@ -171,6 +185,23 @@ impl FileDisk {
         let stage = Stage::new(file);
         let writer = Some(Writer::start(&stage));
         Ok(FileDisk { stage, cap, writer })
+    }
+
+    /// a device as large as it is. what it holds is lost
+    pub fn device(path: &Path, force: bool) -> io::Result<FileDisk> {
+        let kind = std::fs::metadata(path)?.file_type();
+        if !kind.is_block_device() {
+            let text = "a size is needed: only a block device has one already";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+        }
+        let disk = Self::open(path)?;
+        let mut first = vec![0; SIGNED];
+        let holds = disk.stage.read(0, &mut first).is_ok() && first.iter().any(|byte| *byte != 0);
+        if holds && !force {
+            let text = "it holds data; --force writes over it";
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, text));
+        }
+        Ok(disk)
     }
 
     /// non-sparse: host fs slow on first write per block

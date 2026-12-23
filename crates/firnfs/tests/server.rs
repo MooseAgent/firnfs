@@ -116,3 +116,63 @@ fn a_privileged_server_is_the_last_to_be_killed_for_memory() {
         .unwrap();
     assert_eq!(adjusted.trim(), "-1000");
 }
+
+/// a loop device, given back on drop
+struct Loop(String);
+
+impl Loop {
+    /// None: not allowed to
+    fn over(image: &Path) -> Option<Loop> {
+        let made = Command::new("losetup")
+            .args(["--show", "-f"])
+            .arg(image)
+            .output()
+            .ok()
+            .filter(|made| made.status.success())?;
+        let name = String::from_utf8(made.stdout).unwrap();
+        Some(Loop(name.trim().to_string()))
+    }
+}
+
+impl Drop for Loop {
+    fn drop(&mut self) {
+        let _ = Command::new("losetup").args(["-d", &self.0]).status();
+    }
+}
+
+#[test]
+fn a_block_device_is_taken_whole_and_not_by_accident() {
+    let Some(mut bench) = Bench::new("device") else {
+        return;
+    };
+    let backing = bench.root.join("backing");
+    File::create(&backing).unwrap().set_len(96 << 20).unwrap();
+    let Some(device) = Loop::over(&backing) else {
+        return;
+    };
+    let firnfs = |args: &[&str]| {
+        let done = Command::new(env!("CARGO_BIN_EXE_firnfs"))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            done.status.success(),
+            String::from_utf8(done.stderr).unwrap(),
+        )
+    };
+    let name = device.0.as_str();
+    assert_eq!(firnfs(&["mkfs", name]), (true, String::new()));
+    let (done, said) = firnfs(&["mkfs", name]);
+    assert!(!done && said.contains("it holds data; --force"), "{said}");
+    assert!(firnfs(&["mkfs", name, "--force"]).0);
+    bench.image = name.into();
+    bench.mount();
+    fs::write(bench.mnt().join("file"), vec![7; 1 << 20]).unwrap();
+    let (done, said) = firnfs(&["mkfs", name, "--force"]);
+    assert!(!done && said.contains("busy"), "{said}");
+    bench.unmount();
+    bench.mount();
+    let kept = fs::read(bench.mnt().join("file")).unwrap();
+    assert_eq!(kept, vec![7; 1 << 20]);
+    bench.unmount();
+}

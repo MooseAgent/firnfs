@@ -439,7 +439,8 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
                     Err(StoreError::LogFull) => Ok(false),
                     Err(e) => Err(io(e)),
                 },
-                1 | 2 => store.commit().map(|()| true).map_err(io),
+                1 => store.commit().map(|()| true).map_err(io),
+                2 => store.rest().map(|()| true).map_err(io),
                 _ => pipeline(&mut rng, &mut store, &mut fresh, &mut trail).map(|()| false),
             };
             match outcome {

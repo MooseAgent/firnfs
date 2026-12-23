@@ -127,6 +127,9 @@ impl Engine {
         let epoch = Arc::new(Epoch::default());
         let mut store = Store::recover(disk)?;
         release_freed();
+        if store.torn() {
+            say("the newest commit is not whole on the image and is left out: usual after a power loss, a sign of damage otherwise");
+        }
         store.set_hash_budget(tuning.hash_budget);
         let next_ino = (store.vols().iter())
             .filter_map(|(_, volume)| volume.fs.nodes().last())
@@ -304,6 +307,12 @@ impl Engine {
             state.checkpoint()?;
         }
         Ok(())
+    }
+
+    /// last commit. what the image loses after it is told as damage
+    pub fn rest(&self) -> Result<(), StoreError> {
+        self.commit()?;
+        self.lock().store.rest()
     }
 
     fn spawn_committer(self: &Arc<Self>, every: Duration) {

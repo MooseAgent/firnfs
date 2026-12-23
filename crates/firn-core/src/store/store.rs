@@ -104,6 +104,8 @@ pub struct Store<D: Disk> {
     pub(super) data: Hasher,
     /// first I/O error. device untouched after
     pub(super) failed: bool,
+    /// recovery left out a batch that was not whole
+    pub(super) torn: bool,
     /// durable history: `base`, then `last`, batch `head` committed
     #[allow(dead_code)]
     pub(super) base: Ghost<Seq<SpecStoredOp>>,
@@ -812,6 +814,11 @@ impl<D: Disk> Store<D> {
     /// bytes one log half holds
     pub fn log_room(&self) -> u64 {
         self.layout.room
+    }
+
+    /// recovery left out the newest batch: it was not whole
+    pub fn torn(&self) -> bool {
+        self.torn
     }
 
     /// see `HASH_BUDGET`

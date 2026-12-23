@@ -20,6 +20,8 @@ pub enum StoreError {
     Unsupported,
     /// planner's history did not rebuild the volumes. nothing changed
     BadPlan,
+    /// a draft for a log that is no longer in use. nothing changed
+    Overtaken,
 }
 
 } // verus!
@@ -37,6 +39,7 @@ impl std::fmt::Display for StoreError {
             StoreError::Resized => "its size is not what mkfs made it",
             StoreError::Unsupported => "it uses a feature this firnfs does not know",
             StoreError::BadPlan => "the checkpoint planner is wrong about this filesystem, a bug",
+            StoreError::Overtaken => "another checkpoint came first",
         })
     }
 }

@@ -172,6 +172,8 @@ impl<D: Disk> Store<D> {
             assert(self.queue() =~= rides);
             Self::nothing_late_is_clear(self.layout, self.tip@);
             Self::nothing_late_is_clear(self.layout, rides);
+            assert(self.all() =~= old(self).all());
+            self.still_drafting(old(self), old(self).disk.model(), self.disk.model());
         }
         Ticket { store: self.id, serial: self.serial, pending: flush, partial }
     }
@@ -260,6 +262,7 @@ impl<D: Disk> Store<D> {
         let ghost logged = *self;
         proof {
             logged.log_write_keeps(old(self), at as int, tail@);
+            logged.log_write_keeps_draft(old(self), at as int, tail@);
         }
         let done = self.propose(tail.as_slice(), whole, Ghost(allowed));
         proof {
@@ -382,6 +385,7 @@ impl<D: Disk> Store<D> {
             }
             assert(self.all() =~= old(self).all());
             assert(held(moved, none));
+            self.still_drafting(old(self), written, moved);
         }
         Ok(())
     }
@@ -510,6 +514,9 @@ impl<D: Disk> Store<D> {
             final(self).data.fed() == old(self).data.fed(),
             final(self).budget == old(self).budget,
             final(self).waiting == old(self).waiting,
+            final(self).draft == old(self).draft,
+            final(self).layout == old(self).layout,
+            final(self).head.half == old(self).head.half,
     {
         let ghost d = self.disk.model();
         let ghost none = Seq::<SpecStoredOp>::empty();
@@ -549,6 +556,7 @@ impl<D: Disk> Store<D> {
         requires
             !old(self).failed,
             old(self).inv_on(before),
+            old(self).drafting(before),
             ({
                 let d = old(self).disk.model();
                 let next = old(self).next;
@@ -624,6 +632,8 @@ impl<D: Disk> Store<D> {
             }
             assert(self.queue() =~= sure + rides + fresh);
             assert(self.batch() =~= none);
+            assert(self.all() =~= old(self).all());
+            self.still_drafting(old(self), before, d);
         }
     }
 
@@ -749,6 +759,8 @@ impl<D: Disk> Store<D> {
                 Err(_) => final(self).failed(),
             },
     {
+        // contracts say enough
+        hide(Store::inv);
         let ghost none = Seq::<SpecOp>::empty();
         let ghost (durable, pending) = (self.durable() + self.flushing(), self.pending());
         self.drain()?;

@@ -4,6 +4,7 @@
 use super::crash::*;
 use super::error::StoreError;
 use super::image::Image;
+use super::layout::Layout;
 #[cfg(verus_keep_ghost)]
 use super::recovered::*;
 use super::store::*;
@@ -14,11 +15,11 @@ use crate::hash::Hasher;
 #[cfg(verus_keep_ghost)]
 use crate::model::replay;
 #[cfg(verus_keep_ghost)]
-use crate::model::{SpecOp, ROOT};
+use crate::model::{SpecOp, BLOCK};
 use crate::stored::SpecStoredOp;
 #[cfg(verus_keep_ghost)]
 use crate::stored::{resolve, resolve_all, runs};
-use crate::tree::{section, sections};
+use crate::tree::{section, sections, Volumes};
 #[cfg(verus_keep_ghost)]
 use crate::wire::dec_log_inverts_enc;
 #[cfg(verus_keep_ghost)]
@@ -28,82 +29,78 @@ use vstd::prelude::*;
 
 verus! {
 
-impl<D: Disk> Store<D> {
-    /// replays plan into fresh image, checks it. touches nothing
-    pub(super) fn rebuild(&self) -> (out: Result<(Image, Vec<u8>, Ghost<Seq<SpecStoredOp>>), StoreError>)
-        requires
-            self.inv(),
-            !self.failed,
-            !self.flying,
-        ensures
-            match out {
-                Ok((image, log, ops)) => {
-                    let body = self.disk.model().body;
-                    &&& image.inv(ops@, body)
-                    &&& image.layout() == self.layout
-                    &&& image.space(body) == self@
-                    &&& log@ == enc_log(ops@)
-                    &&& all_encodable(ops@)
-                    &&& log@.len() <= self.layout.room
-                },
-                Err(e) => e == StoreError::LogFull || e == StoreError::BadPlan,
+/// a history as short as it gets that ends in `from`: planned by
+/// unproved code, replayed into a fresh image, compared
+pub(super) fn restate(from: &Volumes, layout: Layout, Ghost(body): Ghost<Seq<u8>>) -> (out: Result<
+    (Image, Vec<u8>, Ghost<Seq<SpecStoredOp>>),
+    StoreError,
+>)
+    requires
+        from.inv(body),
+        layout.data_at + layout.blocks * BLOCK <= body.len() <= u64::MAX,
+    ensures
+        match out {
+            Ok((image, log, ops)) => {
+                &&& image.inv(ops@, body)
+                &&& image.layout() == layout
+                &&& image.space(body) == from.space(body)
+                &&& log@ == enc_log(ops@)
+                &&& all_encodable(ops@)
+                &&& log@.len() <= layout.room
             },
+            Err(e) => e == StoreError::LogFull || e == StoreError::BadPlan,
+        },
+{
+    let count = sections(from);
+    let mut image = Image::new(layout, Ghost(body));
+    let mut log: Vec<u8> = Vec::new();
+    let ghost mut ops = Seq::<SpecStoredOp>::empty();
+    let mut k = 0;
+    while k < count
+        invariant
+            image.inv(ops, body),
+            image.layout() == layout,
+            all_encodable(ops),
+            log@ == enc_log(ops),
+            log@.len() <= layout.room,
+        decreases count - k,
     {
-        let ghost body = self.disk.model().body;
-        let ghost mine = self.kept() + self.queue();
-        proof {
-            assert(self.all() =~= mine);
-            self.image.space_is_replay(mine, body);
-        }
-        let count = sections(self.image.vols());
-        let mut image = Image::new(self.layout, Ghost(body));
-        let mut log: Vec<u8> = Vec::new();
-        let ghost mut ops = Seq::<SpecStoredOp>::empty();
-        let mut k = 0;
-        while k < count
+        let steps = section(from, k);
+        let mut n = 0;
+        while n < steps.len()
             invariant
+                n <= steps.len(),
                 image.inv(ops, body),
-                image.layout() == self.layout,
+                image.layout() == layout,
                 all_encodable(ops),
                 log@ == enc_log(ops),
-                log@.len() <= self.layout.room,
-            decreases count - k,
+                log@.len() <= layout.room,
+            decreases steps.len() - n,
         {
-            let steps = section(self.image.vols(), k);
-            let mut n = 0;
-            while n < steps.len()
-                invariant
-                    n <= steps.len(),
-                    image.inv(ops, body),
-                    image.layout() == self.layout,
-                    all_encodable(ops),
-                    log@ == enc_log(ops),
-                    log@.len() <= self.layout.room,
-                decreases steps.len() - n,
-            {
-                let op = &steps[n];
-                match op_len(op) {
-                    Some(len) if len as u64 <= self.layout.room - log.len() as u64 => {},
-                    _ => return Err(StoreError::LogFull),
-                }
-                if image.absorb(op, Ghost(ops), Ghost(body)).is_err() {
-                    return Err(StoreError::BadPlan);
-                }
-                put_op(&mut log, op);
-                proof {
-                    assert(ops.push(op@).drop_last() =~= ops);
-                    ops = ops.push(op@);
-                }
-                n += 1;
+            let op = &steps[n];
+            match op_len(op) {
+                Some(len) if len as u64 <= layout.room - log.len() as u64 => {},
+                _ => return Err(StoreError::LogFull),
             }
-            k += 1;
+            if image.absorb(op, Ghost(ops), Ghost(body)).is_err() {
+                return Err(StoreError::BadPlan);
+            }
+            put_op(&mut log, op);
+            proof {
+                assert(ops.push(op@).drop_last() =~= ops);
+                ops = ops.push(op@);
+            }
+            n += 1;
         }
-        if !self.image.same_space(&image, Ghost(mine), Ghost(ops), Ghost(body)) {
-            return Err(StoreError::BadPlan);
-        }
-        Ok((image, log, Ghost(ops)))
+        k += 1;
     }
+    if !image.has_volumes(from, Ghost(ops), Ghost(body)) {
+        return Err(StoreError::BadPlan);
+    }
+    Ok((image, log, Ghost(ops)))
+}
 
+impl<D: Disk> Store<D> {
     /// pending work commits with it. unreferenced blocks become free
     pub fn checkpoint_within(&mut self, Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>) -> (done: Result<
         (),
@@ -173,25 +170,38 @@ impl<D: Disk> Store<D> {
                 Err(_) => final(self).failed(),
             },
     {
-        let (image, log, Ghost(ops)) = self.rebuild()?;
+        // whatever is being built beside: this comes first
+        self.draft = None;
+        let ghost body = self.disk.model().body;
+        proof {
+            self.no_draft_rests(self.disk.model());
+            self.image.space_is_replay(self.all(), body);
+        }
+        let (image, log, Ghost(ops)) = restate(self.image.volumes(Ghost(self.all()), Ghost(body)), self.layout, Ghost(body))?;
         if self.head.seq >= u64::MAX - 1 {
             self.failed = true;
             return Err(StoreError::Io);
         }
-        if self.park(&log, Ghost(image), Ghost(ops), Ghost(allowed)).is_err() {
-            return Err(StoreError::Io);
+        let mut hash = Hasher::new();
+        hash.feed(log.as_slice());
+        let ghost none = Seq::<u8>::empty();
+        proof {
+            assert(hash.fed() =~= log@);
+            assert(none + log@ =~= log@);
+            assert(log_in(body, (1 - self.head.half) as u64, 0) =~= none);
         }
-        let mut hasher = Hasher::new();
-        hasher.feed(log.as_slice());
-        if self.turn(image, log.len() as u64, hasher, Ghost(ops), Ghost(allowed)).is_err() {
-            return Err(StoreError::Io);
+        match self.finish_beside(image, log.as_slice(), 0, hash, Ghost(none), Ghost(ops), Ghost(allowed)) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(StoreError::Io),
         }
-        Ok(())
     }
 
-    pub(super) fn park(
+    /// `bytes` into the half not in use, `from` its start. then all of
+    /// that half is flushed
+    pub(super) fn fill(
         &mut self,
-        log: &Vec<u8>,
+        bytes: &[u8],
+        from: u64,
         Ghost(image): Ghost<Image>,
         Ghost(ops): Ghost<Seq<SpecStoredOp>>,
         Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
@@ -201,45 +211,36 @@ impl<D: Disk> Store<D> {
             !old(self).failed,
             !old(self).flying,
             !old(self).waiting,
+            old(self).draft is None,
             image.inv(ops, old(self).disk.model().body),
             image.layout() == old(self).layout,
-            log@.len() <= old(self).layout.room,
+            from + bytes@.len() <= old(self).layout.room,
             forall|c: Crashed| recovered(c) == Some(old(self).durable()) ==> #[trigger] allowed(c),
         ensures
             final(self).inv(),
             match done {
                 Ok(()) => {
                     let (was, now) = (old(self).disk.model().body, final(self).disk.model().body);
+                    let at = old(self).spare_at();
                     &&& !final(self).failed
                     &&& !final(self).flying
                     &&& final(self).disk.model().quiet()
                     &&& final(self).head == old(self).head
                     &&& final(self).layout == old(self).layout
+                    &&& final(self).draft is None
                     &&& final(self)@ == old(self)@
                     &&& final(self).durable() == old(self).durable()
                     &&& image.inv(ops, now)
                     &&& image.space(now) == image.space(was)
-                    &&& log_in(now, (1 - old(self).head.half) as u64, log@.len() as u64) == log@
+                    &&& now.len() == was.len()
+                    &&& forall|k: int| 0 <= k < from ==> #[trigger] now[at + k] == was[at + k]
+                    &&& forall|k: int| 0 <= k < bytes@.len() ==> #[trigger] now[at + from + k] == bytes@[k]
                 },
                 Err(_) => final(self).failed,
             },
     {
-        let other = 1 - self.head.half;
-        let at = self.log_at(other);
         let ghost idle = self.disk.model();
-        if !log.is_empty() {
-            let ghost written = idle.write(at as int, log@);
-            proof {
-                self.log_write_keeps_inv(at as int, log@);
-                assert(self.flushing() =~= Seq::<SpecOp>::empty());
-                assert(self.durable() + self.flushing() =~= self.durable());
-                self.crash_allowed(written, allowed);
-            }
-            if self.disk.write(at, log.as_slice(), Ghost(allowed)).is_err() {
-                self.failed = true;
-                return Err(StoreError::Io);
-            }
-        }
+        self.lay_beside(bytes, from, Ghost(allowed))?;
         let ghost written = self.disk.model();
         if self.disk.sync().is_err() {
             self.failed = true;
@@ -247,33 +248,34 @@ impl<D: Disk> Store<D> {
         }
         proof {
             let body = written.body;
-            let synced = written.sync();
             image.space_is_replay(ops, idle.body);
-            assert forall|i: int| image.marked(i) implies idle.body[i] == body[i] by {
+            assert forall|i: int| #[trigger] image.marked(i) implies idle.body[i] == body[i] by {
                 assert(image.layout().in_data(i));
             }
             image.ignores_unmarked(ops, idle.body, body);
-            assert(log_in(body, other, log@.len() as u64) =~= log@);
             written.synced_bytes_are_held(self.layout.log_at(self.head.half), self.head.len as int);
             Self::sync_holds_all(written, self.image, self.all());
             self.sync_keeps(written);
+            self.no_draft_rests(self.disk.model());
         }
         Ok(())
     }
 
-    /// head to parked log. `image`, its replay, becomes the volumes
+    /// head to the log in the other half. `image`, its replay, becomes
+    /// the volumes, and those before are given back
     pub(super) fn turn(
         &mut self,
-        image: Image,
+        mut image: Image,
         len: u64,
         log: Hasher,
         Ghost(ops): Ghost<Seq<SpecStoredOp>>,
         Ghost(allowed): Ghost<spec_fn(Crashed) -> bool>,
-    ) -> (done: Result<(), StoreError>)
+    ) -> (done: Result<Image, StoreError>)
         requires
             old(self).inv(),
             !old(self).failed,
             !old(self).flying,
+            old(self).draft is None,
             old(self).disk.model().quiet(),
             old(self).head.seq < u64::MAX - 1,
             image.inv(ops, old(self).disk.model().body),
@@ -289,7 +291,7 @@ impl<D: Disk> Store<D> {
         ensures
             final(self).inv(),
             match done {
-                Ok(()) => {
+                Ok(_) => {
                     &&& !final(self).failed()
                     &&& final(self).idle()
                     &&& final(self)@ == old(self)@
@@ -347,7 +349,7 @@ impl<D: Disk> Store<D> {
             self.failed = true;
             return Err(StoreError::Io);
         }
-        self.image = image;
+        core::mem::swap(&mut self.image, &mut image);
         self.head = next;
         self.slot = 1 - self.slot;
         self.log = log;
@@ -374,8 +376,9 @@ impl<D: Disk> Store<D> {
             assert(self.pending() =~= Seq::<SpecOp>::empty());
             assert(tail_in(body, other, len, len) =~= Seq::<u8>::empty());
             assert(settled(self.disk.model(), self.slot, self.head, ops, none));
+            self.no_draft_rests(self.disk.model());
         }
-        Ok(())
+        Ok(image)
     }
 
     pub(super) proof fn sync_keeps(&self, d: DiskView)

@@ -21,6 +21,24 @@ pub open spec fn replay(ops: Seq<SpecOp>) -> Option<Space>
     }
 }
 
+/// what follows equal states gives equal states
+pub proof fn replay_goes_on(a: Seq<SpecOp>, b: Seq<SpecOp>, rest: Seq<SpecOp>)
+    requires
+        replay(a) == replay(b),
+    ensures
+        replay(a + rest) == replay(b + rest),
+    decreases rest.len(),
+{
+    if rest.len() == 0 {
+        assert(a + rest =~= a);
+        assert(b + rest =~= b);
+    } else {
+        replay_goes_on(a, b, rest.drop_last());
+        assert((a + rest).drop_last() =~= a + rest.drop_last());
+        assert((b + rest).drop_last() =~= b + rest.drop_last());
+    }
+}
+
 pub proof fn replay_sound(ops: Seq<SpecOp>)
     ensures
         replay(ops) matches Some(space) ==> sound(space),

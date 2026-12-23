@@ -66,8 +66,11 @@ impl<D: Disk> Store<D> {
         if self.failed {
             return Err(StoreError::Io);
         }
-        if self.flying || self.waiting || self.rotten || self.twinned >= self.head.len {
+        if self.flying || self.waiting || self.rotten || self.draft.is_some() || self.twinned >= self.head.len {
             return Ok(false);
+        }
+        proof {
+            self.no_draft_rests(self.disk.model());
         }
         let left = self.head.len - self.twinned;
         let step = if left < TWIN_STEP {
@@ -103,6 +106,7 @@ impl<D: Disk> Store<D> {
             self.loose = true;
             proof {
                 self.log_write_keeps(&before, to as int, piece@);
+                self.no_draft_rests(self.disk.model());
             }
         }
         self.twin.feed(piece.as_slice());

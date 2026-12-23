@@ -2,6 +2,7 @@
 
 #[cfg(verus_keep_ghost)]
 use super::crash::*;
+use super::draft::Awaited;
 use super::error::StoreError;
 use super::image::Image;
 use super::layout::Layout;
@@ -112,6 +113,8 @@ pub struct Store<D: Disk> {
     /// some of the copy is not flushed
     pub(super) loose: bool,
     pub(super) rotten: bool,
+    /// a shorter log is being built beside
+    pub(super) draft: Option<Awaited>,
     /// durable history: `base`, then `last`, batch `head` committed
     #[allow(dead_code)]
     pub(super) base: Ghost<Seq<SpecStoredOp>>,
@@ -353,7 +356,7 @@ impl<D: Disk> Store<D> {
     }
 
     pub open(super) spec fn inv(&self) -> bool {
-        self.failed || self.inv_on(self.disk.model())
+        self.failed || (self.inv_on(self.disk.model()) && self.drafting(self.disk.model()))
     }
 
     /// invariant, were device in state `d`
@@ -534,8 +537,17 @@ impl<D: Disk> Store<D> {
         }
         let ghost body = self.disk.model().body;
         let ghost ops = self.all();
-        self.image.absorb(op, Ghost(ops), Ghost(body))?;
+        if let Err(e) = self.image.absorb(op, Ghost(ops), Ghost(body)) {
+            proof {
+                self.still_drafting(old(self), self.disk.model(), self.disk.model());
+            }
+            return Err(e);
+        }
         put_op(&mut self.pend, op);
+        if let Some(draft) = &mut self.draft {
+            put_op(&mut draft.delta, op);
+            draft.delta_ops = Ghost(draft.delta_ops@.push(op@));
+        }
         if !chunk.is_empty() {
             if self.hashing && chunk.len() as u64 <= self.spare {
                 self.data.feed(chunk);
@@ -550,6 +562,7 @@ impl<D: Disk> Store<D> {
             assert(fresh.push(op@).drop_last() =~= fresh);
             assert(self.queue() =~= queue.push(op@));
             assert(self.all() =~= ops.push(op@));
+            self.draft_misses(old(self), op@, self.disk.model());
             assert(resolve_all(queue.push(op@), body) =~= resolve_all(queue, body).push(resolve(op@, body)));
             assert(batch_data(fresh, body) + chunk@ =~= batch_data(fresh.push(op@), body));
             assert(chunk@.len() == 0 ==> batch_data(fresh, body) + chunk@ =~= batch_data(fresh, body));
@@ -603,6 +616,9 @@ impl<D: Disk> Store<D> {
         let ghost before = self.image;
         let want = (data.len() as u64 + BLOCK - 1) / BLOCK;
         let Some(run) = self.image.take(want, Ghost(ops), Ghost(idle.body)) else {
+            proof {
+                self.still_drafting(old(self), idle, idle);
+            }
             return Err(StoreError::NoSpace);
         };
         let n = if data.len() as u64 <= run.len {
@@ -621,7 +637,9 @@ impl<D: Disk> Store<D> {
             assert(pad == pad_of(n as int));
             self.image.space_is_replay(ops, idle.body);
             assert(self.image.marked(run.addr as int));
+            self.still_drafting(old(self), idle, idle);
             self.data_write_keeps_inv(before, run.addr as int, whole);
+            self.fresh_write_keeps_draft(old(self), run.addr as int, whole);
             self.crash_allowed(written, allowed);
         }
         if self.disk.write_padded(run.addr, chunk, pad, Ghost(allowed)).is_err() {
@@ -632,24 +650,9 @@ impl<D: Disk> Store<D> {
         let run = Extent { addr: run.addr, len: n as u64 };
         assert(chunk@ =~= data@.take(n as int));
         proof {
-            let grown = whole_blocks(run);
-            assert(self.image.took(&before, grown)) by {
-                assert forall|a: int|
-                    #![trigger self.image.marked(a)]
-                    #![trigger before.marked(a)]
-                    grown.holds(a) implies !before.marked(a) && self.image.marked(a) by {
-                    assert(took.addr <= a < took.addr + took.len);
-                }
-            }
+            self.image.took_part(&before, took, whole_blocks(run));
+            self.image.took_part(&before, took, run);
             assert(self.layout.in_data(run.addr + run.len - 1));
-            assert(self.image.took(&before, run)) by {
-                assert forall|a: int|
-                    #![trigger self.image.marked(a)]
-                    #![trigger before.marked(a)]
-                    run.holds(a) implies !before.marked(a) && self.image.marked(a) by {
-                    assert(took.addr <= a < took.addr + took.len);
-                }
-            }
         }
         Ok(run)
     }
@@ -837,6 +840,11 @@ impl<D: Disk> Store<D> {
             final(self).keeps(old(self)),
     {
         self.budget = bytes;
+        proof {
+            if !self.failed {
+                self.still_drafting(old(self), self.disk.model(), self.disk.model());
+            }
+        }
     }
 
     pub fn data_blocks(&self) -> u64 {

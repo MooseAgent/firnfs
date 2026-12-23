@@ -421,6 +421,42 @@ fn commit_and_rest(store: &mut Store<SimDisk>) -> Result<(), StoreError> {
     }
 }
 
+/// a checkpoint built beside the store, changes and commits meanwhile
+fn compact_beside(
+    rng: &mut Rng,
+    store: &mut Store<SimDisk>,
+    fresh: &mut Fresh,
+    trail: &mut Vec<Dump>,
+) -> Result<bool, ()> {
+    let plan = store.plan().ok_or(())?;
+    let draft = match plan.build() {
+        Ok(draft) => draft,
+        Err(StoreError::LogFull) => return Ok(false),
+        Err(e) => panic!("build: {e:?}"),
+    };
+    loop {
+        for _ in 0..rng.below(4) {
+            step(rng, store, fresh).map_err(io)?;
+        }
+        if rng.below(2) == 0 {
+            trail.push(dump(store));
+            store.commit().map_err(io)?;
+            let now = dump(store);
+            trail.clear();
+            trail.push(now);
+        }
+        if !store.park(&draft).map_err(io)? {
+            break;
+        }
+    }
+    trail.push(dump(store));
+    match store.adopt(draft) {
+        Ok(_) => Ok(true),
+        Err(StoreError::LogFull) => Ok(false),
+        Err(e) => Err(io(e)),
+    }
+}
+
 /// returns: device failed, crashed device, legal recoveries
 fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
     let mut rng = Rng(seed);
@@ -444,7 +480,14 @@ fn run(seed: u64, budget: usize) -> (bool, SimDisk, Vec<Dump>) {
         if rng.below(8) == 0 {
             let target = dump(&store);
             trail.push(target.clone());
-            let outcome = match rng.below(6) {
+            let outcome = match rng.below(7) {
+                6 => {
+                    let done = compact_beside(&mut rng, &mut store, &mut fresh, &mut trail);
+                    if done == Ok(true) {
+                        trail = vec![dump(&store)];
+                    }
+                    done.map(|_| false)
+                }
                 0 => match store.checkpoint() {
                     Ok(()) => Ok(true),
                     Err(StoreError::LogFull) => Ok(false),

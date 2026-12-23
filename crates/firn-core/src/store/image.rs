@@ -125,6 +125,19 @@ impl Image {
             run.holds(a) ==> !old.marked(a) && self.marked(a)
     }
 
+    pub proof fn took_part(&self, old: &Image, run: Extent, part: Extent)
+        requires
+            forall|a: int|
+                #![trigger self.marked(a)]
+                #![trigger old.marked(a)]
+                run.addr <= a < run.addr + run.len ==> !old.marked(a) && self.marked(a),
+            run.addr <= part.addr,
+            part.addr + part.len <= run.addr + run.len,
+        ensures
+            self.took(old, part),
+    {
+    }
+
     /// taken blocks are marked
     pub fn take(&mut self, want: u64, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (run:
         Option<Extent>)
@@ -322,20 +335,41 @@ impl Image {
         self.vols.lookup(vol, dir, name, Ghost(body))
     }
 
-    pub fn same_space(
-        &self,
-        other: &Image,
-        Ghost(mine): Ghost<Seq<SpecStoredOp>>,
-        Ghost(theirs): Ghost<Seq<SpecStoredOp>>,
-        Ghost(body): Ghost<Seq<u8>>,
-    ) -> (eq: bool)
+    pub fn has_volumes(&self, vols: &Volumes, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (yes:
+        bool)
         requires
-            self.inv(mine, body),
-            other.inv(theirs, body),
+            self.inv(ops, body),
+            vols.inv(body),
         ensures
-            eq ==> self.space(body) == other.space(body),
+            yes ==> self.space(body) == vols.space(body),
     {
-        self.vols.equals(&other.vols, Ghost(body))
+        self.vols.equals(vols, Ghost(body))
+    }
+
+    /// every block marked here is marked in `marks`
+    pub fn marks_within(&self, marks: &Marks, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (yes:
+        bool)
+        requires
+            self.inv(ops, body),
+            marks.inv(),
+        ensures
+            yes ==> forall|a: int| #[trigger] self.marked(a) ==> marks.marked(a),
+    {
+        self.marks.within(marks)
+    }
+
+    /// shares memory until either changes
+    pub fn copies(&self, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (out: (Volumes, Marks))
+        requires
+            self.inv(ops, body),
+        ensures
+            out.0.inv(body),
+            out.0.space(body) == self.space(body),
+            out.1.inv(),
+            out.1.layout() == self.layout(),
+            forall|a: int| #[trigger] out.1.marked(a) ==> self.marked(a),
+    {
+        (self.vols.copy(Ghost(body)), self.marks.copy())
     }
 
     /// `old`: earlier state, same volumes
@@ -397,6 +431,24 @@ impl Image {
 
     pub fn vols(&self) -> &Volumes {
         &self.vols
+    }
+
+    pub fn volumes(&self, Ghost(ops): Ghost<Seq<SpecStoredOp>>, Ghost(body): Ghost<Seq<u8>>) -> (vols: &Volumes)
+        requires
+            self.inv(ops, body),
+        ensures
+            vols.inv(body),
+            vols.space(body) == self.space(body),
+    {
+        &self.vols
+    }
+
+    /// bytes a log half holds
+    pub fn room(&self) -> (room: u64)
+        ensures
+            room == self.layout().room,
+    {
+        self.marks.room()
     }
 
     pub fn free_blocks(&self) -> u64 {

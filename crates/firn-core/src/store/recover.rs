@@ -151,6 +151,7 @@ impl<D: Disk> Store<D> {
             twin: Hasher::new(),
             loose: false,
             rotten: false,
+            draft: None,
             base: Ghost(Seq::empty()),
             last: Ghost(Seq::empty()),
             mid: Ghost(Seq::empty()),
@@ -164,6 +165,7 @@ impl<D: Disk> Store<D> {
             let none = Seq::<SpecStoredOp>::empty();
             assert(store.kept() =~= none);
             assert(store.all() =~= none);
+            store.no_draft_rests(d);
             assert(log_in(body, 0, 0) =~= Seq::<u8>::empty());
             assert(tail_in(body, 0, 0, 0) =~= Seq::<u8>::empty());
             d.quiet_bytes_are_held(layout.log_at(0), 0);
@@ -552,6 +554,7 @@ impl<D: Disk> Store<D> {
             twin: Hasher::new(),
             loose: false,
             rotten: false,
+            draft: None,
             base: Ghost(old),
             last: Ghost(new),
             mid: Ghost(Seq::empty()),
@@ -563,6 +566,7 @@ impl<D: Disk> Store<D> {
         proof {
             let none = Seq::<SpecStoredOp>::empty();
             assert(store.all() =~= kept);
+            store.no_draft_rests(store.disk.model());
             assert(store.flushing() =~= Seq::<SpecOp>::empty());
             assert(store.pending() =~= Seq::<SpecOp>::empty());
             assert(batch_data(none, body) =~= Seq::<u8>::empty());

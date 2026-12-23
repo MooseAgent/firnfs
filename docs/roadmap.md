@@ -42,7 +42,7 @@ POSIX is the boundary ([limits.md](limits.md)). What it requires and firnfs does
    2. A proved codec for one volume as its difference from its parent: a node records the last volume that changed it, so that is the nodes it owns and the inodes it removed. The planner and its failure go.
    3. A sealed volume's encoding written once, into data blocks, as blocks that name their children by address and digest. A mount reads the root and loads the rest when asked.
 2. A lock per volume, and a commit that one tenant's `fsync` does not make every tenant pay for.
-3. Block maps as runs, so a file laid out in one piece costs one entry in memory, not 16 bytes per block. Directory tables that share structure the way the node map does, so the first change to a large directory in a fork copies a path.
+3. Block maps as runs, so a file laid out in one piece costs one entry in memory, not 16 bytes per block.
 4. Quotas. A volume's usage is a comparison with its parent today; a limit needs a running count.
 
 ## For sandboxes and containers
@@ -86,7 +86,7 @@ Most of the distance to ext4 on small files is requests the protocol sends and f
 
 1. A commit in one device write. Today a commit of a small write puts three things in three places, the data, the log's tail and a head, and flushes. Here one region written and flushed takes 44 to 53 µs and three take 61 to 80, and the server's `fsync` takes about 110. The commit record can go at the end of the log write, chained by digest to the one before, in place of the head, and a small write's data can go into the log beside its record and move to a block of its own at the next checkpoint. A database commit is then one sequential write and a flush, which is what it is on ext4. It changes what a head means and rewrites the crash proofs, about 2,000 lines.
 2. `copy_file_range` as shared blocks, so a copy of a large file inside a volume costs what a fork does and takes no space.
-3. The server's time per request, 2 to 3 µs for a create or an unlink and 3 to 5 for a small write. An edit takes a node out of the map and puts it back, and a directory's table is a tree of small allocations.
+3. The server's time per request, 2 to 3 µs for a create or an unlink and 3 to 5 for a small write. An edit takes a node out of the map and puts it back.
 4. One copy per read. The device read fills a buffer that is then copied into the reply.
 
 ### In the store

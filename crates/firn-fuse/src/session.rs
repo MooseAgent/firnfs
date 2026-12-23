@@ -209,7 +209,8 @@ fn receive(dev: RawFd, request: &mut [u8]) -> io::Result<Option<usize>> {
         }
         match io::Error::last_os_error().raw_os_error() {
             Some(libc::ENOENT | libc::EINTR | libc::EAGAIN) => continue,
-            Some(libc::ENODEV) => return Ok(None),
+            // ECONNABORTED: it had a request in hand as the mount went
+            Some(libc::ENODEV | libc::ECONNABORTED) => return Ok(None),
             _ => return Err(io::Error::last_os_error()),
         }
     }

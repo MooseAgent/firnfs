@@ -301,11 +301,31 @@ struct Post {
     firm: AtomicBool,
     /// so does work of the server's own
     held: AtomicBool,
+    /// and having nothing to do: nobody would see it starve then
+    resting: AtomicBool,
 }
 
 impl Post {
     fn yields(&self) -> bool {
-        !self.firm.load(Ordering::Relaxed) && !self.held.load(Ordering::Relaxed)
+        !self.firm.load(Ordering::Relaxed)
+            && !self.held.load(Ordering::Relaxed)
+            && !self.resting.load(Ordering::Relaxed)
+    }
+
+    fn rest(&self) {
+        self.resting.store(true, Ordering::SeqCst);
+        self.class();
+        // a request came meanwhile, and `rise` was first
+        if !self.resting.load(Ordering::SeqCst) {
+            self.class();
+        }
+    }
+
+    fn rise(&self) {
+        if self.resting.load(Ordering::Relaxed) {
+            self.resting.store(false, Ordering::SeqCst);
+            self.class();
+        }
     }
 
     fn class(&self) {
@@ -350,9 +370,9 @@ impl Drop for LongWork {
 }
 
 /// how often the watchdog looks at a queue thread that serves requests
-const PERIOD: Duration = Duration::from_millis(100);
+const PERIOD: Duration = Duration::from_millis(25);
 /// periods without a request served before it stops looking
-const QUIET: u32 = 10;
+const QUIET: u32 = 40;
 /// shortest and longest stay in the normal class
 const FIRM: (Duration, Duration) = (Duration::from_millis(200), Duration::from_secs(64));
 /// yielding this long without starving: the next stay is the shortest
@@ -402,14 +422,21 @@ impl Watched {
                 (self.standing, self.since) = (Standing::Yielding(None), Instant::now());
             }
             Standing::Firm(_) => {}
-            Standing::Yielding(seen) if tid == 0 || self.quiet > QUIET => *seen = None,
+            Standing::Yielding(_) if tid == 0 => {}
+            Standing::Yielding(seen) if self.quiet >= QUIET => {
+                *seen = None;
+                if !post.resting.load(Ordering::Relaxed) {
+                    post.rest();
+                }
+            }
             Standing::Yielding(seen) => {
                 let now = waited(tid);
                 let starved = match (*seen, now) {
                     // never given the core: no wait was counted yet
                     (Some((_, turns)), Some((_, again))) if turns == again => runnable(tid),
+                    // half of the time is normal: the caller has the core
                     (Some((before, _)), Some((after, _))) => {
-                        after - before > PERIOD.as_nanos() as u64 / 2
+                        after - before > PERIOD.as_nanos() as u64 * 4 / 5
                     }
                     _ => false,
                 };
@@ -514,6 +541,7 @@ fn work<S: Serve>(
                 carries.store(true, Ordering::Relaxed);
                 served += 1;
                 post.served.store(served, Ordering::Relaxed);
+                post.rise();
                 let commit = command(entry.header.ent.commit_id);
                 ring.push(
                     dev,

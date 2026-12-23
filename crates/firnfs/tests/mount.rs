@@ -2,6 +2,9 @@
 //! across remount and `kill -9`. tests the unverified shell.
 //! skipped without `/dev/fuse`
 
+mod bench;
+
+use bench::{Bench, Rng};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
@@ -10,149 +13,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{chown, symlink, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
-
-/// compile-time: CI runs once per transport
-const MOUNT_OPTIONS: Option<&str> = option_env!("FIRNFS_MOUNT_OPTIONS");
-
-/// image, mountpoint, reference tree. cleaned on drop
-struct Bench {
-    root: PathBuf,
-    server: Option<Child>,
-    options: &'static [&'static str],
-}
-
-impl Bench {
-    fn new(name: &str) -> Option<Bench> {
-        if !Path::new("/dev/fuse").exists() {
-            eprintln!("skipped: no /dev/fuse");
-            return None;
-        }
-        let root = std::env::temp_dir().join(format!("firnfs-{name}-{}", std::process::id()));
-        fs::create_dir_all(root.join("mnt")).unwrap();
-        fs::create_dir_all(root.join("ref")).unwrap();
-        let mkfs = Command::new(env!("CARGO_BIN_EXE_firnfs"))
-            .arg("mkfs")
-            .arg(root.join("img"))
-            .arg("64M")
-            .status();
-        assert!(mkfs.unwrap().success());
-        Some(Bench {
-            root,
-            server: None,
-            options: &[],
-        })
-    }
-
-    /// directory of volumes
-    fn top(&self) -> PathBuf {
-        self.root.join("mnt")
-    }
-
-    /// volume `mkfs` made
-    fn mnt(&self) -> PathBuf {
-        self.vol(1)
-    }
-
-    fn vol(&self, vol: u64) -> PathBuf {
-        self.top().join(vol.to_string())
-    }
-
-    fn reference(&self) -> PathBuf {
-        self.root.join("ref")
-    }
-
-    fn control(&self, verb: &str, vol: u64) -> Result<String, String> {
-        let done = Command::new(env!("CARGO_BIN_EXE_firnfs"))
-            .arg(verb)
-            .arg(self.top())
-            .arg(vol.to_string())
-            .output()
-            .unwrap();
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
-        match done.status.success() {
-            true => Ok(text(&done.stdout)),
-            false => Err(text(&done.stderr)),
-        }
-    }
-
-    fn fork(&self, from: u64) -> u64 {
-        self.control("fork", from).unwrap().parse().unwrap()
-    }
-
-    fn seal(&self, vol: u64) {
-        self.control("seal", vol).unwrap();
-    }
-
-    fn mount(&mut self) {
-        let mut server = Command::new(env!("CARGO_BIN_EXE_firnfs"));
-        server
-            .arg("mount")
-            .arg(self.root.join("img"))
-            .arg(self.top())
-            .args(MOUNT_OPTIONS.unwrap_or_default().split_whitespace())
-            .args(self.options);
-        self.server = Some(server.spawn().unwrap());
-        let device = fs::metadata(&self.root).unwrap().dev();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while fs::metadata(self.top()).unwrap().dev() == device {
-            assert!(Instant::now() < deadline, "mount did not appear");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// retried: a sibling test's forked child may hold fds briefly
-    fn unmount(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let unmount = || {
-            Command::new("fusermount3")
-                .arg("-u")
-                .arg(self.top())
-                .status()
-        };
-        while !unmount().unwrap().success() {
-            assert!(Instant::now() < deadline, "mount stayed busy");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if let Some(mut server) = self.server.take() {
-            let _ = server.wait();
-        }
-    }
-
-    fn kill(&mut self) {
-        if let Some(mut server) = self.server.take() {
-            server.kill().unwrap();
-            server.wait().unwrap();
-        }
-        let _ = Command::new("fusermount3")
-            .arg("-u")
-            .arg(self.top())
-            .status();
-    }
-}
-
-impl Drop for Bench {
-    fn drop(&mut self) {
-        self.kill();
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
 
 /// outcome in a form both filesystems agree on
 fn step(rng: &mut Rng, root: &Path) -> String {

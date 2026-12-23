@@ -499,10 +499,16 @@ pub(crate) fn spawn<S: Serve>(dev: RawFd, server: &Arc<S>, required: bool) -> Ar
             post.gone.store(true, Ordering::Relaxed);
             match done {
                 (_, Ok(())) => {}
-                (0, Err(e)) if !required => eprintln!("firnfs: io_uring queue {qid} not used: {e}"),
+                (0, Err(e)) if !required => {
+                    server.say(&format!(
+                        "requests go over /dev/fuse: io_uring queue {qid} did not start: {e}"
+                    ));
+                }
                 (_, Err(e)) => {
                     // kernel has no other path to this queue
-                    eprintln!("firnfs: io_uring queue {qid} failed: {e}");
+                    server.say(&format!(
+                        "io_uring queue {qid} failed, and its requests have no other way here: {e}"
+                    ));
                     std::process::abort();
                 }
             }

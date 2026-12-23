@@ -28,6 +28,11 @@ pub trait Serve: Send + Sync + 'static {
 
     /// every request, unknown opcodes too
     fn served(&self, _opcode: u32, _took: Duration) {}
+
+    /// for whoever runs the server
+    fn say(&self, text: &str) {
+        eprintln!("{text}");
+    }
 }
 
 /// for what the server says unasked
@@ -261,8 +266,7 @@ pub fn serve<S: Serve>(dev: OwnedFd, server: Arc<S>, options: Options) -> io::Re
     let offered = init(dev, &first, body, options)?;
     let carries = offered.then(|| uring::spawn(dev, &server, options.require_io_uring));
     if !offered {
-        eprintln!("firnfs: no io_uring for FUSE here: small files will be several times slower");
-        eprintln!("firnfs: Linux 6.14 or later, as root: echo Y > /sys/module/fuse/parameters/enable_uring");
+        server.say("requests go over /dev/fuse, which makes small files several times slower than io_uring; on Linux 6.14 or later, before mounting: echo Y > /sys/module/fuse/parameters/enable_uring");
     }
     let rest = Leftovers {
         carries,

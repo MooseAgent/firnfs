@@ -40,9 +40,16 @@ const MAX_BREAKS: usize = 4096;
 
 impl Default for Handles {
     fn default() -> Handles {
+        Handles::below(Key::Top)
+    }
+}
+
+impl Handles {
+    /// `root`: what the mount point shows
+    pub fn below(root: Key) -> Handles {
         Handles {
-            ids: HashMap::from([(Key::Top, ROOT_ID)]),
-            held: HashMap::from([(ROOT_ID, (Key::Top, 1))]),
+            ids: HashMap::from([(root, ROOT_ID)]),
+            held: HashMap::from([(ROOT_ID, (root, 1))]),
             next: ROOT_ID + 1,
             breaks: HashMap::new(),
         }

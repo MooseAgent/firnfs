@@ -3,7 +3,7 @@ use crate::attr::{
 };
 use crate::control;
 use crate::engine::{link, Engine, State};
-use crate::handles::Key;
+use crate::handles::{Handles, Key};
 use crate::intake::Intake;
 use crate::tally::{Tally, CHECKPOINTS};
 use firn_core::model::{Edit, Error, Ino, Meta, Vol, BLOCK, NAME_MAX, ROOT, XATTR_MAX};
@@ -101,7 +101,12 @@ fn within(key: Key) -> Result<(Vol, Ino), Errno> {
 }
 
 impl Mount {
-    pub fn new(engine: Arc<Engine>) -> Mount {
+    /// `volume`: its root is the mount's
+    pub fn new(engine: Arc<Engine>, volume: Option<Vol>) -> Mount {
+        if let Some(vol) = volume {
+            let root = Key::Node { vol, ino: ROOT };
+            *engine.handles() = Handles::below(root);
+        }
         Mount {
             engine,
             stale: OnceLock::new(),
@@ -710,14 +715,14 @@ impl Mount {
     fn statfs(&self) -> StatfsOut {
         let state = self.engine.view();
         let store = state.store();
-        let free = store.free_blocks();
+        let free = state.spare_blocks();
         let files = (store.vols().iter())
             .map(|(_, volume)| volume.fs.nodes().len() as u64)
             .sum();
         StatfsOut {
             blocks: store.data_blocks(),
             bfree: free,
-            bavail: free,
+            bavail: free.saturating_sub(state.kept_blocks()),
             files,
             ffree: u64::MAX - files,
             bsize: BLOCK as u32,
@@ -735,7 +740,8 @@ impl Mount {
         data: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Errno> {
-        if self.key(header.nodeid)? != Key::Top {
+        let top = self.key(header.nodeid)? == Key::Top;
+        if !top && !(header.nodeid == ROOT_ID && cmd == control::STATS) {
             return Err(libc::ENOTTY);
         }
         // SAFETY: cannot fail
@@ -818,6 +824,10 @@ impl Serve for Mount {
 
     fn served(&self, opcode: u32, took: Duration) {
         self.tally.add(opcode, took);
+    }
+
+    fn say(&self, text: &str) {
+        crate::log::say(text);
     }
 
     fn serve(&self, header: &InHeader, op: Op<'_>, out: &mut Out<'_>) -> Result<(), Errno> {

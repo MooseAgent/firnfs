@@ -4,18 +4,17 @@ mod engine;
 mod fuse;
 mod handles;
 mod intake;
+mod log;
 mod probe;
+mod serve;
 mod tally;
 mod tar;
 
-use engine::{Durability, Engine, Tuning};
 use firn_core::disk::FileDisk;
 use firn_core::model::{Edit, Meta, Op, Vol, ROOT, SCRATCH};
 use firn_core::store::Store;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::Duration;
 
 const USAGE: &str = "\
 usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
@@ -31,7 +30,8 @@ usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
 mkfs   creates <image> holding volume 1, empty, and writes every byte
        of the image once; --sparse skips that and leaves writes slower
 mount  serves <image> at <mountpoint> until it is unmounted; each
-       volume is a directory there, named by its number
+       volume is a directory there, named by its number; SIGTERM
+       unmounts it
 fork   makes a new volume that starts as a copy of <volume>, which
        must be sealed, and prints its number; volume 0 is sealed and
        empty, so forking it makes an empty volume; <new volume> asks
@@ -49,6 +49,12 @@ probe  measures the device that holds <image> and prints values for
        the tuning options; it writes a scratch file beside the image
        and removes it
 
+options may also be given as -o name,name=value
+
+--volume <n>        <mountpoint> is volume <n> itself, as an ordinary
+                    filesystem
+--background        return once the filesystem is mounted, and serve it
+                    from a process of its own that logs to syslog
 --unshared          forks do not share cached pages, and opening a file
                     costs no round trip; for a filesystem that is not
                     forked
@@ -64,22 +70,21 @@ tuning, by what the device costs:
                     128K); raise it where a flush is slow, 0 where a
                     flush is free";
 
-/// kernel checks permissions
-const MOUNT_OPTIONS: &str = "fsname=firnfs,subtype=firnfs,default_permissions";
-
 /// made by `mkfs`
 const FIRST: Vol = 1;
 
 type Failure = Box<dyn std::error::Error>;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args().collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let done = match args.as_slice() {
+    let (name, args) = args.split_first().unwrap_or((&"firnfs", &[]));
+    let done = match args {
+        args if name.ends_with("mount.fuse.firnfs") => serve::helper(args),
         ["mkfs", image, size] => mkfs(Path::new(image), size, false),
         ["mkfs", image, size, "--sparse"] => mkfs(Path::new(image), size, true),
         ["mount", image, mountpoint, options @ ..] => {
-            mount(Path::new(image), Path::new(mountpoint), options)
+            serve::mount(Path::new(image), Path::new(mountpoint), options)
         }
         ["probe", image] => probe::run(Path::new(image)).map_err(Failure::from),
         ["fork", mountpoint, vol] => fork(Path::new(mountpoint), vol, None),
@@ -108,7 +113,7 @@ fn main() -> ExitCode {
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
-            eprintln!("{failure}");
+            eprintln!("firnfs: {failure}");
             ExitCode::FAILURE
         }
     }
@@ -146,7 +151,8 @@ fn stats(mountpoint: &Path) -> Result<(), Failure> {
 
 fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
     let disk = FileDisk::create(image, parse_size(size)?, sparse)?;
-    let mut store = Store::format(disk).map_err(|e| format!("format: {e:?}"))?;
+    let mut store =
+        Store::format(disk).map_err(|e| format!("cannot format {}: {e}", image.display()))?;
     // root to whoever made the image
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let meta = Meta {
@@ -166,44 +172,12 @@ fn mkfs(image: &Path, size: &str, sparse: bool) -> Result<(), Failure> {
         edit: Edit::SetMeta { ino: ROOT, meta },
     };
     for op in [fork, own] {
-        store.mutate(&op).map_err(|e| format!("format: {e:?}"))?;
+        store
+            .mutate(&op)
+            .map_err(|e| format!("cannot format {}: {e}", image.display()))?;
     }
-    store.commit().map_err(|e| format!("format: {e:?}"))?;
-    Ok(())
-}
-
-fn mount(image: &Path, mountpoint: &Path, options: &[&str]) -> Result<(), Failure> {
-    let mut tuning = Tuning::default();
-    let mut durability = Durability::Strict;
-    let mut shared = true;
-    let mut transport = firn_fuse::Options::default();
-    let mut options = options.iter();
-    while let Some(option) = options.next() {
-        match *option {
-            "--relaxed" => durability = Durability::Relaxed,
-            "--unshared" => shared = false,
-            "--io-uring" => transport.require_io_uring = true,
-            "--commit-ms" => {
-                let millis = options.next().and_then(|n| n.parse().ok()).ok_or(USAGE)?;
-                tuning.commit_every = Duration::from_millis(millis);
-            }
-            "--hash-budget" => tuning.hash_budget = parse_size(options.next().ok_or(USAGE)?)?,
-            _ => return Err(USAGE.into()),
-        }
-    }
-    let engine = Engine::open(FileDisk::open(image)?, durability, shared, tuning)
-        .map_err(|e| format!("recover: {e:?}"))?;
-    // root mount serves container roots. SAFETY: cannot fail
-    let privileged = unsafe { libc::geteuid() } == 0;
-    let rights = if privileged {
-        ",allow_other,suid,dev"
-    } else {
-        ",nosuid,nodev"
-    };
-    let dev = firn_fuse::mount(mountpoint, &format!("{MOUNT_OPTIONS}{rights}"))?;
-    firn_fuse::serve(dev, Arc::new(fuse::Mount::new(engine.clone())), transport)?;
-    engine
+    store
         .commit()
-        .map_err(|e| format!("final commit: {e:?}"))?;
+        .map_err(|e| format!("cannot format {}: {e}", image.display()))?;
     Ok(())
 }

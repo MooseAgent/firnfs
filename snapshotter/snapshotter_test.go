@@ -37,8 +37,16 @@ func mounted(root string, mkfs ...string) (string, *os.Process, func() error, er
 	if err := server.Start(); err != nil {
 		return "", nil, nil, err
 	}
+	// retried: a parallel test's forked child may hold a file briefly
 	unmount := func() error {
+		deadline := time.Now().Add(10 * time.Second)
 		err := exec.Command("fusermount3", "-u", mountpoint).Run()
+		for ; err != nil && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			err = exec.Command("fusermount3", "-u", mountpoint).Run()
+		}
+		if err != nil {
+			server.Process.Kill()
+		}
 		server.Wait()
 		return err
 	}

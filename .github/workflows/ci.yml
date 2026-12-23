@@ -26,6 +26,7 @@ jobs:
 
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - run: cargo fmt --check
@@ -123,6 +124,7 @@ jobs:
           go build ./...
       - name: Run containerd's snapshotter suite as root
         working-directory: snapshotter
+        timeout-minutes: 10
         run: |
           sudo modprobe fuse
           go test -c -o snapshotter.test .

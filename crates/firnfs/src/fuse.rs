@@ -57,6 +57,9 @@ const LINK_MAX: usize = 4096;
 /// kernel's limit
 const XATTR_LIST_MAX: usize = 1 << 16;
 
+/// of one file, as ext4 has it. they are a list
+const NAMES_MAX: usize = 65_000;
+
 /// size 0: answer the length
 fn sized(out: &mut Out, size: u32, answer: &[u8]) -> Result<(), Errno> {
     let len = answer.len() as u32;
@@ -554,6 +557,9 @@ impl Mount {
         let before = self.engine.key(&state, vol, ino);
         if before != Some(self.key(target)?) {
             return Err(libc::EXDEV);
+        }
+        if (state.node(vol, ino)).is_some_and(|node| node.links.len() >= NAMES_MAX) {
+            return Err(libc::EMLINK);
         }
         let (at, time) = (link(parent, name), now());
         state

@@ -122,7 +122,7 @@ The rest are caveats or costs:
 - A 256th of the data blocks, at most 256 MiB, is held back for writes over data that is already there, so that those do not fail on a full device.
 - A truncation needs no free block.
 - A write that does not cover whole blocks reads the edge blocks first.
-- A file holds at most 1 TiB.
+- A file is at most 16 TiB long less one block, and has at most 65,000 names, both as on ext4.
 - The device is not told which blocks are free. There is no `fstrim`, and a sparse image file does not shrink.
 - A filesystem cannot be resized.
 - An image or a device mounts once.

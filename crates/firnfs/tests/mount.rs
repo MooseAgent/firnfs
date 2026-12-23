@@ -927,7 +927,7 @@ fn a_long_file_costs_the_server_what_it_holds() {
     bench.mount();
     let path = bench.mnt().join("f");
     let file = File::create_new(&path).unwrap();
-    let ends: Vec<u64> = (13..=40).map(|bits| (1 << bits) - 1).collect();
+    let ends: Vec<u64> = (13..=43).map(|bits| (1 << bits) - 1).collect();
     for end in &ends {
         file.write_all_at(b"x", *end).unwrap();
     }
@@ -944,7 +944,7 @@ fn a_long_file_costs_the_server_what_it_holds() {
     bench.unmount();
     bench.mount();
     let file = File::open(&path).unwrap();
-    assert_eq!(file.metadata().unwrap().len(), 1 << 40);
+    assert_eq!(file.metadata().unwrap().len(), 1 << 43);
     for end in &ends {
         let mut there = [0; 2];
         file.read_exact_at(&mut there, end - 1).unwrap();

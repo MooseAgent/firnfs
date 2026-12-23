@@ -13,7 +13,8 @@ pub const ROOT: Ino = 1;
 
 pub const NAME_MAX: usize = 255;
 
-pub const FILE_MAX: u64 = 0x100_0000_0000;
+/// 16 TiB less a block, as ext4: block numbers fit 32 bits
+pub const FILE_MAX: u64 = 0xfff_ffff_f000;
 
 pub const BLOCK: u64 = 4096;
 

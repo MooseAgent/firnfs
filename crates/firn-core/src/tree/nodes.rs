@@ -888,6 +888,21 @@ impl Clone for Level {
     }
 }
 
+/// smallest inode at or above `from`
+fn at_or_above(level: &Level, span: u64, base: Ino, from: Ino) -> Option<Ino> {
+    let first = (from.saturating_sub(base) / span) as usize;
+    if span == 1 {
+        let vals = level.vals.iter().enumerate().skip(first);
+        let (slot, _) = vals.into_iter().find(|(_, val)| val.is_some())?;
+        return Some(base + slot as u64);
+    }
+    let kids = level.kids.iter().enumerate().skip(first);
+    kids.filter_map(|(slot, kid)| Some((slot, kid.as_ref()?)))
+        .find_map(|(slot, kid)| {
+            at_or_above(kid, span / FAN as u64, base + slot as u64 * span, from)
+        })
+}
+
 fn walk<'a>(level: &'a Level, span: u64, base: Ino, out: &mut Vec<(Ino, &'a Node)>) {
     for (slot, val) in level.vals.iter().enumerate() {
         if let Some(node) = val {
@@ -982,6 +997,10 @@ impl Nodes {
             (level, base) = (level.kids[slot].as_deref()?, base + slot as u64 * span);
             span /= FAN as u64;
         }
+    }
+
+    pub fn next(&self, from: Ino) -> Option<Ino> {
+        at_or_above(&self.root, self.span, 0, from)
     }
 
     /// rising inode

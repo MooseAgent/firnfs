@@ -278,8 +278,13 @@ impl Blocks {
         (chunks.iter().flat_map(|chunk| chunk.iter())).skip(first % CHUNK)
     }
 
-    /// shared chunks skipped. past end counts as hole
-    pub fn changed<'a>(&'a self, old: &'a Blocks) -> impl Iterator<Item = (usize, Block)> + 'a {
+    /// from the chunk of block `first` on. shared chunks skipped. past
+    /// end counts as hole
+    pub fn changed<'a>(
+        &'a self,
+        old: &'a Blocks,
+        first: usize,
+    ) -> impl Iterator<Item = (usize, Block)> + 'a {
         let chunk = |blocks: &'a Blocks, c: usize| blocks.chunks.get(c);
         let block = |chunk: Option<&Arc<Vec<Block>>>, r: usize| {
             chunk
@@ -287,7 +292,7 @@ impl Blocks {
                 .copied()
                 .unwrap_or(HOLE)
         };
-        (0..self.chunks.len().max(old.chunks.len()))
+        (first / CHUNK..self.chunks.len().max(old.chunks.len()))
             .map(move |c| (c, chunk(self, c), chunk(old, c)))
             .filter(|(_, new, old)| match (new, old) {
                 (Some(new), Some(old)) => !Arc::ptr_eq(new, old),

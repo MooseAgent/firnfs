@@ -130,7 +130,7 @@ fn repoint(edits: &mut Vec<StoredEdit>, ino: Ino, old: &File, new: &File) {
     let whole = (old.len() / BLOCK) as usize;
     let mut cut = (new.len() < old.len()).then_some((new.len() / BLOCK) as usize);
     let mut over = Vec::new();
-    for (k, block) in new.changed(old) {
+    for (k, block) in new.changed(old, 0) {
         if cut.is_some_and(|cut| k >= cut) {
             break;
         }

@@ -10,8 +10,9 @@ mod serve;
 mod tally;
 mod tar;
 
+use engine::check::{Checked, Place};
 use firn_core::disk::FileDisk;
-use firn_core::model::{Edit, Meta, Op, Vol, ROOT, SCRATCH};
+use firn_core::model::{Edit, Meta, Op, Vol, BLOCK, ROOT, SCRATCH};
 use firn_core::store::Store;
 use std::path::Path;
 use std::process::ExitCode;
@@ -24,6 +25,7 @@ usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
        firnfs drop <mountpoint> <volume>
        firnfs apply <mountpoint> <volume> < layer.tar
        firnfs usage <mountpoint> <volume>
+       firnfs check <image or mountpoint>
        firnfs stats <mountpoint>
        firnfs probe <image>
 
@@ -43,6 +45,10 @@ apply  unpacks a tar from standard input into <volume> as an image
        volume answers nothing else until the stream ends
 usage  prints how many files and directories <volume> made or changed
        since it was forked, and the bytes it wrote for them
+check  reads every block of every file and compares it with its
+       checksum, names the files with damaged blocks, and fails if
+       there are any; an image that is mounted is checked by its
+       mountpoint, while it is in use
 stats  prints how many requests of each kind the mount has served and
        how long the server took over them
 probe  measures the device that holds <image> and prints values for
@@ -107,6 +113,7 @@ fn main() -> ExitCode {
             println!("{nodes} {bytes}");
             Ok(())
         }),
+        ["check", at] => check(Path::new(at)),
         ["stats", mountpoint] => stats(Path::new(mountpoint)),
         _ => Err(USAGE.into()),
     };
@@ -142,6 +149,31 @@ fn fork(mountpoint: &Path, from: &str, wanted: Option<&str>) -> Result<(), Failu
     let wanted = wanted.map(volume).transpose()?;
     println!("{}", control::fork(mountpoint, volume(from)?, wanted)?);
     Ok(())
+}
+
+fn check(at: &Path) -> Result<(), Failure> {
+    let mut step: Box<dyn FnMut(Place) -> Result<Checked, Failure>> = match at.is_dir() {
+        true => Box::new(|from| Ok(control::check(at, from)?)),
+        false => {
+            let engine = serve::engine(at)?;
+            // the log and its second copy, by their digest
+            engine.rest()?;
+            Box::new(move |from| Ok(engine.check(from)))
+        }
+    };
+    let (mut next, mut blocks, mut damaged) = (Some(Place::default()), 0, 0);
+    while let Some(from) = next {
+        let checked = step(from)?;
+        print!("{}", checked.said);
+        next = checked.next;
+        blocks += checked.blocks;
+        damaged += checked.damaged;
+    }
+    println!("{blocks} blocks of {BLOCK} bytes read, {damaged} damaged");
+    match damaged {
+        0 => Ok(()),
+        _ => Err("some files are damaged: restore them from elsewhere".into()),
+    }
 }
 
 fn stats(mountpoint: &Path) -> Result<(), Failure> {

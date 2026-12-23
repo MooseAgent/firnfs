@@ -2,6 +2,7 @@ use crate::attr::{
     attr, errno, file_type, intake_attr, nanos, now, top_attr, PERM_MASK, SPECIAL, TOP_INO,
 };
 use crate::control;
+use crate::engine::check::Place;
 use crate::engine::{link, Engine, State};
 use crate::handles::{Handles, Key};
 use crate::intake::Intake;
@@ -751,7 +752,8 @@ impl Mount {
         out: &mut Out<'_>,
     ) -> Result<(), Errno> {
         let top = self.key(header.nodeid)? == Key::Top;
-        if !top && !(header.nodeid == ROOT_ID && cmd == control::STATS) {
+        let any = matches!(cmd, control::STATS | control::CHECK);
+        if !top && !(header.nodeid == ROOT_ID && any) {
             return Err(libc::ENOTTY);
         }
         // SAFETY: cannot fail
@@ -788,6 +790,14 @@ impl Mount {
                 let used = self.engine.view().usage(vol()?);
                 let (nodes, blocks) = used.ok_or(libc::ENOENT)?;
                 vec![nodes, blocks * BLOCK]
+            }
+            control::CHECK => {
+                let from = Place {
+                    vol: vol()?,
+                    ino: word(data, 1)?,
+                    block: word(data, 2)?,
+                };
+                control::answer(&self.engine.check(from))
             }
             control::STATS => {
                 let mut counts = self.tally.counts();

@@ -1,5 +1,6 @@
 //! store behind one lock, plus inode, volume and kernel bookkeeping
 
+pub mod check;
 mod compact;
 mod upkeep;
 
@@ -508,8 +509,8 @@ impl State {
             nodes += 1;
             if let Body::File(file) = &now.body {
                 blocks += match was.map(|was| &was.body) {
-                    Some(Body::File(was)) => file.changed(was).count(),
-                    _ => file.changed(&File::new()).count(),
+                    Some(Body::File(was)) => file.changed(was, 0).count(),
+                    _ => file.changed(&File::new(), 0).count(),
                 } as u64;
             }
         }

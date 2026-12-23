@@ -6,6 +6,7 @@ use bench::Bench;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::process::Command;
 
 /// where in the image `pattern` is
 fn places(image: &File, pattern: &[u8]) -> Vec<u64> {
@@ -49,6 +50,27 @@ fn a_damaged_block_fails_its_reads_and_nothing_else() {
         assert_eq!(read, [byte; 4096]);
     }
     assert_eq!(fs::read_to_string(&fine).unwrap(), "fine");
+    // named, with its place, whichever way it is asked
+    let check = |at: &std::path::Path| {
+        let done = Command::new(env!("CARGO_BIN_EXE_firnfs"))
+            .arg("check")
+            .arg(at)
+            .output()
+            .unwrap();
+        let said = String::from_utf8(done.stdout).unwrap();
+        (done.status.success(), said)
+    };
+    let (sound, said) = check(&bench.top());
+    assert!(!sound);
+    let named = format!(
+        "volume 1, hurt: bytes from 4096, at byte {} of the image, do not match",
+        at[0]
+    );
+    assert!(said.starts_with(&named), "{said}");
+    assert!(
+        said.ends_with("4 blocks of 4096 bytes read, 1 damaged\n"),
+        "{said}"
+    );
     // part of it would need the rest. all of it does not
     let part: io::Result<()> = file.write_all_at(b"x", 5000).and_then(|()| file.sync_all());
     assert!(part.is_err());
@@ -56,7 +78,10 @@ fn a_damaged_block_fails_its_reads_and_nothing_else() {
     file.sync_all().unwrap();
     drop(file);
     bench.unmount();
+    let healed = (true, "4 blocks of 4096 bytes read, 0 damaged\n".to_string());
+    assert_eq!(check(&bench.root.join("img")), healed);
     bench.mount();
+    assert_eq!(check(&bench.top()), healed);
     assert_eq!(fs::read(&hurt).unwrap(), whole);
 }
 

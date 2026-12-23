@@ -1,5 +1,6 @@
 //! ioctls on the mount's top directory, and the stream a volume takes
 
+use crate::engine::check::{Checked, Place};
 use crate::tally::Counts;
 use firn_core::model::Vol;
 use std::fs::{File, OpenOptions};
@@ -20,6 +21,10 @@ const READ: u32 = 2;
 pub const FORK: u32 = request(READ | WRITE, 1, 16);
 pub const SEAL: u32 = request(WRITE, 2, 8);
 pub const DROP: u32 = request(WRITE, 3, 8);
+/// in: where to go on, see `Place`. out: where after that, all ones at
+/// the end, blocks read, blocks damaged, then lines of text
+pub const CHECK: u32 = request(READ | WRITE, 6, CHECK_WORDS as u32 * 8);
+const CHECK_WORDS: usize = 1024;
 /// in: volume. out: nodes, bytes changed since fork
 pub const USAGE: u32 = request(READ | WRITE, 5, 16);
 pub const STATS: u32 = request(READ, 4, size_of::<Counts>() as u32);
@@ -74,6 +79,49 @@ pub fn apply(mount: &Path, vol: Vol, mut tar: impl Read) -> io::Result<()> {
         }
         intake.write_all(&piece[..filled])?;
     }
+}
+
+pub fn check(mount: &Path, from: Place) -> io::Result<Checked> {
+    let mut arg = [0; CHECK_WORDS];
+    arg[..3].copy_from_slice(&[from.vol, from.ino, from.block]);
+    send(mount, CHECK, &mut arg)?;
+    let [vol, ino, block, blocks, damaged, rest @ ..] = arg;
+    let said: Vec<u8> = (rest.iter())
+        .flat_map(|word| word.to_ne_bytes())
+        .take_while(|byte| *byte != 0)
+        .collect();
+    Ok(Checked {
+        next: (vol != Vol::MAX).then_some(Place { vol, ino, block }),
+        blocks,
+        damaged,
+        said: String::from_utf8_lossy(&said).into_owned(),
+    })
+}
+
+/// as `check` reads it
+pub fn answer(checked: &Checked) -> Vec<u64> {
+    let end = Place {
+        vol: Vol::MAX,
+        ino: 0,
+        block: 0,
+    };
+    let next = checked.next.unwrap_or(end);
+    let head = [
+        next.vol,
+        next.ino,
+        next.block,
+        checked.blocks,
+        checked.damaged,
+    ];
+    // one word stays zero: the text ends
+    let room = 8 * (CHECK_WORDS - head.len() - 1);
+    let said = &checked.said.as_bytes()[..checked.said.len().min(room)];
+    let text = said.chunks(8).map(|part| {
+        let mut word = [0; 8];
+        word[..part.len()].copy_from_slice(part);
+        u64::from_ne_bytes(word)
+    });
+    head.into_iter().chain(text).chain([0]).collect()
 }
 
 pub fn stats(mount: &Path) -> io::Result<Counts> {

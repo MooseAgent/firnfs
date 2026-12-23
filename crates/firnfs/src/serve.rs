@@ -186,6 +186,18 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
     Ok(served?)
 }
 
+/// the filesystem of an image that is not mounted
+pub fn engine(image: &Path) -> Result<Arc<Engine>, Failure> {
+    let options = Options::default();
+    let engine = Engine::open(
+        || FileDisk::open(image),
+        options.durability,
+        true,
+        options.tuning,
+    );
+    engine.map_err(|e| format!("cannot open {}: {e}", image.display()).into())
+}
+
 /// umount(8) returns before the server's last commit
 const LEAVING: Duration = Duration::from_secs(10);
 

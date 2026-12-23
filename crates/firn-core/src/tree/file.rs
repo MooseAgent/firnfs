@@ -841,8 +841,13 @@ impl File {
         self.blocks.from(first)
     }
 
-    pub fn changed<'a>(&'a self, old: &'a File) -> impl Iterator<Item = (usize, Block)> + 'a {
-        self.blocks.changed(&old.blocks)
+    /// blocks unlike `old`'s, from about `first` on
+    pub fn changed<'a>(
+        &'a self,
+        old: &'a File,
+        first: usize,
+    ) -> impl Iterator<Item = (usize, Block)> + 'a {
+        self.blocks.changed(&old.blocks, first)
     }
 }
 

@@ -10,6 +10,7 @@ mod plan;
 mod volumes;
 mod xattrs;
 
+pub use blocks::Block;
 pub use file::*;
 pub use fs::*;
 pub use names::*;

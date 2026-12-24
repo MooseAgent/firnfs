@@ -279,11 +279,18 @@ fn a_killed_server_is_followed_by_the_next() {
     server.kill().unwrap();
     server.wait().unwrap();
     assert!(mounted(&bench.top()));
+    // as the next server asks. on one line: CI shows the first
+    let asked = fs::read_dir(bench.top()).and_then(|mut all| all.next().transpose());
     bench.mount();
     let file = bench.mnt().join("file");
     eventually("nobody serves", || {
         fs::read_to_string(&file).is_ok_and(|read| read == "kept")
     });
     bench.unmount();
-    assert!(!mounted(&bench.top()), "the dead mount is still below");
+    let said = fs::read_to_string(bench.root.join("said")).unwrap();
+    assert!(
+        !mounted(&bench.top()),
+        "the dead mount is still below. asked after the kill, it said {asked:?}. the server said: {}",
+        said.replace('\n', " | ")
+    );
 }

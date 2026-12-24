@@ -223,7 +223,8 @@ impl Bench {
         self.server = Some(server.spawn().unwrap());
         let device = fs::metadata(&self.root).unwrap().dev();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while fs::metadata(self.top()).unwrap().dev() == device {
+        // not to be asked at all: the mount of a server that was killed
+        while fs::metadata(self.top()).is_ok_and(|on| on.dev() == device) {
             assert!(Instant::now() < deadline, "mount did not appear");
             std::thread::sleep(Duration::from_millis(10));
         }

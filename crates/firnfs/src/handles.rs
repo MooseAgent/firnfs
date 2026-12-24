@@ -4,6 +4,7 @@ use firn_core::model::{Ino, Vol};
 use firn_fuse::abi::ROOT_ID;
 use firn_fuse::Errno;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher, RandomState};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Key {
@@ -35,11 +36,61 @@ struct Refused {
 /// free blocks, free bytes of the log
 pub type Room = (u64, u64);
 
+/// for keys the server made itself. seeded: a tenant sees inode numbers,
+/// and could keep those that meet in the table
+#[derive(Clone)]
+struct Mix(u64);
+
+impl Mix {
+    fn seeded() -> Mix {
+        Mix(RandomState::new().hash_one(0))
+    }
+}
+
+impl BuildHasher for Mix {
+    type Hasher = Mix;
+
+    fn build_hasher(&self) -> Mix {
+        self.clone()
+    }
+}
+
+impl Hasher for Mix {
+    fn write_u64(&mut self, word: u64) {
+        let product = (self.0 ^ word) as u128 * 0x9e37_79b9_7f4a_7c15;
+        self.0 = (product >> 64) as u64 ^ product as u64;
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|byte| self.write_u64(*byte as u64));
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+struct Slot {
+    key: Key,
+    /// lookups the kernel holds. 0: free
+    count: u64,
+    /// of keys that were in it
+    turn: u32,
+}
+
+/// an id is a slot and its turn: no id comes twice
+fn id_of(slot: usize, turn: u32) -> u64 {
+    (turn as u64) << 32 | slot as u64 + ROOT_ID
+}
+
+fn slot_of(id: u64) -> usize {
+    ((id & u32::MAX as u64) as usize).wrapping_sub(ROOT_ID as usize)
+}
+
 pub struct Handles {
-    ids: HashMap<Key, u64>,
-    /// key, lookups held by kernel
-    held: HashMap<u64, (Key, u64)>,
-    next: u64,
+    ids: HashMap<Key, u64, Mix>,
+    slots: Vec<Slot>,
+    free: Vec<u32>,
     /// by caller thread. see `Handles::stale`
     breaks: HashMap<u32, Break>,
     /// why the kernel's write of pages it had taken failed. see `refuse`
@@ -58,10 +109,26 @@ impl Default for Handles {
 impl Handles {
     /// `root`: what the mount point shows
     pub fn below(root: Key) -> Handles {
+        Handles::of(vec![Slot {
+            key: root,
+            count: 1,
+            turn: 0,
+        }])
+    }
+
+    fn of(slots: Vec<Slot>) -> Handles {
+        let mut ids = HashMap::with_hasher(Mix::seeded());
+        let mut free = Vec::new();
+        for (n, slot) in slots.iter().enumerate() {
+            match slot.count {
+                0 => free.push(n as u32),
+                _ => drop(ids.insert(slot.key, id_of(n, slot.turn))),
+            }
+        }
         Handles {
-            ids: HashMap::from([(root, ROOT_ID)]),
-            held: HashMap::from([(ROOT_ID, (root, 1))]),
-            next: ROOT_ID + 1,
+            ids,
+            slots,
+            free,
             breaks: HashMap::new(),
             refused: HashMap::new(),
         }
@@ -69,8 +136,14 @@ impl Handles {
 }
 
 impl Handles {
+    /// None: not an id the kernel holds
+    fn slot(&self, id: u64) -> Option<&Slot> {
+        let slot = self.slots.get(slot_of(id))?;
+        (slot.count > 0 && id_of(slot_of(id), slot.turn) == id).then_some(slot)
+    }
+
     pub fn key(&self, id: u64) -> Option<Key> {
-        self.held.get(&id).map(|held| held.0)
+        self.slot(id).map(|slot| slot.key)
     }
 
     pub fn holds(&self, key: Key) -> bool {
@@ -92,21 +165,36 @@ impl Handles {
     /// one more lookup held
     pub fn remember(&mut self, key: Key) -> u64 {
         let id = *self.ids.entry(key).or_insert_with(|| {
-            self.next += 1;
-            self.next - 1
+            let slot = match self.free.pop() {
+                Some(slot) => slot as usize,
+                None => {
+                    self.slots.push(Slot {
+                        key,
+                        count: 0,
+                        turn: 0,
+                    });
+                    self.slots.len() - 1
+                }
+            };
+            self.slots[slot].key = key;
+            id_of(slot, self.slots[slot].turn)
         });
-        self.held.entry(id).or_insert((key, 0)).1 += 1;
+        self.slots[slot_of(id)].count += 1;
         id
     }
 
     /// Some: kernel holds nothing more
     pub fn forget(&mut self, id: u64, count: u64) -> Option<Key> {
-        let held = self.held.get_mut(&id)?;
-        held.1 = held.1.saturating_sub(count);
-        if held.1 > 0 || id == ROOT_ID {
+        self.slot(id)?;
+        let slot = &mut self.slots[slot_of(id)];
+        if slot.count > count || id == ROOT_ID {
+            slot.count = slot.count.saturating_sub(count).max(1);
             return None;
         }
-        let key = self.held.remove(&id)?.0;
+        slot.count = 0;
+        slot.turn = slot.turn.wrapping_add(1);
+        let key = slot.key;
+        self.free.push(slot_of(id) as u32);
         self.ids.remove(&key);
         self.refused.remove(&id);
         Some(key)
@@ -163,5 +251,61 @@ impl Handles {
             Some(b) if refused => b.refused = true,
             _ => drop(self.breaks.remove(&thread)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn node(ino: Ino) -> Key {
+        Key::Node { vol: 7, ino }
+    }
+
+    /// beside a map that says what the kernel holds
+    #[test]
+    fn the_kernels_ids_name_what_they_named() {
+        let mut seed = 9u64;
+        let mut below = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let mut handles = Handles::default();
+        let mut held: BTreeMap<u64, (Key, u64)> = BTreeMap::new();
+        let mut gone = BTreeSet::new();
+        for _ in 0..200_000 {
+            let key = node(below(500));
+            match below(3) {
+                0 => {
+                    let Some(id) = handles.id(key) else { continue };
+                    let there = held.get_mut(&id).unwrap();
+                    let count = 1 + below(there.1);
+                    there.1 -= count;
+                    let last = there.1 == 0;
+                    assert_eq!(handles.forget(id, count), last.then_some(key));
+                    if last {
+                        held.remove(&id);
+                        gone.insert(id);
+                    }
+                }
+                _ => {
+                    let id = handles.remember(key);
+                    assert!(!gone.contains(&id));
+                    let there = held.entry(id).or_insert((key, 0));
+                    assert_eq!(there.0, key);
+                    there.1 += 1;
+                }
+            }
+        }
+        for (id, (key, _)) in &held {
+            assert_eq!(
+                (handles.key(*id), handles.id(*key)),
+                (Some(*key), Some(*id))
+            );
+        }
+        assert!(gone.iter().all(|id| handles.key(*id).is_none()));
+        assert_eq!(handles.key(ROOT_ID), Some(Key::Top));
+        assert_eq!(handles.within(7).count(), held.len());
     }
 }

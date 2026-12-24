@@ -47,7 +47,7 @@ pub struct Engine {
     /// see `Engine::key`
     shared: bool,
     reader: Reader,
-    pace: Pace,
+    pace: Arc<Pace>,
     epoch: Arc<Epoch>,
     /// wakes the compactor
     due: SyncSender<()>,
@@ -242,7 +242,7 @@ impl Engine {
             durability,
             shared,
             reader,
-            pace: Pace::default(),
+            pace: Arc::default(),
             epoch,
             due,
             leaving: AtomicBool::new(false),

@@ -1,134 +1,198 @@
 //! writers held to what the device takes. a commit flushes all that was
-//! written before it, by anyone, so an fsync waits for what piles up
+//! written before it, by anyone, so an fsync waits for what piles up.
+//!
+//! a window, as a network has: so many bytes may be unflushed, and each
+//! flush that lands lets the next ones in. how long it took sizes it
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// what may pile up, as time the device needs for it: a flush takes
-/// about as long. a small pile keeps a fast one no longer busy
-const PILE: f64 = 0.1;
-const SMALL: (f64, f64) = (32e6, 0.2);
+/// what a window may take the device, in seconds
+const PILE: f64 = 0.05;
 
-/// fewer bytes say nothing of the rate. more do if there was that much
-/// work for the device, in seconds, or if it took that long
-const TELLING: f64 = 2e6;
-const WORK: (f64, f64) = (0.02, 0.1);
+/// never narrower: half of it still tells how fast the device is, so no
+/// stall leaves a window that stays small
+const LEAST: u64 = 8 << 20;
+const FIRST: u64 = 128 << 20;
 
-/// most the rate goes up by from one flush to the next: a disk with a
-/// limit is fast for a moment after a pause
-const RISE: f64 = 1.25;
+/// change of the window by one flush, at most. a disk with a limit is
+/// fast for a moment after a pause, and one slow flush may be chance
+const WIDER: f64 = 1.25;
+const NARROWER: f64 = 0.25;
 
-/// taken for the rate until one was seen
-const GUESS: u64 = 1 << 30;
+/// a write up to this may go a little over: it adds next to nothing, and
+/// would wait as long as a large one
+const SMALL: u64 = 64 << 10;
 
-/// longest wait of one write: other requests come to its queue too.
-/// only a slow device makes it that long
+/// longest wait of one write: other requests come to its thread too
 const WAIT: Duration = Duration::from_millis(250);
 
 pub struct Pace {
+    /// bytes so far, and of those in a flush that began, or landed
     written: AtomicU64,
-    /// of those, on the device
-    flushed: AtomicU64,
-    /// bytes a second
-    rate: AtomicU64,
-    /// when the device has time for the next write
-    next: Mutex<Instant>,
+    begun: AtomicU64,
+    landed: AtomicU64,
+    window: AtomicU64,
     /// writes that wait now
     held: AtomicU32,
-    /// one at a time
-    under_way: Mutex<Option<Flush>>,
-}
-
-struct Flush {
-    upto: u64,
-    bytes: u64,
-    start: Instant,
+    /// since when a flush is under way
+    since: Mutex<Instant>,
+    room: Condvar,
+    /// half a window waits for a flush to begin
+    ripe: AtomicBool,
+    ripened: Condvar,
 }
 
 impl Default for Pace {
     fn default() -> Pace {
         Pace {
             written: AtomicU64::new(0),
-            flushed: AtomicU64::new(0),
-            rate: AtomicU64::new(GUESS),
-            next: Mutex::new(Instant::now()),
+            begun: AtomicU64::new(0),
+            landed: AtomicU64::new(0),
+            window: AtomicU64::new(FIRST),
             held: AtomicU32::new(0),
-            under_way: Mutex::default(),
+            since: Mutex::new(Instant::now()),
+            room: Condvar::new(),
+            ripe: AtomicBool::new(false),
+            ripened: Condvar::new(),
         }
     }
 }
 
 impl Pace {
-    fn under_way(&self) -> MutexGuard<'_, Option<Flush>> {
-        self.under_way
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn since(&self) -> MutexGuard<'_, Instant> {
+        self.since.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// a flush that takes long says so before it lands
-    fn rate(&self) -> f64 {
-        let rate = self.rate.load(Ordering::Relaxed) as f64;
-        match &*self.under_way() {
-            Some(flush) => {
-                let bytes = (flush.bytes as f64).max(TELLING);
-                rate.min(bytes / flush.start.elapsed().as_secs_f64())
-            }
-            None => rate,
+    /// false: the window is full
+    fn enter(&self, len: u64) -> bool {
+        let window = self.window.load(Relaxed);
+        let window = window + if len <= SMALL { window / 8 } else { 0 };
+        let landed = self.landed.load(Relaxed);
+        let open = self.written.load(Relaxed) - landed <= window;
+        if open {
+            self.written.fetch_add(len, Relaxed);
         }
+        open
     }
 
     /// before a write of `len`, with no lock held
     pub fn admit(&self, len: usize) {
         let len = len as u64;
-        let written = self.written.fetch_add(len, Ordering::Relaxed) + len;
-        let rate = self.rate();
-        let piled = written.saturating_sub(self.flushed.load(Ordering::Relaxed)) as f64;
-        let most = (rate * PILE).max(SMALL.0.min(rate * SMALL.1));
-        if piled <= most {
-            return;
+        if !self.enter(len) {
+            self.held.fetch_add(1, Relaxed);
+            let (_order, late) = (self.room)
+                .wait_timeout_while(self.since(), WAIT, |_| !self.enter(len))
+                .unwrap_or_else(PoisonError::into_inner);
+            if late.timed_out() {
+                self.written.fetch_add(len, Relaxed);
+            }
+            self.held.fetch_sub(1, Relaxed);
         }
-        // twice the pile, half the rate: it may have been a faster device
-        let taken = Duration::from_secs_f64(len as f64 / rate * piled / most);
-        let now = Instant::now();
-        let wait = {
-            let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
-            let turn = (*next).max(now);
-            *next = turn + taken;
-            turn - now
-        };
-        self.held.fetch_add(1, Ordering::Relaxed);
-        thread::sleep(wait.min(WAIT));
-        self.held.fetch_sub(1, Ordering::Relaxed);
+        // one half lands while the other fills
+        let waits = self.written.load(Relaxed) - self.begun.load(Relaxed);
+        if waits > self.window.load(Relaxed) / 2 && !self.ripe.swap(true, Relaxed) {
+            let _order = self.since();
+            self.ripened.notify_one();
+        }
     }
 
     pub fn holds(&self) -> bool {
-        self.held.load(Ordering::Relaxed) > 0
+        self.held.load(Relaxed) > 0
+    }
+
+    /// true: a flush is due before `until`
+    pub fn ripens(&self, until: Instant) -> bool {
+        let left = until.saturating_duration_since(Instant::now());
+        let ripe = |_: &mut Instant| !self.ripe.load(Relaxed);
+        drop((self.ripened).wait_timeout_while(self.since(), left, ripe));
+        self.ripe.load(Relaxed)
     }
 
     pub fn flushes(&self) {
-        let upto = self.written.load(Ordering::Relaxed);
-        *self.under_way() = Some(Flush {
-            upto,
-            bytes: upto - self.flushed.load(Ordering::Relaxed),
-            start: Instant::now(),
-        });
+        *self.since() = Instant::now();
+        self.begun.store(self.written.load(Relaxed), Relaxed);
+        self.ripe.store(false, Relaxed);
     }
 
-    pub fn landed(&self) {
-        let Some(flush) = self.under_way().take() else {
-            return;
-        };
-        self.flushed.store(flush.upto, Ordering::Relaxed);
-        let rate = self.rate.load(Ordering::Relaxed) as f64;
-        let (bytes, took) = (flush.bytes as f64, flush.start.elapsed().as_secs_f64());
-        if bytes < TELLING || bytes < rate * WORK.0 && took < WORK.1 {
-            return;
+    pub fn lands(&self) {
+        let since = self.since();
+        let begun = self.begun.load(Relaxed);
+        let bytes = begun - self.landed.swap(begun, Relaxed);
+        let window = self.window.load(Relaxed);
+        self.window
+            .store(sized(window, bytes, since.elapsed()), Relaxed);
+        self.room.notify_all();
+    }
+
+    /// device refused: so is every write from here on, and none waits
+    pub fn over(&self) {
+        let _order = self.since();
+        self.window.store(u64::MAX / 2, Relaxed);
+        self.room.notify_all();
+    }
+}
+
+/// next window, after a flush of so many bytes. a small one says little:
+/// only that far too much was let in, if it took too long all the same
+fn sized(window: u64, bytes: u64, took: Duration) -> u64 {
+    let took = took.as_secs_f64();
+    if bytes < window / 2 && (bytes < LEAST / 2 || took < PILE) {
+        return window;
+    }
+    let (now, fits) = (window as f64, bytes as f64 * PILE / took.max(1e-6));
+    (fits.clamp(now * NARROWER, now * WIDER) as u64).max(LEAST)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// windows, flush by flush, on a device of so many bytes a second
+    fn windows(first: u64, rate: f64, latency: f64) -> impl Iterator<Item = u64> {
+        std::iter::successors(Some(first), move |&window| {
+            let bytes = window / 2 + 1;
+            let took = Duration::from_secs_f64(latency + bytes as f64 / rate);
+            Some(sized(window, bytes, took))
+        })
+    }
+
+    #[test]
+    fn a_window_finds_its_device_from_anywhere() {
+        for rate in [1e8, 1e9, 1e10] {
+            for first in [LEAST, FIRST, 100 * FIRST] {
+                let window = windows(first, rate, 1e-4).nth(40).unwrap() as f64;
+                let least = (rate * PILE).max(LEAST as f64);
+                assert!(window >= 0.9 * least, "{first} at {rate}: {window}");
+                assert!(window <= 1.3 * least, "{first} at {rate}: {window}");
+            }
         }
-        // far too high does harm at once, too low is soon made good
-        let seen = bytes / took;
-        let rate = ((rate.min(4.0 * seen) + seen) / 2.0).min(RISE * rate);
-        self.rate.store(rate as u64 + 1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_stall_is_made_good() {
+        let stalled = sized(FIRST, FIRST, Duration::from_secs(60));
+        assert!(stalled < FIRST);
+        let flushes = windows(stalled, 1e10, 1e-4).position(|window| window >= FIRST);
+        assert!(flushes.unwrap() < 10);
+    }
+
+    #[test]
+    fn a_small_flush_says_little() {
+        let long = Duration::from_secs(1);
+        assert_eq!(sized(FIRST, 4096, long), FIRST);
+        assert_eq!(sized(FIRST, 4096, Duration::from_micros(1)), FIRST);
+        assert!(sized(FIRST, LEAST, long) < FIRST);
+    }
+
+    #[test]
+    fn nothing_waits_for_a_device_that_is_gone() {
+        let pace = Pace::default();
+        pace.admit(2 * FIRST as usize);
+        pace.over();
+        let start = Instant::now();
+        (0..1000).for_each(|_| pace.admit(1 << 20));
+        assert!(start.elapsed() < WAIT);
     }
 }

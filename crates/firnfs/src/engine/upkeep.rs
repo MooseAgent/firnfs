@@ -7,7 +7,7 @@ use firn_core::store::{StoreError, Ticket, TWIN_STEP};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// intervals without a commit until the log is completed at rest
 const QUIET: u32 = 20;
@@ -40,7 +40,7 @@ impl Engine {
                 self.pace.flushes();
                 let whole = !ticket.partial();
                 self.land(ticket)?;
-                self.pace.landed();
+                self.pace.lands();
                 whole
             }
             None => true,
@@ -126,13 +126,22 @@ impl Engine {
 
     pub(super) fn spawn_upkeep(self: &Arc<Self>, every: Duration) {
         let engine = Arc::downgrade(self);
-        let mut pause = (0, 0);
+        let pace = self.pace.clone();
+        let (mut pause, mut next) = ((0, 0), Instant::now() + every);
         thread::spawn(move || loop {
-            thread::sleep(every);
+            let early = pace.ripens(next);
             let Some(engine) = engine.upgrade() else {
                 return;
             };
-            if let Err(e) = engine.tend(&mut pause) {
+            let done = if early && Instant::now() < next {
+                engine.commit()
+            } else {
+                let done = engine.tend(&mut pause);
+                next = Instant::now() + every;
+                done
+            };
+            if let Err(e) = done {
+                pace.over();
                 say(&format!(
                     "{}: every change from here on fails, reads go on. mount again once the device is well",
                     engine.cause(&e)

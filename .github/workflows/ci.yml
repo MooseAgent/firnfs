@@ -3,6 +3,7 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -83,7 +84,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - run: cargo build --release -p firnfs
+      - run: cargo static
       - name: Install what the suite needs
         run: |
           sudo apt-get update
@@ -178,7 +179,7 @@ jobs:
         working-directory: snapshotter
         timeout-minutes: 20
         run: |
-          cargo build --release -p firnfs
+          cargo static
           sudo --preserve-env=FIRNFS_MOUNT_OPTIONS,GITHUB_STEP_SUMMARY \
             env FIRNFS="$GITHUB_WORKSPACE/target/release/firnfs" \
             ./containers.test -test.run Workloads
@@ -188,7 +189,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: cargo build --release -p firnfs
+      - run: cargo static
       - name: Install what the workloads run
         run: |
           sudo apt-get update
@@ -202,3 +203,64 @@ jobs:
           flag=/sys/module/fuse/parameters/enable_uring
           if [ -e "$flag" ]; then echo Y | sudo tee "$flag"; fi
           sudo env "PATH=$PATH" bench/cases.sh target/release/firnfs | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # what a release is: one static file for each kind of machine, alone in a
+  # container image. first it has to build firnfs on itself
+  image:
+    runs-on: ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - machine: ubuntu-24.04
+            arch: amd64
+          - machine: ubuntu-24.04-arm
+            arch: arm64
+    name: image (${{ matrix.arch }})
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo static
+      # root's cargo is the runner's: it fetches what firnfs depends on
+      - name: Build firnfs on it, in containers
+        run: |
+          sudo modprobe fuse
+          flag=/sys/module/fuse/parameters/enable_uring
+          if [ -e "$flag" ]; then echo Y | sudo tee "$flag"; fi
+          sudo --preserve-env=GITHUB_ACTIONS env "PATH=$PATH" "HOME=$HOME" \
+            suites/image.sh target/release/firnfs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firnfs-${{ matrix.arch }}
+          path: target/release/firnfs
+
+  # a version tag publishes the files `image` tested, if all else passed
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, build, suites, snapshotter, workloads, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: firnfs-*
+      - name: Push one image for both kinds of machine
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          version=${GITHUB_REF_NAME#v}
+          # the tag says what the program says
+          grep -qx "version = \"$version\"" crates/firnfs/Cargo.toml
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+          for arch in amd64 arm64; do
+            # where the Dockerfile looks. an artifact has lost its mode
+            install -D "firnfs-$arch/firnfs" "$arch/target/release/firnfs"
+            docker build --platform "linux/$arch" -t "$image:$version-$arch" -f Dockerfile "$arch"
+            docker push "$image:$version-$arch"
+          done
+          docker buildx imagetools create -t "$image:$version" -t "$image:latest" \
+            "$image:$version-amd64" "$image:$version-arm64"

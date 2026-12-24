@@ -24,7 +24,7 @@ jobs:
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
-      - run: cargo build --release -p firnfs
+      - run: cargo static
       - name: Install what the suites need
         run: |
           sudo apt-get update

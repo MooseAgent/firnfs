@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
-# The container image, building firnfs on firnfs.
+# The container image, run as docs/usage.md says.
 #
-#   sudo suites/image.sh <firnfs binary, from `cargo static`>
+#   sudo suites/image.sh <firnfs binary, with firnfs-snapshotter beside it>
 #
-# Makes the image from the binary and runs the server as docs/usage.md says.
-# The checkout and its dependencies go to a volume that is then sealed. A
-# container builds firnfs in a fork of it, without network, and another
-# builds it in a copy on the host's filesystem. Fails unless the two results
-# are the same byte for byte. The server then becomes the program that was
-# built on it, without unmounting, and checks every block.
+# Makes the image from the two programs. Serves a filesystem with the least
+# privileges and with all of them, gives a fork to another container, kills
+# the server and starts it again where its mount was left, puts a new copy
+# of the program in its place without unmounting, and checks every block.
+# release/build.sh runs the snapshotter from the image.
 #
-# Needs docker, and cargo for the dependencies.
+# Needs docker.
 . "$(dirname "$0")/rig.sh"
 
-firnfs=$(realpath "$1")
+programs=$(dirname "$(realpath "$1")")
 repo=$(dirname "$here")
-channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$repo/rust-toolchain.toml")
-tools=rust:$channel-slim
+# as snapshotter/host_test.go has it
+alpine=mirror.gcr.io/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 work=$(mktemp -d "${SUITE_DIR:-/var/tmp}/firnfs-suite.XXXXXX")
 name=firnfs-suite-$$
 # the parent: a mount point with a dead mount on it cannot be bound
@@ -28,95 +27,77 @@ cleanup() {
     trap - ERR
     [ "$status" = 0 ] || docker logs "$name" 2>&1 | grep -v '^Error response'
     docker rm -f "$name" >/dev/null 2>&1
-    docker volume rm "$name" >/dev/null 2>&1
     docker image rm "$name" >/dev/null 2>&1
     let_go "$top"
     umount "$work/srv" 2>/dev/null
-    rm -f "$work/data/img" "$work/log" "$work/context/target/release/firnfs"
-    rmdir "$work/context/target/release" "$work/context/target" "$work/context" \
-        "$work/data" "$top" "$work/srv" "$work"
+    rm -f "$work/data/img"
+    rmdir "$work/data" "$top" "$work/srv" "$work"
 }
 trap cleanup EXIT
 
-mkdir -p "$work/context/target/release" "$work/data" "$top"
-cp "$firnfs" "$work/context/target/release/firnfs"
-docker build -q -t "$name" -f "$repo/Dockerfile" "$work/context" >/dev/null
-# 125 and up: the runtime could not start it
-started=0
-docker run --rm "$name" >/dev/null 2>&1 || started=$?
-[ "$started" -lt 125 ] || fail "$1 does not run in an empty image: build it with cargo static"
+mkdir -p "$work/data" "$top"
+docker build -q -t "$name" -f "$repo/release/Dockerfile" "$programs" >/dev/null
+docker run --rm "$name" version >/dev/null ||
+    fail "$1 does not run in an empty image: build it with cargo static"
+docker run --rm --entrypoint /firnfs-snapshotter "$name" -h 2>/dev/null ||
+    fail "the snapshotter beside $1 does not run in an empty image: build it with CGO_ENABLED=0"
 
 # mounts made below it in a container reach the host
 mount --bind "$work/srv" "$work/srv"
 mount --make-shared "$work/srv"
 
+# await <command...>: until it succeeds, while the server runs
+await() {
+    until "$@" 2>/dev/null; do
+        [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ]
+        sleep 0.05
+    done
+}
 # serve <privileges...>: as docs/usage.md has it
 serve() {
     docker run -d --name "$name" --network none --device /dev/fuse "$@" \
         -v "$work/data:/data" --mount "type=bind,src=$work/srv,dst=/srv,bind-propagation=rshared" \
         "$name" mount /data/img /srv/firn >/dev/null
-    until mountpoint -q "$top"; do
-        [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || exit 1
-        sleep 0.05
-    done
+    await mountpoint -q "$top"
 }
 inside() { docker exec "$name" /firnfs "$@"; }
-# what a step that failed had to say
-said() {
-    cat "$work/log" >&2
-    exit 1
-}
 
-docker run --rm -v "$work/data:/data" "$name" mkfs /data/img 4G --sparse
+docker run --rm -v "$work/data:/data" "$name" mkfs /data/img 1G --sparse
 
 # the least it takes. the profiles of the runtime forbid io_uring
 serve --cap-add SYS_ADMIN --security-opt apparmor=unconfined
 echo served >"$top/1/least"
 [ "$(cat "$top/1/least")" = served ]
-rm "$top/1/least"
 docker stop "$name" >/dev/null
 ! mountpoint -q "$top" || fail "stopped, and still mounted"
 docker rm "$name" >/dev/null
 
 serve --cap-add SYS_ADMIN --cap-add SYS_NICE --cap-add SYS_RESOURCE \
     --security-opt apparmor=unconfined --security-opt seccomp=unconfined
+[ "$(cat "$top/1/least")" = served ]
 
-# what is committed, and where cargo then finds what it depends on
-git -C "$repo" archive HEAD | tar -x -C "$top/1"
-(cd "$top/1" && cargo vendor --locked vendor 2>"$work/log" >>.cargo/config.toml) || said
-sync -f "$top/1"
+# a volume is a directory to another container
 inside seal /srv/firn 1
 fork=$top/$(inside fork /srv/firn 1)
+docker run -q --rm --network none -v "$fork:/work" "$alpine" sh -c 'cat /work/least >/work/made'
+sync "$fork/made"
+[ "$(cat "$fork/made")" = served ]
+[ ! -e "$top/1/made" ]
 
-docker pull -q "$tools" >/dev/null
-# tools <options...> -- <command...>: without network, on this toolchain
-tools() {
-    local options=()
-    while [ "$1" != -- ]; do options+=("$1"); shift; done
-    docker run --rm --network none -e "RUSTUP_TOOLCHAIN=$channel" "${options[@]}" "$tools" "${@:2}"
-}
-# build <what is /src>: seconds it took
-build() {
-    local start=$SECONDS
-    tools -v "$1:/src" -w /src -- cargo --offline --locked static >"$work/log" 2>&1 || said
-    echo $((SECONDS - start))
-}
+# killed, its mount stays and answers nothing. the next server takes the place
+docker kill "$name" >/dev/null
+docker start "$name" >/dev/null
+await test -e "$fork/made"
+[ "$(cat "$fork/made")" = served ]
 
-docker volume create "$name" >/dev/null
-tools -v "$top/1:/sealed:ro" -v "$name:/src" -- cp -a /sealed/. /src
-on_firnfs=$(build "$fork")
-beside=$(build "$name")
-built=$fork/target/release/firnfs
-size=$(stat -c %s "$built")
-tools -v "$name:/beside:ro" -v "$fork:/src:ro" -- cmp /beside/target/release/firnfs /src/target/release/firnfs ||
-    fail "built on firnfs and beside it, the two programs differ"
-
-# the server becomes what was built on it
-docker cp -q "$built" "$name:/firnfs"
+# a new file at the path the server was started from, then the server is it
+server=/proc/$(docker inspect -f '{{.State.Pid}}' "$name")/exe
+docker cp -q "$programs/firnfs" "$name:/firnfs"
+[ "$(readlink "$server")" = "/firnfs (deleted)" ]
 inside upgrade /srv/firn
-cmp "/proc/$(docker inspect -f '{{.State.Pid}}' "$name")/exe" "$built"
+[ "$(readlink "$server")" = /firnfs ]
+[ "$(cat "$fork/made")" = served ]
+
 inside check /srv/firn
 docker stop "$name" >/dev/null
 docker run --rm -v "$work/data:/data" "$name" check /data/img
-
-echo "${GITHUB_ACTIONS:+::notice::}built in $on_firnfs s on firnfs and in $beside s beside it: the same $size bytes"

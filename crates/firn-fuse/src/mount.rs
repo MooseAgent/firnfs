@@ -203,7 +203,8 @@ pub fn vacate(at: &Path) -> bool {
     // always a request, where the kernel may still know attributes.
     // SAFETY: string ends with a zero, and plain data comes back
     let asked = unsafe { libc::statfs(path.as_ptr(), &mut zeroed()) };
-    let gone = [libc::ENOTCONN, libc::ECONNABORTED].map(Some);
+    // the last: its queue thread is dead, and the rest about to follow
+    let gone = [libc::ENOTCONN, libc::ECONNABORTED, libc::ECANCELED].map(Some);
     let dead = asked != 0 && gone.contains(&io::Error::last_os_error().raw_os_error());
     if dead {
         detach(at);

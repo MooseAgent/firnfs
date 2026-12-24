@@ -271,13 +271,21 @@ fn a_panic_fails_one_request() {
     // the process is the same, its program another
     let server = bench.server.as_ref().unwrap().id();
     let resumed = || fs::read_to_string(format!("/proc/{server}/cmdline")).unwrap();
-    for _ in 0..500 {
-        if resumed().contains("resume") {
+    let said = || fs::read_to_string(bench.root.join("said")).unwrap();
+    // the server allows itself 10 s to stop its requests, and says if
+    // it gave up
+    for _ in 0..3000 {
+        if resumed().contains("resume") || said().contains("no upgrade") {
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(resumed().contains("resume"));
+    // on one line: CI shows the first
+    assert!(
+        resumed().contains("resume"),
+        "{}",
+        said().replace('\n', " | ")
+    );
     open.write_all(b"written").unwrap();
     open.sync_all().unwrap();
     assert_eq!(
@@ -285,7 +293,6 @@ fn a_panic_fails_one_request() {
         b"written".as_slice()
     );
     drop(open);
-    let said = fs::read_to_string(bench.root.join("said")).unwrap();
-    assert!(said.contains("bug, one request fails"), "{said}");
+    assert!(said().contains("bug, one request fails"), "{}", said());
     bench.unmount();
 }

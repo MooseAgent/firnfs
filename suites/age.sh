@@ -58,6 +58,8 @@ round() {
     wait "$stress" || true
     find "$work_in" -mindepth 1 -maxdepth 1 \( -name stress -o -name stream \) -exec rm -r {} +
     sync -f "$work_in"
+    # a second without changes, and freed memory goes back to the system
+    sleep 2
 }
 
 # free blocks, descriptors, threads, MiB of memory
@@ -88,8 +90,8 @@ while [ "$SECONDS" -lt "$end" ]; do
     # twice as much is a leak long before it is a problem
     if [ "$blocks_now" != "$blocks" ] || [ "$files_now" -gt "$files" ] ||
         [ "$threads_now" -gt "$threads" ] || [ "$memory_now" -gt $((2 * memory + 64)) ]; then
-        echo "after the first round: $blocks blocks free, $files descriptors, $threads threads, $memory MiB"
-        exit 1
+        fail "round $rounds: $blocks_now blocks free, $files_now descriptors, $threads_now threads, $memory_now MiB." \
+            "after the first: $blocks, $files, $threads, $memory"
     fi
 done
 "$firnfs" check "$top"

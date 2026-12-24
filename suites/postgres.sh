@@ -78,12 +78,12 @@ for round in $(seq "$rounds"); do
         last=$(tail -1 "$work/client$c.log")
         want=$((${last:-$base} - base))
         got=$(sql "select count(*) from noted where client = $c and n > $base and n <= $((base + want))")
-        [ "$got" = "$want" ] || { echo "round $round: $((want - got)) acknowledged commits are gone"; exit 1; }
+        [ "$got" = "$want" ] || fail "round $round: $((want - got)) acknowledged commits are gone"
         noted=$((noted + want))
     done
     agree=$(sql "select (select sum(abalance) from pgbench_accounts) = (select sum(delta) from pgbench_history)
         and (select sum(tbalance) from pgbench_tellers) = (select sum(bbalance) from pgbench_branches)")
-    [ "$agree" = t ] || { echo "round $round: balances disagree"; exit 1; }
+    [ "$agree" = t ] || fail "round $round: balances disagree"
 done
 as_postgres "$bin/pg_amcheck" --heapallindexed bench
 as_postgres "$bin/pg_ctl" -D "$data" -m fast stop >/dev/null

@@ -5,7 +5,14 @@
 # On an image file, or on a loop device over one.
 # Sets work (scratch, emptied on exit), top (mountpoint) and vol (volume 1).
 # SUITE_DIR: where scratch goes. SUITE_CACHE: where what is built stays.
-set -euo pipefail
+set -Eeuo pipefail
+
+# the prefix puts it on the run's page
+fail() {
+    echo "${GITHUB_ACTIONS:+::error::}$*" >&2
+    exit 1
+}
+trap 'fail "line $LINENO: $BASH_COMMAND"' ERR
 
 cache=${SUITE_CACHE:-$HOME/.cache/firnfs-suites}
 here=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
@@ -104,7 +111,6 @@ judge() {
     known=$(sed 's/#.*//' "$1" | awk 'NF { print $1 }' | sort -u)
     new=$(comm -23 <(echo "$failed") <(echo "$known") | awk 'NF')
     echo "known to fail and did not: $(comm -13 <(echo "$failed") <(echo "$known") | xargs)"
-    # the prefix puts it on the run's page
-    [ -z "$new" ] || { echo "${GITHUB_ACTIONS:+::error::}failed:" $new; return 1; }
+    [ -z "$new" ] || fail "failed: ${new//$'\n'/ }"
     echo "failed: only what is known to"
 }

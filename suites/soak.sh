@@ -19,7 +19,7 @@ round() {
         -f setxattr=5 -f fsync=1 -f dread=4 -f dwrite=4 >"$work/stress.log" 2>&1 &
     local stress=$!
     "$ltp/fsx" -q -N 8000 -S "$seed" -l 900000 -o 131072 -C -I -E -B -0 -J -F \
-        "$vol/fsx" >"$work/fsx.log" 2>&1 || { tail -40 "$work/fsx.log"; exit 1; }
+        "$vol/fsx" >"$work/fsx.log" 2>&1 || { tail -40 "$work/fsx.log"; fail "fsx, seed $seed"; }
     wait "$stress" || true
     rm -f "$vol"/fsx*
 }
@@ -48,7 +48,7 @@ while [ "$SECONDS" -lt "$end" ]; do
         upgrading=$!
         round
         # still at it: none failed
-        kill "$upgrading" || { cat "$work/upgrades.log"; exit 1; }
+        kill "$upgrading" || { cat "$work/upgrades.log"; fail "an upgrade, seed $seed"; }
         wait "$upgrading" || true
     fi
     state before
@@ -63,9 +63,8 @@ while [ "$SECONDS" -lt "$end" ]; do
     serve
     state after
     diff "$work/before.log" "$work/after.log" >"$work/diff.log" || {
-        echo "seed $seed: the tree is not as it was"
         head -40 "$work/diff.log"
-        exit 1
+        fail "seed $seed: the tree is not as it was"
     }
     "$firnfs" check "$top" >/dev/null
     # start over before the image is full

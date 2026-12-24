@@ -86,7 +86,7 @@ jobs:
           sudo modprobe fuse
           flag=/sys/module/fuse/parameters/enable_uring
           if [ -e "$flag" ]; then echo Y | sudo tee "$flag"; fi
-          sudo suites/${{ matrix.suite }}.sh target/release/firnfs
+          sudo --preserve-env=GITHUB_ACTIONS suites/${{ matrix.suite }}.sh target/release/firnfs
 
   # tests live in snapshotter/. job only installs their needs
   snapshotter:

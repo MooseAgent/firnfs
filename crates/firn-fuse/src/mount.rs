@@ -149,8 +149,8 @@ fn ask_kernel(mount: &Mount) -> io::Result<OwnedFd> {
     }
 }
 
-/// set-uid root: it mounts for a user what is theirs alone
-fn ask_helper(mount: &Mount) -> io::Result<OwnedFd> {
+/// for `fusermount3 -o`
+fn helper_options(mount: &Mount) -> String {
     let source = (mount.source.to_string_lossy())
         .replace('\\', "\\\\")
         .replace(',', "\\,");
@@ -158,10 +158,17 @@ fn ask_helper(mount: &Mount) -> io::Result<OwnedFd> {
         "fsname={source},subtype={},default_permissions,nosuid,nodev",
         mount.subtype
     );
-    for flag in mount.flags {
+    // the kernel's own choice, and no word of fusermount3
+    for flag in mount.flags.iter().filter(|flag| *flag != "relatime") {
         options.push(',');
         options.push_str(flag);
     }
+    options
+}
+
+/// set-uid root: it mounts for a user what is theirs alone
+fn ask_helper(mount: &Mount) -> io::Result<OwnedFd> {
+    let options = helper_options(mount);
     let (ours, theirs) = UnixStream::pair()?;
     let theirs_fd = theirs.as_raw_fd();
     let mut helper = Command::new("fusermount3");
@@ -283,4 +290,25 @@ fn read_number(file: &Path, name: &str) -> Option<u64> {
     let text = fs::read_to_string(file).ok()?;
     let rest = text.lines().find_map(|line| line.strip_prefix(name))?;
     rest.split_whitespace().next()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_helper_gets_words_it_knows() {
+        let flags = ["ro", "relatime", "noexec"].map(String::from);
+        let mount = Mount {
+            at: Path::new("/mnt"),
+            source: Path::new("/a,b\\c"),
+            subtype: "firnfs",
+            block: None,
+            flags: &flags,
+        };
+        assert_eq!(
+            helper_options(&mount),
+            "fsname=/a\\,b\\\\c,subtype=firnfs,default_permissions,nosuid,nodev,ro,noexec"
+        );
+    }
 }

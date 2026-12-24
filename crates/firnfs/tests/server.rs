@@ -264,3 +264,26 @@ fn a_server_refused_io_uring_serves_all_the_same() {
     assert_eq!(read.expect("no answer").unwrap(), b"served");
     bench.unmount();
 }
+
+/// its mount stays, dead. the next server takes the place, not a place
+/// on top of it
+#[test]
+fn a_killed_server_is_followed_by_the_next() {
+    let Some(mut bench) = Bench::new("followed") else {
+        return;
+    };
+    bench.mount();
+    fs::write(bench.mnt().join("file"), "kept").unwrap();
+    File::open(bench.mnt()).unwrap().sync_all().unwrap();
+    let mut server = bench.server.take().unwrap();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(mounted(&bench.top()));
+    bench.mount();
+    let file = bench.mnt().join("file");
+    eventually("nobody serves", || {
+        fs::read_to_string(&file).is_ok_and(|read| read == "kept")
+    });
+    bench.unmount();
+    assert!(!mounted(&bench.top()), "the dead mount is still below");
+}

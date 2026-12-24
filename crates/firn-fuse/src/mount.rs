@@ -187,6 +187,23 @@ fn ask_helper(mount: &Mount) -> io::Result<OwnedFd> {
     dev
 }
 
+/// true: a server that was killed had left its mount there, and now it
+/// is detached. it served nobody, and a mount on it would hide it for good
+pub fn vacate(at: &Path) -> bool {
+    let Ok(path) = c_string(at.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // always a request, where the kernel may still know attributes.
+    // SAFETY: string ends with a zero, and plain data comes back
+    let asked = unsafe { libc::statfs(path.as_ptr(), &mut zeroed()) };
+    let gone = [libc::ENOTCONN, libc::ECONNABORTED].map(Some);
+    let dead = asked != 0 && gone.contains(&io::Error::last_os_error().raw_os_error());
+    if dead {
+        detach(at);
+    }
+    dead
+}
+
 /// no new users. those there are keep their files
 pub fn detach(at: &Path) {
     if root() {

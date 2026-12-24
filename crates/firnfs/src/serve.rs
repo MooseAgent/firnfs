@@ -174,6 +174,12 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
     // the kernel makes the device its own then: it tells of sync and
     // syncfs, and umount waits for the last commit
     let backed = privileged && claim.is_device();
+    if firn_fuse::vacate(mountpoint) {
+        let at = mountpoint.display();
+        say(&format!(
+            "{at} was the mount of a server that is gone: unmounted"
+        ));
+    }
     // resolved first: a path below the mount is a request to us
     let at = (mountpoint.canonicalize()).map_err(|e| format!("{}: {e}", mountpoint.display()))?;
     let start = Start {

@@ -108,4 +108,6 @@ The kernel has io_uring for FUSE off by default, and over `/dev/fuse` an empty c
 
 No release is published. The `publish` and `release` jobs ([release.md](release.md)) run only in `firnfs/firnfs` and have not run. Their steps were tried once on a fork short of two calls: the image went to a registry inside the job, not to `ghcr.io`, and the release was made as a draft with its five files and deleted, not published. Starting a build from a release's image has not run either: until there is a release, the build starts from an image made on its runner.
 
+The ageing suite bounds the memory the server holds, which fragments move by a factor of four in a quarter of an hour ([limits.md](limits.md#test-suites)). If the server reported the bytes its allocator has in use, the suite could require those back after every round.
+
 The volume, overlayfs and `/usr` tables in [performance.md](performance.md) come from scripts run by hand. `bench/cases.sh` and the container test reproduce the others.

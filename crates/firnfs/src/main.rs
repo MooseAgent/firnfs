@@ -34,6 +34,7 @@ usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
        firnfs stats <mountpoint>
        firnfs upgrade <mountpoint>
        firnfs probe <image>
+       firnfs version
 
 mkfs   creates <image> holding volume 1, empty, and writes every byte
        of the image once; --sparse skips that and leaves writes slower;
@@ -133,6 +134,10 @@ fn main() -> ExitCode {
         }),
         ["check", at] => check(Path::new(at)),
         ["stats", mountpoint] => stats(Path::new(mountpoint)),
+        ["version"] => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         _ => Err(USAGE.into()),
     };
     match done {

@@ -32,6 +32,7 @@ builds the same program with libc linked in: one file that runs where no libc is
 | `firnfs upgrade <mountpoint>` | Puts the program that is now where the server was started from in the server's place, without unmounting |
 | `firnfs stats <mountpoint>` | Prints how many requests of each kind the mount has served, and the time the server spent in them |
 | `firnfs probe <image>` | Measures the device and prints values for the tuning options |
+| `firnfs version` | Prints its version |
 
 ## Volumes
 

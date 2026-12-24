@@ -62,9 +62,15 @@ round() {
     sleep 2
 }
 
+# descriptors the server keeps. over io_uring a queue thread reads its own
+# state from /proc every 25 ms, and one look in 1,300 sees that file open
+kept() {
+    for _ in 1 2 3; do ls "/proc/$server/fd" | wc -l; done | sort -n | head -n 1
+}
+
 # free blocks, descriptors, threads, MiB of memory
 holds() {
-    echo "$(stat -f -c %f "$work_in") $(ls "/proc/$server/fd" | wc -l) $(ls "/proc/$server/task" | wc -l)" \
+    echo "$(stat -f -c %f "$work_in") $(kept) $(ls "/proc/$server/task" | wc -l)" \
         "$(awk '/VmRSS/ { print int($2 / 1024) }' "/proc/$server/status")"
 }
 

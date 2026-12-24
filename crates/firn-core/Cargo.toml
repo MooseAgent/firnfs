@@ -1,6 +1,6 @@
 [package]
 name = "firn-core"
-version = "0.1.0"
+version.workspace = true
 description = "Verified core of firnfs: abstract model, in-memory tree, log format, commit and recovery."
 edition.workspace = true
 license.workspace = true

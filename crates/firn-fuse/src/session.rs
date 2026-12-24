@@ -8,6 +8,7 @@ use crate::request::{decode, fixed_len, read, Errno, Op, Out, LATER};
 use crate::uring::{self, Line, LongWork, Posts};
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::fmt::{self, Display, Formatter};
 use std::io;
 use std::mem::{self, size_of, zeroed};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -304,8 +305,31 @@ fn send(dev: RawFd, unique: u64, error: i32, body: &[u8]) -> io::Result<()> {
     }
 }
 
-/// true: requests move to io_uring
-fn init(dev: RawFd, header: &InHeader, body: &[u8], options: Options) -> io::Result<bool> {
+/// why requests stay on `/dev/fuse`
+enum Stays {
+    NotOffered,
+    Refused(io::Error),
+}
+
+const SLOWER: &str =
+    "requests go over /dev/fuse, which makes small files several times slower than io_uring";
+
+impl Display for Stays {
+    fn fmt(&self, out: &mut Formatter) -> fmt::Result {
+        match self {
+            Stays::NotOffered => write!(out, "{SLOWER}; on Linux 6.14 or later, before mounting: echo Y > /sys/module/fuse/parameters/enable_uring"),
+            Stays::Refused(e) => write!(out, "{SLOWER}: this process may not use io_uring ({e}); see the sysctl kernel.io_uring_disabled, and in a container its seccomp profile"),
+        }
+    }
+}
+
+/// Ok: requests move to io_uring
+fn init(
+    dev: RawFd,
+    header: &InHeader,
+    body: &[u8],
+    options: Options,
+) -> io::Result<Result<(), Stays>> {
     let asked = read::<InitIn>(body)
         .filter(|asked| asked.major == KERNEL_VERSION && asked.minor >= MIN_MINOR_VERSION);
     let Some(asked) = asked else {
@@ -326,16 +350,26 @@ fn init(dev: RawFd, header: &InHeader, body: &[u8], options: Options) -> io::Res
         | HANDLE_KILLPRIV_V2
         | INIT_EXT
         | OVER_IO_URING;
-    let flags = offered & wanted;
+    let mut flags = offered & wanted;
     if flags & WRITEBACK_CACHE == 0 || flags & AUTO_INVAL_DATA == 0 {
         send(dev, header.unique, -libc::EPROTO, &[])?;
         return Err(io::Error::other("the kernel offers no writeback cache"));
     }
-    if options.require_io_uring && flags & OVER_IO_URING == 0 {
-        send(dev, header.unique, -libc::EPROTO, &[])?;
-        return Err(io::Error::other(
-            "the kernel does not offer FUSE over io_uring; see /sys/module/fuse/parameters/enable_uring",
-        ));
+    // found out now: once accepted, the kernel holds every request
+    // until all queues stand, and has no way back
+    let way = match flags & OVER_IO_URING {
+        0 => Err(Stays::NotOffered),
+        _ => uring::allowed().map_err(Stays::Refused),
+    };
+    if let Err(stays) = &way {
+        flags &= !OVER_IO_URING;
+        if options.require_io_uring {
+            send(dev, header.unique, -libc::EPROTO, &[])?;
+            return Err(io::Error::other(match stays {
+                Stays::NotOffered => "the kernel does not offer FUSE over io_uring; see /sys/module/fuse/parameters/enable_uring".into(),
+                Stays::Refused(e) => format!("this process may not use io_uring: {e}"),
+            }));
+        }
     }
     // SAFETY: no preconditions
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
@@ -355,7 +389,7 @@ fn init(dev: RawFd, header: &InHeader, body: &[u8], options: Options) -> io::Res
     let mut body = [0; size_of::<InitOut>()];
     Out::new(&mut body).put(&reply).expect("reply fits");
     send(dev, header.unique, 0, &body)?;
-    Ok(flags & OVER_IO_URING != 0)
+    Ok(way)
 }
 
 /// more than CPUs: fsyncs that wait together commit together
@@ -500,7 +534,7 @@ fn read_and_answer<S: Serve>(
 
 /// the kernel's INIT. None: unmounted already. true: requests move to
 /// io_uring
-fn begin(dev: RawFd, options: Options) -> io::Result<Option<bool>> {
+fn begin(dev: RawFd, options: Options) -> io::Result<Option<Result<(), Stays>>> {
     let mut request = buffer();
     let got = loop {
         match receive(dev, &mut request)? {
@@ -541,9 +575,9 @@ pub fn serve<S: Serve>(
         }
         None => match begin(dev, options)? {
             None => return Ok(()),
-            Some(true) => Some(Lanes::new(uring::lanes())?),
-            Some(false) => {
-                server.say("requests go over /dev/fuse, which makes small files several times slower than io_uring; on Linux 6.14 or later, before mounting: echo Y > /sys/module/fuse/parameters/enable_uring");
+            Some(Ok(())) => Some(Lanes::new(uring::lanes())?),
+            Some(Err(stays)) => {
+                server.say(&stays.to_string());
                 None
             }
         },
@@ -562,7 +596,7 @@ pub fn serve<S: Serve>(
     });
     thread::scope(|threads| {
         if let Some(line) = &line {
-            uring::spawn(threads, line, &posts, options.require_io_uring);
+            uring::spawn(threads, line, &posts);
         }
         // what io_uring does not carry still comes here
         let readers: Vec<_> = (stopping.readers.iter().enumerate())

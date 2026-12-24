@@ -240,3 +240,27 @@ fn a_block_device_is_taken_whole_and_not_by_accident() {
     assert_eq!(kept, vec![7; 1 << 20]);
     bench.unmount();
 }
+
+/// a container's seccomp profile does this, and a sysctl. the kernel
+/// offers the rings all the same, and waits for them once accepted
+#[test]
+fn a_server_refused_io_uring_serves_all_the_same() {
+    // SAFETY: cannot fail
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipped: a filter takes fusermount3 its set-id");
+        return;
+    }
+    let Some(mut bench) = Bench::new("ringless") else {
+        return;
+    };
+    bench.denied = Some(libc::SYS_io_uring_setup);
+    bench.mount();
+    let file = bench.mnt().join("file");
+    let (done, served) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        done.send(fs::write(&file, "served").and_then(|()| fs::read(&file)))
+    });
+    let read = served.recv_timeout(Duration::from_secs(10));
+    assert_eq!(read.expect("no answer").unwrap(), b"served");
+    bench.unmount();
+}

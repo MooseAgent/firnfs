@@ -56,17 +56,30 @@ fn map(fd: RawFd, len: usize, offset: i64) -> io::Result<NonNull<u8>> {
     }
 }
 
+/// the ring, and where its parts are
+fn setup(entries: u32) -> io::Result<(RawFd, UringParams)> {
+    let mut params = UringParams {
+        flags: IORING_SETUP_SQE128,
+        ..Default::default()
+    };
+    // SAFETY: `params` is what the call expects
+    match unsafe { libc::syscall(libc::SYS_io_uring_setup, entries, &mut params) } {
+        -1 => Err(io::Error::last_os_error()),
+        fd => Ok((fd as RawFd, params)),
+    }
+}
+
+/// this process can make a ring: no seccomp filter or sysctl forbids it
+pub(crate) fn allowed() -> io::Result<()> {
+    let (fd, _) = setup(2)?;
+    // SAFETY: ours alone
+    unsafe { libc::close(fd) };
+    Ok(())
+}
+
 impl Ring {
     fn open(entries: u32) -> io::Result<Ring> {
-        let mut params = UringParams {
-            flags: IORING_SETUP_SQE128,
-            ..Default::default()
-        };
-        // SAFETY: `params` is what the call expects
-        let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, entries, &mut params) } as RawFd;
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let (fd, params) = setup(entries)?;
         let (sq, cq) = (params.sq_off, params.cq_off);
         let sq_ring = map(
             fd,
@@ -571,13 +584,12 @@ fn possible_cpus() -> usize {
     )
 }
 
-/// kernel uses `/dev/fuse` until every queue registers. `queues` end
-/// with the connection
+/// kernel holds every request until all queues stand. `queues` end with
+/// the connection
 pub(crate) fn spawn<'a, S: Serve>(
     queues: &'a thread::Scope<'a, '_>,
     line: &'a Line<'a, S>,
     all: &Posts,
-    required: bool,
 ) {
     let posts: Vec<Arc<Post>> = (0..line.lanes.count()).map(|_| Arc::default()).collect();
     for (lane, post) in posts.iter().enumerate() {
@@ -586,20 +598,12 @@ pub(crate) fn spawn<'a, S: Serve>(
             let done = work(line, lane, &post);
             post.gone.store(true, Ordering::Relaxed);
             let qid = lane / LANES;
-            match done {
-                (_, Ok(())) => {}
-                (0, Err(e)) if !required => {
-                    line.server.say(&format!(
-                        "requests go over /dev/fuse: io_uring queue {qid} did not start: {e}"
-                    ));
-                }
-                (_, Err(e)) => {
-                    // kernel has no other path to this queue
-                    line.server.say(&format!(
-                        "io_uring queue {qid} failed, and its requests have no other way here: {e}"
-                    ));
-                    std::process::abort();
-                }
+            if let (_, Err(e)) = done {
+                // kernel has no other path to this queue
+                line.server.say(&format!(
+                    "io_uring queue {qid} failed, and its requests have no other way here: {e}"
+                ));
+                std::process::abort();
             }
         });
     }

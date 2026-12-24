@@ -7,6 +7,7 @@ pub mod device;
 
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -41,6 +42,44 @@ pub struct Bench {
     pub group: Option<Group>,
     /// the server's
     pub program: PathBuf,
+    /// a system call the server is refused, as a container's seccomp
+    /// profile refuses some
+    pub denied: Option<libc::c_long>,
+}
+
+/// EPERM for `call` in what the command starts
+fn deny(command: &mut Command, call: libc::c_long) {
+    let step = |code: u32, jf, k| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    // the number of the call is the first word the filter sees
+    let filter = [
+        step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, call as u32),
+        step(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+        ),
+        step(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let install = move || {
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr().cast_mut(),
+        };
+        // SAFETY: the filter outlives both calls
+        let done = unsafe {
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                && libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) == 0
+        };
+        done.then_some(()).ok_or_else(std::io::Error::last_os_error)
+    };
+    // SAFETY: two plain system calls between fork and exec
+    unsafe { command.pre_exec(install) };
 }
 
 /// a control group with a limit on memory
@@ -108,6 +147,7 @@ impl Bench {
             said: None,
             group: None,
             program: env!("CARGO_BIN_EXE_firnfs").into(),
+            denied: None,
         })
     }
 
@@ -177,6 +217,9 @@ impl Bench {
             .args(MOUNT_OPTIONS.unwrap_or_default().split_whitespace())
             .args(self.options)
             .stderr(said);
+        if let Some(call) = self.denied {
+            deny(&mut server, call);
+        }
         self.server = Some(server.spawn().unwrap());
         let device = fs::metadata(&self.root).unwrap().dev();
         let deadline = Instant::now() + Duration::from_secs(10);

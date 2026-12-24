@@ -1,0 +1,4 @@
+[alias]
+# one file with no library beside it: runs in an empty container image,
+# and wherever it is copied to. only the last crate needs to be told
+static = "rustc --release -p firnfs --bin firnfs -- -C target-feature=+crt-static"

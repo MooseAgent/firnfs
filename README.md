@@ -31,6 +31,7 @@ Experimental. firnfs passes its tests, other people's test suites with the excep
 - Hard links, symlinks, FIFOs, sockets, device nodes, extended attributes, `mmap`, `fallocate` and file locks. `git`, `cargo`, `tar`, SQLite in WAL mode and PostgreSQL run on it.
 - A storage engine with [machine-checked proofs](#what-is-proved), run in CI.
 - Upgrades without unmounting: programs keep their open files and wait for some milliseconds.
+- One static file of 2.5 MB, which is all its container image holds.
 - FUSE over io_uring on Linux 6.14 and later, with `/dev/fuse` as the fallback.
 
 ## What happens to your data
@@ -48,7 +49,7 @@ The first two rest on the proofs and on the device keeping what it says it flush
 
 ## Getting started
 
-You need Linux 5.17 or later, Rust, and `fusermount3`.
+You need Linux 5.17 or later and Rust. To mount as a user who is not root you also need `fusermount3`.
 
 ```console
 $ cargo build --release
@@ -67,6 +68,21 @@ $ fusermount3 -u /mnt/firn
 ```
 
 Only a sealed volume can be forked. Sealing is what lets a fork rely on the files it shares: they cannot change under it. [docs/usage.md](docs/usage.md) has every command and mount option.
+
+### From a container image
+
+```console
+$ cargo static
+$ docker build -t firnfs .
+$ docker run --rm -v /var/lib/firnfs:/data firnfs mkfs /data/disk.img 64G
+$ docker run -d --name firnfs --device /dev/fuse --cap-add SYS_ADMIN \
+      --security-opt apparmor=unconfined -v /var/lib/firnfs:/data \
+      --mount type=bind,src=/srv,dst=/srv,bind-propagation=rshared \
+      firnfs mount /data/disk.img /srv/firn
+$ docker run --rm -v /srv/firn/1:/work alpine touch /work/file
+```
+
+`cargo static` links libc in, and the image is that one file. These are the least privileges it starts with: [docs/usage.md](docs/usage.md#docker) has the ones that make it fast, and how to upgrade it in place. In CI a container builds firnfs on a volume served from this image, and the result has to equal a build beside it byte for byte.
 
 ### With containerd
 
@@ -190,7 +206,7 @@ $ cargo test --workspace
 $ sudo suites/pjdfstest.sh target/release/firnfs
 ```
 
-`suites/` holds what runs other people's tests and programs on a mount: pjdfstest, xfstests, PostgreSQL with the server killed under it, a soak that upgrades and kills the server and compares every byte, and a run that ages one server and looks for anything it does not give back. CI runs all five on every push, and the last two for five hours every week.
+`suites/` holds what runs other people's tests and programs on a mount: pjdfstest, xfstests, PostgreSQL with the server killed under it, a soak that upgrades and kills the server and compares every byte, a run that ages one server and looks for anything it does not give back, and the container image with firnfs built on it. CI runs all six on every push, and the soak and the ageing run for five hours every week.
 
 Checking the proofs needs Verus `0.2026.12.06.d8ac11a`, with `verus` and `cargo-verus` on `PATH`. A plain `cargo build` ignores the proofs, so Verus is not needed to build or run firnfs.
 

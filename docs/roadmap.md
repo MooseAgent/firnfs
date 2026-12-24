@@ -52,7 +52,9 @@ POSIX is the boundary ([limits.md](limits.md)). What it requires and firnfs does
 3. A volume sent as its difference from its parent, and received on another host. It is the codec of step 2 under Scale with a digest on it. Image distribution and backup follow.
 4. A volume read out as a stream. A layer goes in as one tar stream today ([design.md](design.md#layers-as-streams)); committing a container as a layer, and a build that exports one, still walk the mount file by file. The same file that takes a tar can give one, of the volume or of its difference from its parent.
 5. A stream into a volume that is in use. Today the kernel must hold nothing of the volume. With a message to the kernel for every changed name a live sandbox could take an archive the same way.
-6. Wider workloads on the snapshotter: image builds, many replicas of one image with memory measured, Docker and Kubernetes, rootless containers.
+6. Wider workloads on the snapshotter: image builds, many replicas of one image with memory measured, Kubernetes, rootless containers.
+7. A Docker container's root on firnfs. Docker containers get volumes today ([usage.md](usage.md#docker)). Docker 29 keeps images in a containerd snapshotter, so the one here may serve it as it serves containerd. This is not tried.
+8. The snapshotter in the container image, started beside the server.
 
 ## Performance
 
@@ -104,5 +106,7 @@ Each follows from [the hardware assumed](design.md#hardware-assumed):
 The kernel has io_uring for FUSE off by default, and over `/dev/fuse` an empty create takes about 100 µs here where io_uring takes 16: the kernel hands a request to whichever server thread has waited longest, on whatever core that is. Nothing the server controls was found to change this. The mount says so when it falls back.
 
 ## Housekeeping
+
+No release is published. A tag `v<version>` on a commit that passes CI pushes the container image for x86-64 and arm64 to `ghcr.io` (`.github/workflows/ci.yml`). The job has not run, and its commands were tried against a registry on one machine only.
 
 The volume, overlayfs and `/usr` tables in [performance.md](performance.md) come from scripts run by hand. `bench/cases.sh` and the container test reproduce the others.

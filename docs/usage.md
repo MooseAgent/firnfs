@@ -1,6 +1,6 @@
 # Usage
 
-How to build firnfs, make and mount a filesystem, keep one running, work with volumes, run containers on it, and tune a mount.
+How to build firnfs, make and mount a filesystem, keep one running, run it from a container image, work with volumes, run containers on it, and tune a mount.
 
 ## Build
 
@@ -8,7 +8,13 @@ How to build firnfs, make and mount a filesystem, keep one running, work with vo
 $ cargo build --release
 ```
 
-The binary is `target/release/firnfs`. Running it needs `fusermount3` on `PATH`. Checking the proofs is separate and optional: see [proof.md](proof.md).
+The binary is `target/release/firnfs`. root mounts with it alone. Anyone else needs `fusermount3` on `PATH`, which mounts for users who may not. Checking the proofs is separate and optional: see [proof.md](proof.md).
+
+```console
+$ cargo static
+```
+
+builds the same program with libc linked in: one file that runs where no libc is, as in [its container image](#docker), and where another one is. It needs the system's static libc, which Debian and Ubuntu have in `libc6-dev`.
 
 ## Commands
 
@@ -113,6 +119,8 @@ SIGTERM, SIGINT and SIGHUP commit, then detach the mount point. Programs with fi
 
 Run as root, the server sets its `oom_score_adj` to -1000 unless it was given another. Killed for memory it would take every program on the mount with it.
 
+A server that is killed leaves its mount behind, and everything there fails with `ENOTCONN`. The next `firnfs mount` at that place unmounts it first and says so. Programs that had files open have lost them.
+
 ### Checking
 
 ```console
@@ -128,6 +136,66 @@ A mounted filesystem is checked while it is in use. The exit status is 0 only if
 A sealed volume does not change, so any tool that copies files gets one moment of the filesystem from it. Volumes are the unit of that: what is to be backed up while in use has to be stopped long enough to seal its volume and go on in a fork, a few milliseconds for the two. There is no format for sending a volume to another machine yet.
 
 An image can be copied as a file only while it is not mounted.
+
+## Docker
+
+The server runs from an image that holds one file, the program. No image is published yet, so make it from a checkout:
+
+```console
+$ cargo static
+$ docker build -t firnfs .
+```
+
+Make a filesystem and serve it:
+
+```console
+$ docker run --rm -v /var/lib/firnfs:/data firnfs mkfs /data/disk.img 64G
+$ docker run -d --name firnfs --restart unless-stopped --network none \
+      --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
+      --security-opt seccomp=unconfined --cap-add SYS_NICE --cap-add SYS_RESOURCE \
+      -v /var/lib/firnfs:/data \
+      --mount type=bind,src=/srv,dst=/srv,bind-propagation=rshared \
+      firnfs mount /data/disk.img /srv/firn
+$ ls /srv/firn
+0  1
+```
+
+The mount is made in the container and reaches the host through `/srv`, which is bound with `rshared`. That takes a shared mount on the host, as `/` is under systemd, and Docker says so if it is not. Bind the directory above the mount point, not the mount point: after a server was killed Docker starts no container on a path with a dead mount, and with the directory above it the next server [takes the place](#stopping).
+
+For a block device, give `--device /dev/nvme1n1` in place of the `/data` volume, to `mkfs` and to `mount`.
+
+This table shows what each privilege is for. `--privileged` gives all of them, and every device.
+
+| Option | What needs it | Without it |
+| --- | --- | --- |
+| `--device /dev/fuse` | The kernel's end of the filesystem | The server does not start |
+| `--cap-add SYS_ADMIN` | `mount` | The server does not start |
+| `--security-opt apparmor=unconfined` | `mount`, which Docker's AppArmor profile forbids whatever the capabilities | The server does not start, where AppArmor is on |
+| `--security-opt seccomp=unconfined` | io_uring, which Docker's seccomp profile forbids | Requests go over `/dev/fuse`: see [io_uring](#io_uring) |
+| `--cap-add SYS_NICE` | The scheduling class of the queue threads | Small-file work takes two to four times as long on a machine with idle cores |
+| `--cap-add SYS_RESOURCE` | `oom_score_adj` of -1000, and writes that never wait for dirty pages of the mount itself | The server can be killed for memory before the programs it serves |
+
+A filesystem is part of what its users trust, wherever its server runs. The container delivers the program and is not a boundary around it.
+
+Other containers get volumes as directories. Start them once the mount is there.
+
+```console
+$ docker exec firnfs /firnfs seal /srv/firn 1
+$ docker exec firnfs /firnfs fork /srv/firn 1
+2
+$ docker run --rm -v /srv/firn/2:/work alpine touch /work/file
+```
+
+To upgrade without unmounting, put the new program where the server was started from. Build the image again too, so that a container made later starts with the same program.
+
+```console
+$ docker cp target/release/firnfs firnfs:/firnfs
+$ docker exec firnfs /firnfs upgrade /srv/firn
+```
+
+`docker stop` is the SIGTERM of [Stopping](#stopping): the mount point is detached and the server ends when the last file on it is closed. Docker kills it 10 seconds later if it has not, unless `--stop-timeout` gives it longer.
+
+`suites/image.sh` does all of the above with an image made from the binary it is given, and then has a container build firnfs on a fork: see [limits.md](limits.md#test-suites).
 
 ## containerd
 
@@ -211,7 +279,7 @@ Requests travel over `/dev/fuse` by default. On Linux 6.14 or later the kernel c
 echo Y > /sys/module/fuse/parameters/enable_uring
 ```
 
-firnfs uses io_uring when the kernel offers it. If the kernel does not, or a queue cannot be set up, it stays on `/dev/fuse`. With `--io-uring` it fails instead.
+firnfs uses io_uring when the kernel offers it and lets the server make a ring. If the kernel does not offer it, or a seccomp profile or the sysctl `kernel.io_uring_disabled` forbids the ring, requests stay on `/dev/fuse` and the server says which it was. With `--io-uring` it fails instead.
 
 ### Tuning
 

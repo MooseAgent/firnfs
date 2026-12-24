@@ -76,6 +76,8 @@ PostgreSQL runs there too, with the server killed under it and every commit it a
 
 `suites/age.sh` ages one server. What a server has been through counts in requests, forks and checkpoints more than in days, so they come as fast as they can: small requests of many kinds, sandboxes forked, changed and dropped, and streams. After each round everything made in it is removed, and the free blocks have to be what they were to the block, with no more descriptors or threads. CI does 15 minutes of it on each push and five hours a week. The longest run so far is 90 minutes on two cores: 401 million requests and 70,583 sandboxes, with at most 377 MiB of memory in the server. In a run of 25 rounds the allocator counted 36 to 37 MB in use after each, while the process held 61 to 140 MiB: what grows is fragments. A heap profile over 3,000 forks that each got a file and were dropped showed nothing left behind but the number of each volume, about 20 bytes. This is one small machine for an hour and a half. It says nothing of many cores, large disks or weeks.
 
+`suites/image.sh` runs the server from its container image, with the privileges [usage.md](usage.md#docker) lists and with the least of them. The checkout and its 1,400 vendored files go to a volume that is sealed. A container builds firnfs in a fork of it, without network, and another builds it in a copy on the host's filesystem, and the two programs have to be the same byte for byte. The server then becomes the program that was built on it, without unmounting, and checks every block. On two cores each build took 27 s. A compiler mostly computes, so this says that a build gets the right bytes and is not held up, and little about speed.
+
 ## What was tried by hand
 
 These ran once or a few times on two cores, 8 GB of memory and a virtual disk, with the filesystem checked afterwards.
@@ -169,7 +171,7 @@ Two cases are not covered:
 
 ## Containers
 
-- Containers have run as root on containerd with runc: see [usage.md](usage.md#containerd) for what the test covers. Rootless containers and user namespaces have not been tried, and the server does not ask the kernel for id-mapped mounts. Docker and Kubernetes have not been tried.
+- Containers have run as root on containerd with runc: see [usage.md](usage.md#containerd) for what the test covers. Rootless containers and user namespaces have not been tried, and the server does not ask the kernel for id-mapped mounts. With Docker a volume has been bound into containers as a directory ([usage.md](usage.md#docker)). Docker's own storage on firnfs and Kubernetes have not been tried.
 - An image whose services depend on `systemd-tmpfiles` `z` or `Z` lines needs `--unshared`. See [Page sharing](#page-sharing).
 - containerd removes a snapshot in the background, so a removed container's volume is dropped a moment after the removal returns.
 - A snapshot's name and its volume are recorded in two places, containerd's database and the filesystem. A crash between the two can leave a volume no snapshot names. It is dropped when its number comes round again.

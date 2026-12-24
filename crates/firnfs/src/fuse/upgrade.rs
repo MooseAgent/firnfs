@@ -11,11 +11,12 @@ use firn_core::digest;
 use firn_fuse::LANES;
 use std::convert::Infallible;
 use std::ffi::CString;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::mem::{take, zeroed};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -92,14 +93,19 @@ impl Mount {
         if !knows.map_err(|e| named(&e))?.status.success() {
             return Err(named(&"it cannot go on from this version, only mount anew").into());
         }
+        if stands_on(&start.at, program)? {
+            return Err("it runs from the filesystem it serves".into());
+        }
+        // no path is looked up later: it may lead over the mount
+        let next = File::open(program).map_err(|e| named(&e))?;
         self.engine.leave(true);
-        let done = self.hand_over(start);
+        let done = self.hand_over(start, &next);
         self.stale.go_on();
         self.engine.leave(false);
         done
     }
 
-    fn hand_over(&self, start: &Start) -> Result<Infallible, Failure> {
+    fn hand_over(&self, start: &Start, next: &File) -> Result<Infallible, Failure> {
         // before requests stop: the kernel may make it wait for one
         if !self.stale.stop(PATIENCE) {
             return Err("the kernel does not take what it is told".into());
@@ -135,7 +141,7 @@ impl Mount {
         };
         let done = handover.write().and_then(|memory| {
             let kept = [Some(held.device), held.requests, Some(memory.as_raw_fd())];
-            become_next(&start.program, &memory, kept.into_iter().flatten())
+            become_next(next, &start.program, &memory, kept.into_iter().flatten())
         });
         // still this one
         *self.engine.handles() = handover.handles;
@@ -143,6 +149,18 @@ impl Mount {
         let Err(e) = done;
         Err(format!("{}: {e}", start.program.display()).into())
     }
+}
+
+/// starting the program would be a request to a server that has stopped
+fn stands_on(mount: &Path, program: &Path) -> io::Result<bool> {
+    let served = fs::metadata(mount)?.dev();
+    let place = format!("{:02x}:{:02x}", libc::major(served), libc::minor(served));
+    // libraries too: the next one needs the same, and how to find them
+    let maps = fs::read_to_string("/proc/self/maps")?;
+    let mapped = (maps.lines()).any(|line| line.split_whitespace().nth(3) == Some(&place));
+    let found = Path::new("/etc/ld.so.cache");
+    let there = |path| fs::metadata(path).is_ok_and(|meta| meta.dev() == served);
+    Ok(mapped || there(program) || there(found))
 }
 
 /// a process that makes requests of its own, see `Kernel::hold`. it
@@ -197,9 +215,15 @@ pub fn knock(at: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// this process with the program at the path in it. signals that wait
-/// stay for it, which `Command` would let through
+extern "C" {
+    /// environ(7)
+    static environ: *const *const libc::c_char;
+}
+
+/// this process with another program in it. signals that wait stay for
+/// it, which `Command` would let through
 fn become_next(
+    next: &File,
     program: &Path,
     handover: &File,
     kept: impl Iterator<Item = RawFd> + Clone,
@@ -220,8 +244,8 @@ fn become_next(
         }
     };
     closing(0);
-    // SAFETY: strings and their list end with a zero, and live
-    unsafe { libc::execv(program.as_ptr(), args.as_ptr()) };
+    // SAFETY: strings and their lists end with a zero, and live
+    unsafe { libc::fexecve(next.as_raw_fd(), args.as_ptr(), environ) };
     let failed = io::Error::last_os_error();
     closing(libc::FD_CLOEXEC);
     Err(failed)

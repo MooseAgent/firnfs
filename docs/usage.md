@@ -103,7 +103,7 @@ $ firnfs upgrade /srv
 
 The server becomes the program that is now at the path it was started from. Programs with files open on the mount go on, after a wait of about 25 ms, or 1 ms for every thousand files if there are many. The options are those the filesystem was mounted with.
 
-If it cannot be done the server goes on as it was, and the command says why: the program at the path is of a version that cannot take over, it is gone, or a volume is taking a tar stream. A new version of the on-disk format needs an unmount in any case.
+If it cannot be done the server goes on as it was, and the command says why: the program at the path is of a version that cannot take over, it is gone, it is on the filesystem it would serve, or a volume is taking a tar stream. A new version of the on-disk format needs an unmount in any case.
 
 ### Stopping
 

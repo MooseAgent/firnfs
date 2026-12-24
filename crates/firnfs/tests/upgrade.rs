@@ -229,6 +229,26 @@ fn an_upgrade_that_cannot_be_changes_nothing() {
     bench.unmount();
 }
 
+/// it would wait for itself
+#[test]
+fn no_upgrade_to_a_program_on_the_mount() {
+    let Some(mut bench) = Bench::new("within") else {
+        return;
+    };
+    let real = bench.program.clone();
+    bench.program = bench.top().join("firnfs");
+    fs::copy(&real, &bench.program).unwrap();
+    bench.options = &["--volume", "1"];
+    bench.mount();
+    // the mount covers the one it came from
+    assert!(!bench.program.exists());
+    fs::copy(&real, &bench.program).unwrap();
+    let refused = bench.upgrade().unwrap_err();
+    assert!(refused.contains("filesystem it serves"), "{refused}");
+    assert_eq!(fs::read(&bench.program).unwrap(), fs::read(&real).unwrap());
+    bench.unmount();
+}
+
 /// a bug in the server costs one request, and the server starts anew
 #[test]
 #[cfg(debug_assertions)]

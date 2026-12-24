@@ -1,8 +1,10 @@
 //! one queue per CPU, one pinned thread each
 
 use crate::abi::*;
+use crate::gate::Gate;
+use crate::lanes::{Lanes, Slot};
 use crate::request::{fixed_len, read};
-use crate::session::{answer, Serve, MAX_IO};
+use crate::session::{answer, Serve};
 use std::fs;
 use std::io;
 use std::mem::size_of;
@@ -15,10 +17,7 @@ use std::time::{Duration, Instant};
 
 /// threads per queue, a ring and one request each. a thread that
 /// sleeps on the device holds no request another could serve
-const LANES: usize = 4;
-
-/// requests a thread holds
-const DEPTH: usize = 1;
+pub const LANES: usize = 4;
 
 /// tail this short is copied aside: reply gets the buffer
 const ASIDE: usize = MIN_READ_BUFFER;
@@ -101,21 +100,13 @@ impl Ring {
     }
 
     /// caller never queues more than the ring holds
-    fn push(
-        &mut self,
-        dev: RawFd,
-        cmd_op: u32,
-        iov: &[libc::iovec; 2],
-        user_data: u64,
-        req: UringCmdReq,
-    ) {
+    fn push(&mut self, dev: RawFd, cmd_op: u32, iov: &[libc::iovec; 2], req: UringCmdReq) {
         let mut sqe = Sqe {
             opcode: IORING_OP_URING_CMD,
             fd: dev,
             cmd_op,
             addr: iov.as_ptr() as u64,
             len: 2,
-            user_data,
             ..Default::default()
         };
         // SAFETY: plain bytes, command area is larger
@@ -179,64 +170,40 @@ impl Ring {
     }
 }
 
-/// buffers must not move while registered
-struct Entry {
-    header: Box<UringReqHeader>,
-    payload: Box<[u8]>,
-    iov: Box<[libc::iovec; 2]>,
-}
-
-impl Entry {
-    fn new() -> Entry {
-        // SAFETY: plain bytes, zero is valid
-        let mut header: Box<UringReqHeader> = Box::new(unsafe { std::mem::zeroed() });
-        let mut payload = vec![0u8; MAX_IO].into_boxed_slice();
-        let iov = Box::new([
-            libc::iovec {
-                iov_base: (&mut *header as *mut UringReqHeader).cast(),
-                iov_len: size_of::<UringReqHeader>(),
-            },
-            libc::iovec {
-                iov_base: payload.as_mut_ptr().cast(),
-                iov_len: payload.len(),
-            },
-        ]);
-        Entry {
-            header,
-            payload,
-            iov,
-        }
-    }
-
+impl Slot {
     /// moves this much data: the work outweighs where the caller wakes
-    fn heavy(&self) -> bool {
-        let header: InHeader = read(&self.header.in_out).expect("header fits");
+    fn heavy(&mut self) -> bool {
+        let request = self.header();
+        let header: InHeader = read(&request.in_out).expect("header fits");
         let asked = match header.opcode {
-            READ => read::<ReadIn>(&self.header.op_in).map_or(0, |args| args.size),
-            _ => self.header.ent.payload_sz,
+            READ => read::<ReadIn>(&request.op_in).map_or(0, |args| args.size),
+            _ => request.ent.payload_sz,
         };
         asked as usize >= HEAVY
     }
 
+    /// queues what takes the reply away and brings the next request
+    fn commit(&mut self, ring: &mut Ring, dev: RawFd, qid: u16) {
+        let command = UringCmdReq {
+            commit_id: self.header().ent.commit_id,
+            qid,
+            ..Default::default()
+        };
+        ring.push(dev, URING_CMD_COMMIT_AND_FETCH, &self.iov, command);
+    }
+
     fn answer<S: Serve>(&mut self, server: &S, aside: &mut [u8; ASIDE]) {
-        let header: InHeader = read(&self.header.in_out).expect("header fits");
-        let fixed_len = fixed_len(header.opcode);
-        let rest_len = (self.header.ent.payload_sz as usize).min(self.payload.len());
-        let fixed = self.header.op_in;
-        let fixed = &fixed[..fixed_len];
+        let (request, payload) = self.parts();
+        let header: InHeader = read(&request.in_out).expect("header fits");
+        let rest_len = (request.ent.payload_sz as usize).min(payload.len());
+        let fixed = &request.op_in[..fixed_len(header.opcode)];
         let answered = if rest_len <= ASIDE {
-            aside[..rest_len].copy_from_slice(&self.payload[..rest_len]);
-            answer(
-                server,
-                &header,
-                fixed,
-                &aside[..rest_len],
-                &mut self.payload,
-            )
+            aside[..rest_len].copy_from_slice(&payload[..rest_len]);
+            answer(server, &header, fixed, &aside[..rest_len], payload)
         } else {
-            let answered = answer(server, &header, fixed, &self.payload[..rest_len], aside);
+            let answered = answer(server, &header, fixed, &payload[..rest_len], aside);
             let len = answered.map_or(0, |(_, len)| len);
-            self.payload[..len].copy_from_slice(&aside[..len]);
+            payload[..len].copy_from_slice(&aside[..len]);
             answered
         };
         let (error, len) = answered.unwrap_or((0, 0));
@@ -247,24 +214,24 @@ impl Entry {
         };
         // SAFETY: plain bytes, shorter than `in_out`
         unsafe {
-            self.header
+            request
                 .in_out
                 .as_mut_ptr()
                 .cast::<OutHeader>()
                 .write_unaligned(reply)
         };
-        self.header.ent.payload_sz = len as u32;
+        request.ent.payload_sz = len as u32;
     }
 }
 
-fn pin(cpu: usize) {
+/// this thread to one CPU. false: it cannot be there
+pub fn pin(cpu: usize) -> bool {
     // SAFETY: plain bit set, CPU_ZERO first
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut set);
         libc::CPU_SET(cpu, &mut set);
-        // unpinnable CPU still gets its queue served
-        libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set);
+        libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) == 0
     }
 }
 
@@ -485,121 +452,139 @@ fn gone(dev: RawFd) -> bool {
     unsafe { libc::poll(&mut poll, 1, 0) == 1 && poll.revents & libc::POLLERR != 0 }
 }
 
+/// what every queue thread works with
+pub(crate) struct Line<'a, S> {
+    pub dev: RawFd,
+    pub server: &'a S,
+    pub lanes: &'a Lanes,
+    pub gate: &'a Gate,
+    /// set once a request came by a queue
+    pub carries: &'a AtomicBool,
+}
+
 /// returns when connection is gone: count, and error if any
-fn work<S: Serve>(
-    dev: RawFd,
-    qid: u16,
-    server: &S,
-    carries: &AtomicBool,
-    post: &Post,
-) -> (u64, io::Result<()>) {
+fn work<S: Serve>(line: &Line<S>, lane: usize, post: &Post) -> (u64, io::Result<()>) {
+    let qid = (lane / LANES) as u16;
     let mut served = 0;
     let mut run = || -> io::Result<()> {
+        // unpinnable CPU still gets its queue served
         pin(qid as usize);
-        let mut ring = Ring::open(2 * DEPTH as u32)?;
+        let mut ring = Ring::open(2)?;
         // leaving the idle class takes the privilege that weight takes
         if outweigh() {
             // SAFETY: plain call
             post.tid.store(unsafe { libc::gettid() }, Ordering::Relaxed);
             classed(0, libc::SCHED_IDLE);
         }
-        let mut entries: Vec<Entry> = (0..DEPTH).map(|_| Entry::new()).collect();
+        // SAFETY: a lane has one thread, and `lanes` is there after it
+        let mut slot = unsafe { line.lanes.slot(lane) };
         let mut aside = Box::new([0u8; ASIDE]);
-        let command = |commit_id| UringCmdReq {
-            commit_id,
-            qid,
-            ..Default::default()
-        };
-        for (index, entry) in entries.iter().enumerate() {
-            ring.push(
-                dev,
-                URING_CMD_REGISTER,
-                &entry.iov,
-                index as u64,
-                command(0),
-            );
+        // left by the process before this one: the kernel has the slot
+        let mut inherited = slot.held();
+        if !inherited {
+            let command = UringCmdReq {
+                qid,
+                ..Default::default()
+            };
+            ring.push(line.dev, URING_CMD_REGISTER, &slot.iov, command);
         }
         loop {
-            ring.enter()?;
-            while let Some(cqe) = ring.pop() {
-                match -cqe.res {
-                    0 => {}
-                    _ if gone(dev) => return Ok(()),
-                    errno => return Err(io::Error::from_raw_os_error(errno)),
+            if !inherited {
+                ring.enter()?;
+                match ring.pop().map(|cqe| -cqe.res) {
+                    None => continue,
+                    Some(0) => {}
+                    Some(_) if gone(line.dev) => return Ok(()),
+                    Some(errno) => return Err(io::Error::from_raw_os_error(errno)),
                 }
-                let entry = &mut entries[cqe.user_data as usize];
-                let yields = post.tid.load(Ordering::Relaxed) != 0;
-                let heavy = yields && entry.heavy();
-                if heavy {
-                    classed(0, libc::SCHED_OTHER);
+                if line.gate.is_shut() {
+                    slot.hold(true);
+                    line.gate.pass(lane);
                 }
-                entry.answer(server, &mut aside);
-                // back before the reply: the caller wakes in place
-                if heavy && post.yields() {
-                    classed(0, libc::SCHED_IDLE);
-                }
-                carries.store(true, Ordering::Relaxed);
-                served += 1;
-                post.served.store(served, Ordering::Relaxed);
-                post.rise();
-                let commit = command(entry.header.ent.commit_id);
-                ring.push(
-                    dev,
-                    URING_CMD_COMMIT_AND_FETCH,
-                    &entry.iov,
-                    cqe.user_data,
-                    commit,
-                );
             }
+            if slot.held() {
+                slot.hold(false);
+            }
+            inherited = false;
+            let yields = post.tid.load(Ordering::Relaxed) != 0;
+            let heavy = yields && slot.heavy();
+            if heavy {
+                classed(0, libc::SCHED_OTHER);
+            }
+            slot.answer(line.server, &mut aside);
+            // back before the reply: the caller wakes in place
+            if heavy && post.yields() {
+                classed(0, libc::SCHED_IDLE);
+            }
+            line.carries.store(true, Ordering::Relaxed);
+            served += 1;
+            post.served.store(served, Ordering::Relaxed);
+            post.rise();
+            slot.commit(&mut ring, line.dev, qid);
         }
     };
     let done = run();
     (served, done)
 }
 
+/// one queue per possible CPU, not online
+pub(crate) fn lanes() -> usize {
+    LANES * possible_cpus()
+}
+
+/// as the kernel lists them: "0-3,8-11"
+fn listed(which: &str) -> Option<Vec<(usize, usize)>> {
+    let text = fs::read_to_string(format!("/sys/devices/system/cpu/{which}")).ok()?;
+    (text.trim().split(','))
+        .map(|range| {
+            let (first, last) = range.split_once('-').unwrap_or((range, range));
+            Some((first.parse().ok()?, last.parse().ok()?))
+        })
+        .collect()
+}
+
+/// no request can come by its lane
+pub(crate) fn offline(lane: usize) -> bool {
+    let cpu = lane / LANES;
+    listed("online").is_some_and(|on| {
+        !on.iter()
+            .any(|(first, last)| (*first..=*last).contains(&cpu))
+    })
+}
+
 fn possible_cpus() -> usize {
-    // one queue per possible CPU, not online. ranges like "0-3,8-11"
-    let listed = std::fs::read_to_string("/sys/devices/system/cpu/possible").unwrap_or_default();
-    let last = listed
-        .trim()
-        .rsplit([',', '-'])
-        .next()
-        .and_then(|last| last.parse::<usize>().ok());
+    let last = listed("possible").and_then(|all| all.last().copied());
     last.map_or_else(
         || thread::available_parallelism().map_or(1, |n| n.get()),
-        |last| last + 1,
+        |(_, last)| last + 1,
     )
 }
 
-/// kernel uses `/dev/fuse` until every queue registers. `carries`: set
-/// once a request came by a queue. `queues` end with the connection
+/// kernel uses `/dev/fuse` until every queue registers. `queues` end
+/// with the connection
 pub(crate) fn spawn<'a, S: Serve>(
     queues: &'a thread::Scope<'a, '_>,
-    dev: RawFd,
-    server: &'a S,
-    carries: &'a AtomicBool,
+    line: &'a Line<'a, S>,
     all: &Posts,
     required: bool,
 ) {
-    let posts: Vec<Arc<Post>> = (0..LANES * possible_cpus())
-        .map(|_| Arc::default())
-        .collect();
+    let posts: Vec<Arc<Post>> = (0..line.lanes.count()).map(|_| Arc::default()).collect();
     for (lane, post) in posts.iter().enumerate() {
         let post = Arc::clone(post);
-        let qid = (lane / LANES) as u16;
         queues.spawn(move || {
-            let done = work(dev, qid, server, carries, &post);
+            let done = work(line, lane, &post);
             post.gone.store(true, Ordering::Relaxed);
+            let qid = lane / LANES;
             match done {
                 (_, Ok(())) => {}
                 (0, Err(e)) if !required => {
-                    server.say(&format!(
+                    line.server.say(&format!(
                         "requests go over /dev/fuse: io_uring queue {qid} did not start: {e}"
                     ));
                 }
                 (_, Err(e)) => {
                     // kernel has no other path to this queue
-                    server.say(&format!(
+                    line.server.say(&format!(
                         "io_uring queue {qid} failed, and its requests have no other way here: {e}"
                     ));
                     std::process::abort();

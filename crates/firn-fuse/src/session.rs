@@ -1,13 +1,15 @@
 //! handshake, and `/dev/fuse` transport
 
 use crate::abi::*;
+use crate::gate::Gate;
+use crate::lanes::Lanes;
 use crate::request::{decode, fixed_len, read, Errno, Op, Out};
-use crate::uring::{self, LongWork, Posts};
+use crate::uring::{self, Line, LongWork, Posts};
 use std::io;
-use std::mem::size_of;
+use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,14 +37,120 @@ pub trait Serve: Send + Sync + 'static {
     }
 }
 
+/// the server's end of a mount. another process can go on with it, see
+/// `Kernel::hold`
+pub struct Connection {
+    device: OwnedFd,
+    /// Some: a process before this one began, and had these if requests
+    /// come by io_uring
+    begun: Option<Option<Lanes>>,
+}
+
+/// of a new mount
+impl From<OwnedFd> for Connection {
+    fn from(device: OwnedFd) -> Connection {
+        let begun = None;
+        Connection { device, begun }
+    }
+}
+
+impl Connection {
+    /// with what `Held` had, in the process that follows
+    pub fn inherit(device: OwnedFd, requests: Option<OwnedFd>) -> io::Result<Connection> {
+        let begun = Some(requests.map(Lanes::inherit).transpose()?);
+        Ok(Connection { device, begun })
+    }
+}
+
+/// how to stop the threads that serve
+#[derive(Default)]
+struct Stopping {
+    gate: Gate,
+    /// queue threads come first at the gate
+    lanes: OnceLock<usize>,
+    /// None: another process could not use it
+    requests: OnceLock<Option<RawFd>>,
+    /// thread ids, for a signal that ends their wait for a request
+    readers: [AtomicI32; READERS],
+}
+
 /// for what the server says unasked
 #[derive(Clone)]
 pub struct Kernel {
     dev: RawFd,
     posts: Arc<Posts>,
+    stopping: Arc<Stopping>,
 }
 
+/// nobody serves, and every request waits where the next process finds
+/// it. dropped: this process goes on
+pub struct Held {
+    stopping: Arc<Stopping>,
+    pub device: RawFd,
+    /// memory the kernel puts requests into, for io_uring
+    pub requests: Option<RawFd>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.stopping.gate.shut(false);
+    }
+}
+
+/// between two looks at who has not stopped yet
+const LOOK: Duration = Duration::from_millis(1);
+
 impl Kernel {
+    /// stops serving, between requests. an idle queue has a place free,
+    /// and the kernel would give it a request whose server is gone:
+    /// `fill` makes requests from every CPU, as many as `LANES`, and
+    /// does not wait for them
+    pub fn hold(
+        &self,
+        fill: impl FnOnce() -> io::Result<()>,
+        patience: Duration,
+    ) -> io::Result<Held> {
+        let Stopping {
+            gate,
+            lanes,
+            requests,
+            readers,
+        } = &*self.stopping;
+        let (Some(lanes), Some(requests)) = (lanes.get(), requests.get()) else {
+            return Err(io::Error::other("nothing is served yet"));
+        };
+        if *lanes > 0 && requests.is_none() {
+            return Err(io::Error::other("no other process can have its requests"));
+        }
+        gate.shut(true);
+        let held = Held {
+            stopping: self.stopping.clone(),
+            device: self.dev,
+            requests: *requests,
+        };
+        if *lanes > 0 {
+            fill()?;
+        }
+        let start = Instant::now();
+        loop {
+            let mut late = gate.missing(LOOK);
+            late.retain(|who| who >= lanes || !uring::offline(*who));
+            if late.is_empty() {
+                return Ok(held);
+            }
+            if start.elapsed() > patience {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            for reader in late.iter().filter_map(|who| who.checked_sub(*lanes)) {
+                // SAFETY: plain call. a thread that is gone gets nothing
+                unsafe {
+                    let tid = readers[reader].load(Ordering::Relaxed);
+                    libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, WAKE);
+                }
+            }
+        }
+    }
+
     /// queue threads yield their core to any other task. not to the
     /// server's own long work, while the guard is there
     pub fn long_work(&self) -> LongWork {
@@ -199,7 +307,21 @@ fn init(dev: RawFd, header: &InHeader, body: &[u8], options: Options) -> io::Res
 /// more than CPUs: fsyncs that wait together commit together
 const READERS: usize = 8;
 
-/// None: unmounted
+/// ends a reader's wait
+const WAKE: libc::c_int = libc::SIGUSR1;
+
+extern "C" fn wakes(_: libc::c_int) {}
+
+fn heed_wake() {
+    // SAFETY: a handler that does nothing, and no restart of calls
+    unsafe {
+        let mut action: libc::sigaction = zeroed();
+        action.sa_sigaction = wakes as extern "C" fn(libc::c_int) as usize;
+        libc::sigaction(WAKE, &action, std::ptr::null_mut());
+    }
+}
+
+/// None: unmounted. 0 bytes: woken
 fn receive(dev: RawFd, request: &mut [u8]) -> io::Result<Option<usize>> {
     loop {
         // SAFETY: live buffer of stated length
@@ -208,7 +330,8 @@ fn receive(dev: RawFd, request: &mut [u8]) -> io::Result<Option<usize>> {
             return Ok(Some(got as usize));
         }
         match io::Error::last_os_error().raw_os_error() {
-            Some(libc::ENOENT | libc::EINTR | libc::EAGAIN) => continue,
+            Some(libc::EINTR) => return Ok(Some(0)),
+            Some(libc::ENOENT | libc::EAGAIN) => continue,
             // ECONNABORTED: it had a request in hand as the mount went
             Some(libc::ENODEV | libc::ECONNABORTED) => return Ok(None),
             _ => return Err(io::Error::last_os_error()),
@@ -236,9 +359,16 @@ struct Leftovers {
     turn: Mutex<()>,
 }
 
-fn read_and_answer<S: Serve>(dev: RawFd, server: &S, rest: &Leftovers) -> io::Result<()> {
+fn read_and_answer<S: Serve>(
+    dev: RawFd,
+    server: &S,
+    rest: &Leftovers,
+    gate: &Gate,
+    who: usize,
+) -> io::Result<()> {
     let (mut request, mut reply) = (buffer(), vec![0u8; MAX_IO]);
     loop {
+        gate.pass(who);
         let queued = rest.carries.load(Ordering::Relaxed);
         // one reader, pausing between reads: forgets batch
         let turn = queued.then(|| {
@@ -246,8 +376,14 @@ fn read_and_answer<S: Serve>(dev: RawFd, server: &S, rest: &Leftovers) -> io::Re
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         });
-        let Some(got) = receive(dev, &mut request)? else {
-            return Ok(());
+        // shut while it waited for its turn: that one's not to be held
+        if gate.is_shut() {
+            continue;
+        }
+        let got = match receive(dev, &mut request)? {
+            None => return Ok(()),
+            Some(0) => continue,
+            Some(got) => got,
         };
         let (header, body) = header(&request[..got])?;
         let (fixed, tail) = body.split_at(fixed_len(header.opcode).min(body.len()));
@@ -259,38 +395,82 @@ fn read_and_answer<S: Serve>(dev: RawFd, server: &S, rest: &Leftovers) -> io::Re
     }
 }
 
-/// until unmounted. no request is being answered after it, and `device`
-/// was open for the last of them
-pub fn serve<S: Serve>(device: OwnedFd, server: Arc<S>, options: Options) -> io::Result<()> {
-    let dev = device.as_raw_fd();
-    let posts = Arc::<Posts>::default();
-    server.attach(Kernel {
-        dev,
-        posts: posts.clone(),
-    });
-    // kernel sends INIT first
+/// the kernel's INIT. None: unmounted already. true: requests move to
+/// io_uring
+fn begin(dev: RawFd, options: Options) -> io::Result<Option<bool>> {
     let mut request = buffer();
-    let Some(got) = receive(dev, &mut request)? else {
-        return Ok(());
+    let got = loop {
+        match receive(dev, &mut request)? {
+            None => return Ok(None),
+            Some(0) => {}
+            Some(got) => break got,
+        }
     };
     let (first, body) = header(&request[..got])?;
     if first.opcode != INIT {
         return Err(io::Error::other("the kernel did not start with INIT"));
     }
-    let offered = init(dev, &first, body, options)?;
-    if !offered {
-        server.say("requests go over /dev/fuse, which makes small files several times slower than io_uring; on Linux 6.14 or later, before mounting: echo Y > /sys/module/fuse/parameters/enable_uring");
-    }
+    init(dev, &first, body, options).map(Some)
+}
+
+/// until unmounted. no request is being answered after it, and the
+/// device was open for the last of them
+pub fn serve<S: Serve>(
+    connection: impl Into<Connection>,
+    server: Arc<S>,
+    options: Options,
+) -> io::Result<()> {
+    let Connection { device, begun } = connection.into();
+    let dev = device.as_raw_fd();
+    let posts = Arc::<Posts>::default();
+    let stopping = Arc::<Stopping>::default();
+    server.attach(Kernel {
+        dev,
+        posts: posts.clone(),
+        stopping: stopping.clone(),
+    });
+    heed_wake();
     let rest = Leftovers::default();
-    drop(request);
+    let lanes = match begun {
+        Some(lanes) => {
+            rest.carries.store(lanes.is_some(), Ordering::Relaxed);
+            lanes
+        }
+        None => match begin(dev, options)? {
+            None => return Ok(()),
+            Some(true) => Some(Lanes::new(uring::lanes())?),
+            Some(false) => {
+                server.say("requests go over /dev/fuse, which makes small files several times slower than io_uring; on Linux 6.14 or later, before mounting: echo Y > /sys/module/fuse/parameters/enable_uring");
+                None
+            }
+        },
+    };
+    let queues = lanes.as_ref().map_or(0, Lanes::count);
+    stopping.gate.expects(queues + READERS);
+    let memory = lanes.as_ref().and_then(Lanes::memory);
+    let _ = stopping.requests.set(memory.map(AsRawFd::as_raw_fd));
+    let _ = stopping.lanes.set(queues);
+    let line = lanes.as_ref().map(|lanes| Line {
+        dev,
+        server: &*server,
+        lanes,
+        gate: &stopping.gate,
+        carries: &rest.carries,
+    });
     thread::scope(|threads| {
-        if offered {
-            let required = options.require_io_uring;
-            uring::spawn(threads, dev, &*server, &rest.carries, &posts, required);
+        if let Some(line) = &line {
+            uring::spawn(threads, line, &posts, options.require_io_uring);
         }
         // what io_uring does not carry still comes here
-        let readers: Vec<_> = (0..READERS)
-            .map(|_| threads.spawn(|| read_and_answer(dev, &*server, &rest)))
+        let readers: Vec<_> = (stopping.readers.iter().enumerate())
+            .map(|(reader, tid)| {
+                let (server, rest, gate) = (&*server, &rest, &stopping.gate);
+                threads.spawn(move || {
+                    // SAFETY: plain call
+                    tid.store(unsafe { libc::gettid() }, Ordering::Relaxed);
+                    read_and_answer(dev, server, rest, gate, queues + reader)
+                })
+            })
             .collect();
         (readers.into_iter())
             .map(|reader| reader.join().expect("reader panicked"))

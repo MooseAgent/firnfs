@@ -7,7 +7,8 @@ use bench::device::{Attached, Broken};
 use bench::{Bench, Rng};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -69,6 +70,22 @@ fn work(dir: &Path, id: u64, confirmed: &Confirmed, stop: &AtomicBool) -> std::i
         if n % 5 == 0 {
             fs::remove_file(&loose)?;
         }
+    }
+    Ok(())
+}
+
+/// more at a time than a commit hashes, so that flushes leave some out
+fn stream(path: &Path, id: u64, stop: &AtomicBool) -> std::io::Result<()> {
+    let mut file = (OpenOptions::new().create(true).write(true).truncate(false)).open(path)?;
+    for n in 0.. {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&pages(id, n, 1 << 20))?;
+        // to the server, and no fsync
+        // SAFETY: plain call on an open descriptor
+        unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, 7) };
     }
     Ok(())
 }
@@ -139,6 +156,12 @@ fn what_an_fsync_confirmed_survives_a_power_cut_at_any_time() {
             (worker, confirmed)
         })
         .collect();
+    let streams: Vec<_> = (0..2)
+        .map(|id| {
+            let (path, stop) = (bench.mnt().join(format!("stream{id}")), stop.clone());
+            thread::spawn(move || stream(&path, id, &stop))
+        })
+        .collect();
     let mut rng = Rng(41);
     let mut most = 0;
     for cut in 0..60 {
@@ -167,6 +190,9 @@ fn what_an_fsync_confirmed_survives_a_power_cut_at_any_time() {
     stop.store(true, Ordering::Relaxed);
     for (worker, _) in workers {
         worker.join().unwrap().unwrap();
+    }
+    for stream in streams {
+        stream.join().unwrap().unwrap();
     }
     assert!(most > 20, "the workers hardly ran: {most} records");
     bench.unmount();

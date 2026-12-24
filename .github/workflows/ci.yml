@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [probe]
+    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -25,6 +25,53 @@ env:
   RELEASES: firnfs/firnfs
 
 jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Verus
+        run: |
+          curl -sSfL -o verus.zip \
+            "https://github.com/verus-lang/verus/releases/download/release%2F${VERUS}/verus-${VERUS}-x86-linux.zip"
+          unzip -q verus.zip -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
+      - run: cargo verus verify -p firn-core
+
+  # ARM reorders loads and stores that x86 keeps in order
+  test:
+    runs-on: ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, ubuntu-24.04-arm]
+    timeout-minutes: 45
+    # fails if any part of a pipe does
+    defaults:
+      run:
+        shell: bash
+    env:
+      # panics of tests on the run's page: where, and on the next line why
+      TELL: / panicked at / { getline why; print "::error::" $0, why; next } { print } { fflush() }
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --check
+      - run: cargo build --workspace --all-targets
+      - run: cargo test --workspace 2>&1 | awk "$TELL"
+      - name: Test the io_uring transport
+        run: |
+          sudo modprobe fuse
+          echo "::notice::kernel $(uname -r)"
+          flag=/sys/module/fuse/parameters/enable_uring
+          if [ ! -e "$flag" ]; then
+            echo "::warning::kernel $(uname -r) has no FUSE over io_uring; transport not tested"
+            exit 0
+          fi
+          echo Y | sudo tee "$flag"
+          FIRNFS_MOUNT_OPTIONS=--io-uring cargo test -p firnfs 2>&1 | awk "$TELL"
+      # block devices, other users, a server that may set its priority
+      - name: Test as root
+        run: sudo env "PATH=$PATH" "HOME=$HOME" cargo test -p firnfs 2>&1 | awk "$TELL"
+
   # what a release is: two static programs for each kind of machine. they are
   # built in containers on a firnfs that the last release serves
   build:
@@ -97,15 +144,74 @@ jobs:
           name: programs-${{ matrix.arch }}
           path: ${{ runner.temp }}/programs
 
-  age:
+  # the same bytes twice more. on the firnfs that was just built: it holds
+  # its own build. on no firnfs: what served the build did not alter it
+  rebuild:
+    needs: build
+    runs-on: ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, ubuntu-24.04-arm]
+        where: [firnfs, overlayfs]
+        include:
+          - machine: ubuntu-24.04
+            arch: amd64
+          - machine: ubuntu-24.04-arm
+            arch: arm64
+    name: rebuild (${{ matrix.arch }}, on ${{ matrix.where }})
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/containerd
+      - uses: actions/download-artifact@v4
+        if: matrix.where == 'firnfs'
+        with:
+          name: programs-${{ matrix.arch }}
+          path: ${{ runner.temp }}/programs
+      - name: Build
+        run: |
+          if [ "${{ matrix.where }}" = firnfs ]; then
+            docker build -q -t firnfs:built -f release/Dockerfile "$RUNNER_TEMP/programs"
+            sudo modprobe fuse
+            flag=/sys/module/fuse/parameters/enable_uring
+            if [ -e "$flag" ]; then echo Y | sudo tee "$flag"; fi
+            sudo --preserve-env=GITHUB_ACTIONS env "PATH=$PATH" release/build.sh "$RUNNER_TEMP/again" firnfs:built
+          else
+            sudo --preserve-env=GITHUB_ACTIONS env "PATH=$PATH" release/build.sh "$RUNNER_TEMP/again"
+          fi
+      - name: Compare with what was built
+        working-directory: ${{ runner.temp }}/again
+        env:
+          BUILT: ${{ needs.build.outputs[matrix.arch] }}
+        run: |
+          again=$(sha256sum firnfs firnfs-snapshotter)
+          echo "$again"
+          [ "$again" = "$BUILT" ] || { echo "::error::built again on ${{ matrix.where }}, the programs differ"; exit 1; }
+
+  # tests other people wrote, and other people's programs
+  suites:
     needs: build
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        which: [runner, container]
-        n: [1, 2, 3]
-    name: age (${{ matrix.which }}, ${{ matrix.n }})
+        include:
+          - suite: pjdfstest
+            needs: autoconf automake
+          - suite: xfstests
+            needs: >-
+              acl attr automake bc dbench dmsetup e2fsprogs fio gawk libacl1-dev libaio-dev
+              libcap-dev libgdbm-dev libtool-bin liburing-dev psmisc quota uuid-dev uuid-runtime
+              xfslibs-dev xfsprogs
+          - suite: postgres
+            needs: postgresql
+          - suite: soak
+            needs: automake libacl1-dev libaio-dev libtool-bin uuid-dev xfslibs-dev
+          - suite: age
+            needs: automake libacl1-dev libaio-dev libtool-bin uuid-dev xfslibs-dev
+          - suite: image
+    name: suite (${{ matrix.suite }})
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -113,23 +219,225 @@ jobs:
         with:
           name: programs-amd64
           path: ${{ runner.temp }}/programs
-      - run: cargo static
-        if: matrix.which == 'runner'
       - name: Install what the suite needs
+        if: matrix.needs
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends automake libacl1-dev libaio-dev libtool-bin uuid-dev xfslibs-dev
+          sudo apt-get install -y --no-install-recommends ${{ matrix.needs }}
       - name: Run it
         run: |
+          # an artifact has lost its mode
           chmod +x "$RUNNER_TEMP"/programs/*
-          firnfs=$RUNNER_TEMP/programs/firnfs
-          [ "${{ matrix.which }}" = container ] || firnfs=target/release/firnfs
-          echo "::notice::$(ldd --version | head -1), $(nproc) cores, $(sha256sum "$firnfs" | cut -c1-12)"
           sudo modprobe fuse
           flag=/sys/module/fuse/parameters/enable_uring
           if [ -e "$flag" ]; then echo Y | sudo tee "$flag"; fi
-          status=0
-          sudo suites/age.sh "$firnfs" 900 4242 > out 2>&1 || status=$?
-          echo "::notice::exit $status, MiB after each round: $(grep -o '[0-9]* MiB$' out | grep -o '[0-9]*' | tr '\n' ' ')"
-          echo "::notice::$(grep -c rounds out) rounds, last: $(grep rounds out | tail -1 | cut -d: -f2-)"
-          tail -3 out | sed 's/^/::notice::/'
+          sudo --preserve-env=GITHUB_ACTIONS suites/${{ matrix.suite }}.sh "$RUNNER_TEMP/programs/firnfs"
+
+  # tests live in snapshotter/. job only installs their needs
+  snapshotter:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: shared
+            mount: ""
+          - name: unshared
+            mount: "--unshared"
+          - name: shared, io_uring
+            mount: ""
+            uring: true
+    name: snapshotter (${{ matrix.name }})
+    env:
+      FIRNFS_MOUNT_OPTIONS: ${{ matrix.mount }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: snapshotter/go.mod
+          cache-dependency-path: snapshotter/go.sum
+      - run: cargo build -p firnfs
+      # server takes io_uring by itself when offered
+      - name: Offer FUSE over io_uring
+        if: matrix.uring
+        run: |
+          sudo modprobe fuse
+          flag=/sys/module/fuse/parameters/enable_uring
+          if [ -e "$flag" ]; then
+            echo Y | sudo tee "$flag"
+          else
+            echo "::warning::kernel $(uname -r) has no FUSE over io_uring; this run is on /dev/fuse"
+          fi
+      - name: Vet and build
+        working-directory: snapshotter
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go vet -tags containers ./...
+          go build ./...
+      - name: Run containerd's snapshotter suite as root
+        working-directory: snapshotter
+        timeout-minutes: 10
+        run: |
+          sudo modprobe fuse
+          go test -c -o snapshotter.test .
+          sudo --preserve-env=FIRNFS_MOUNT_OPTIONS env FIRNFS="$GITHUB_WORKSPACE/target/debug/firnfs" \
+            ./snapshotter.test -test.root -test.v
+      # version from go.mod: same release as the client
+      - uses: ./.github/actions/containerd
+      # test's own timeout first: it prints where every goroutine waits
+      - name: Run containers
+        working-directory: snapshotter
+        timeout-minutes: 15
+        run: |
+          go test -tags containers -c -o containers.test .
+          sudo --preserve-env=FIRNFS_MOUNT_OPTIONS env "PATH=$PATH" FIRNFS="$GITHUB_WORKSPACE/target/debug/firnfs" \
+            ./containers.test -test.run Containers -test.v -test.timeout 12m
+      # four images unpacked as streams and by containerd, entry by entry
+      - name: Compare unpacked layers with containerd's
+        working-directory: snapshotter
+        timeout-minutes: 15
+        run: |
+          sudo --preserve-env=FIRNFS_MOUNT_OPTIONS env "PATH=$PATH" FIRNFS="$GITHUB_WORKSPACE/target/debug/firnfs" \
+            ./containers.test -test.run Layers -test.timeout 12m
+      - uses: actions/download-artifact@v4
+        with:
+          name: programs-amd64
+          path: ${{ runner.temp }}/programs
+      # table lands in job summary. runner is noisy
+      - name: Measure container workloads
+        working-directory: snapshotter
+        timeout-minutes: 20
+        run: |
+          chmod +x "$RUNNER_TEMP/programs/firnfs"
+          sudo --preserve-env=FIRNFS_MOUNT_OPTIONS,GITHUB_STEP_SUMMARY \
+            env "PATH=$PATH" FIRNFS="$RUNNER_TEMP/programs/firnfs" \
+            ./containers.test -test.run Workloads
+
+  # table lands in job summary. runner is noisy
+  workloads:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: programs-amd64
+          path: ${{ runner.temp }}/programs
+      - name: Install what the workloads run
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ripgrep postgresql
+      - name: Measure everyday work and the cases beside ext4
+        timeout-minutes: 40
+        # bash by name: a failed script fails the pipe
+        shell: bash
+        run: |
+          chmod +x "$RUNNER_TEMP/programs/firnfs"
+          sudo modprobe fuse
+          flag=/sys/module/fuse/parameters/enable_uring
+          if [ -e "$flag" ]; then echo Y | sudo tee "$flag"; fi
+          sudo env "PATH=$PATH" bench/cases.sh "$RUNNER_TEMP/programs/firnfs" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # the two jobs below hold a permission to write, so they run nothing they
+  # are given and no action: the runner's own gh and docker, on files
+
+  # the image, if the version in Cargo.toml has no release yet
+  publish:
+    if: github.repository == 'firnfs/firnfs' && github.ref == 'refs/heads/main'
+    needs: [verify, test, build, rebuild, suites, snapshotter, workloads]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      image: ${{ steps.push.outputs.image }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      amd64: ${{ needs.build.outputs.amd64 }}
+      arm64: ${{ needs.build.outputs.arm64 }}
+    steps:
+      - name: Read the version
+        id: version
+        run: |
+          version=$(gh api "repos/$GH_REPO/contents/Cargo.toml?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw' | sed -n 's/^version = "\(.*\)"$/\1/p')
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/v$version" --jq '.[].ref')
+          if grep -qx "refs/tags/v$version" <<<"$tags"; then
+            echo "::notice::$version is released"
+          else
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Take what was built
+        if: steps.version.outputs.version
+        run: |
+          for arch in amd64 arm64; do
+            gh run download "$GITHUB_RUN_ID" -n "programs-$arch" -D "$arch"
+            [ "$(cd "$arch" && sha256sum firnfs firnfs-snapshotter)" = "${!arch}" ]
+          done
+      - name: Push one image for both kinds of machine
+        id: push
+        if: steps.version.outputs.version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          image=ghcr.io/${GH_REPO,,}
+          gh api "repos/$GH_REPO/contents/release/Dockerfile?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw' > Dockerfile
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          for arch in amd64 arm64; do
+            docker build -q --provenance=false --platform "linux/$arch" -t "$image:$VERSION-$arch" -f Dockerfile "$arch"
+            docker push -q "$image:$VERSION-$arch"
+          done
+          docker buildx imagetools create -t "$image:$VERSION" -t "$image:latest" \
+            "$image:$VERSION-amd64" "$image:$VERSION-arm64"
+          digest=$(docker buildx imagetools inspect "$image:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "image=$image@$digest" >> "$GITHUB_OUTPUT"
+
+  # the tag and the files, as a draft that is published when it is whole:
+  # with immutable releases on, nothing of it changes afterwards
+  release:
+    needs: [build, publish]
+    if: needs.publish.outputs.version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.publish.outputs.version }}
+      IMAGE: ${{ needs.publish.outputs.image }}
+      amd64: ${{ needs.build.outputs.amd64 }}
+      arm64: ${{ needs.build.outputs.arm64 }}
+    steps:
+      - name: Take what was built
+        run: |
+          mkdir files
+          for arch in amd64 arm64; do
+            gh run download "$GITHUB_RUN_ID" -n "programs-$arch" -D "$arch"
+            [ "$(cd "$arch" && sha256sum firnfs firnfs-snapshotter)" = "${!arch}" ]
+            mv "$arch/firnfs" "files/firnfs-linux-$arch"
+            mv "$arch/firnfs-snapshotter" "files/firnfs-snapshotter-linux-$arch"
+          done
+          echo "$IMAGE" > files/image
+      - name: Release
+        run: |
+          # a draft left by a run that failed
+          gh api "repos/$GH_REPO/releases" --paginate \
+            --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" |
+            while read -r left; do gh api -X DELETE "repos/$GH_REPO/releases/$left"; done
+          # the commit by its hash: main may have moved on
+          draft=$(gh api "repos/$GH_REPO/releases" -f "tag_name=$TAG" -f "name=$TAG" \
+            -f "target_commitish=$GITHUB_SHA" -F draft=true -F generate_release_notes=true --jq .id)
+          for file in files/*; do
+            gh api "https://uploads.github.com/repos/$GH_REPO/releases/$draft/assets?name=${file#files/}" \
+              -H 'Content-Type: application/octet-stream' --input "$file" --silent
+          done
+          gh api -X PATCH "repos/$GH_REPO/releases/$draft" -F draft=false --jq .html_url

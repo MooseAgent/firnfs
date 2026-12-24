@@ -93,9 +93,10 @@ while [ "$SECONDS" -lt "$end" ]; do
     done
     echo "$rounds rounds, $(requests) requests, $boxes sandboxes: $blocks_now blocks free," \
         "$files_now descriptors, $threads_now threads, $memory_now MiB"
-    # fragments alone made it twice as much in 24 rounds, with as much in use
+    # memory held says little of memory in use: fragments alone made it four
+    # times as much in 24 rounds. this sees megabytes leaked a round, not less
     if [ "$blocks_now" != "$blocks" ] || [ "$files_now" -gt "$files" ] ||
-        [ "$threads_now" -gt "$threads" ] || [ "$memory_now" -gt $((3 * memory + 64)) ]; then
+        [ "$threads_now" -gt "$threads" ] || [ "$memory_now" -gt $((4 * memory + 256)) ]; then
         fail "round $rounds: $blocks_now blocks free, $files_now descriptors, $threads_now threads, $memory_now MiB." \
             "after the first: $blocks, $files, $threads, $memory"
     fi

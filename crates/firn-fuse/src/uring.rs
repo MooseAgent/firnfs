@@ -3,8 +3,9 @@
 use crate::abi::*;
 use crate::gate::Gate;
 use crate::lanes::{Lanes, Slot};
+use crate::later::LOOK;
 use crate::request::{fixed_len, read};
-use crate::session::{answer, Serve};
+use crate::session::{answer, Answer, Serve};
 use std::fs;
 use std::io;
 use std::mem::size_of;
@@ -197,16 +198,26 @@ impl Slot {
         let header: InHeader = read(&request.in_out).expect("header fits");
         let rest_len = (request.ent.payload_sz as usize).min(payload.len());
         let fixed = &request.op_in[..fixed_len(header.opcode)];
-        let answered = if rest_len <= ASIDE {
+        server.admit(header.opcode, rest_len);
+        let short = rest_len <= ASIDE;
+        if short {
             aside[..rest_len].copy_from_slice(&payload[..rest_len]);
-            answer(server, &header, fixed, &aside[..rest_len], payload)
-        } else {
-            let answered = answer(server, &header, fixed, &payload[..rest_len], aside);
-            let len = answered.map_or(0, |(_, len)| len);
-            payload[..len].copy_from_slice(&aside[..len]);
-            answered
+        }
+        let came = Instant::now();
+        let (error, len) = loop {
+            let (rest, reply) = match short {
+                true => (&aside[..rest_len], &mut *payload),
+                false => (&payload[..rest_len], &mut aside[..]),
+            };
+            match answer(server, &header, fixed, rest, reply, came.elapsed()) {
+                Answer::Reply(error, len) => break (error, len),
+                Answer::Silence => break (0, 0),
+                Answer::Later => thread::sleep(LOOK),
+            }
         };
-        let (error, len) = answered.unwrap_or((0, 0));
+        if !short {
+            payload[..len].copy_from_slice(&aside[..len]);
+        }
         let reply = OutHeader {
             len: (size_of::<OutHeader>() + len) as u32,
             error,

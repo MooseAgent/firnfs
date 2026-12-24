@@ -13,14 +13,14 @@ use crate::tally::{Tally, CHECKPOINTS};
 use firn_core::model::{Edit, Error, Ino, Meta, Vol, BLOCK, NAME_MAX, ROOT, XATTR_MAX};
 use firn_core::store::StoreError;
 use firn_core::tree::{Body, Xattrs};
-use firn_fuse::abi::ROOT_ID;
 use firn_fuse::abi::{
     Attr, AttrOut, EntryOut, FallocateIn, GetattrIn, GetxattrIn, InHeader, IoctlOut, OpenOut,
     ReadIn, SetattrIn, StatfsOut, WriteOut, FATTR_ATIME, FATTR_ATIME_NOW, FATTR_CTIME, FATTR_FH,
     FATTR_GID, FATTR_KILL_SUIDGID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID,
     FOPEN_KEEP_CACHE, GETATTR_FH, WRITE_CACHE, WRITE_KILL_SUIDGID,
 };
-use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
+use firn_fuse::abi::{ROOT_ID, WRITE};
+use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve, LATER};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -188,15 +188,16 @@ impl Mount {
         if why(&self.engine.view()).is_none() {
             return Ok(());
         }
-        let last = self.engine.with_space(|state| match why(state) {
+        let last = self.engine.with_space(None, |state| match why(state) {
             Some(libc::ENOSPC) => Err(StoreError::NoSpace),
             why => Ok(why),
         });
-        self.engine.handles().told(id);
-        match last {
-            Ok(None) => Ok(()),
-            Ok(Some(why)) => Err(why),
-            Err(e) => Err(errno(e)),
+        if last != Err(LATER) {
+            self.engine.handles().told(id);
+        }
+        match last? {
+            None => Ok(()),
+            Some(why) => Err(why),
         }
     }
 
@@ -658,7 +659,7 @@ impl Mount {
             libc::FALLOC_FL_ZERO_RANGE => (true, true),
             _ => return Err(libc::EOPNOTSUPP),
         };
-        let done = self.engine.with_space(|state| {
+        self.engine.with_space(None, |state| {
             let len = match state.node(vol, ino).map(|node| &node.body) {
                 Some(Body::File(file)) => file.len(),
                 _ => return Err(StoreError::Fs(Error::IsDir)),
@@ -676,8 +677,7 @@ impl Mount {
                 state.keep(vol, ino, (range.offset, last), time, false)?;
             }
             Ok(())
-        });
-        done.map_err(errno)
+        })
     }
 
     /// None: top directory
@@ -929,6 +929,16 @@ impl Serve for Mount {
         thread::spawn(move || stale.send(&kernel));
     }
 
+    fn admits(&self, opcode: u32, len: usize, before: usize) -> bool {
+        opcode != WRITE || self.engine.admits(len, before)
+    }
+
+    fn admit(&self, opcode: u32, len: usize) {
+        if opcode == WRITE {
+            self.engine.admit(len);
+        }
+    }
+
     fn served(&self, opcode: u32, took: Duration) {
         self.tally.add(opcode, took);
     }
@@ -1018,7 +1028,6 @@ impl Serve for Mount {
                 Ok(())
             }
             Op::Write { args, data } => {
-                self.engine.admit(data.len());
                 let (vol, ino) = match self.key(id)? {
                     Key::Intake { vol } => {
                         self.take(vol, &args, data)?;
@@ -1030,13 +1039,13 @@ impl Serve for Mount {
                     key => within(key)?,
                 };
                 let fsetid = args.io_flags & WRITE_KILL_SUIDGID == 0;
-                let written = self.engine.with_space(|state| {
+                let cached = (args.io_flags & WRITE_CACHE != 0).then_some(id);
+                let written = self.engine.with_space(cached, |state| {
                     let time = kept_time(state, vol, ino);
                     state.write(vol, ino, args.offset, data, time, fsetid)
                 });
-                if let Err(e) = written {
-                    let why = errno(e);
-                    if args.io_flags & WRITE_CACHE != 0 {
+                if let Err(why) = written {
+                    if cached.is_some() && why != LATER {
                         let room = self.engine.view().room();
                         self.engine.handles().refuse(id, why, room);
                         self.forget(Stale::Attr { id });

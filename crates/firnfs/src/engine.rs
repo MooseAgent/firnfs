@@ -6,6 +6,7 @@ mod pace;
 mod turns;
 mod upkeep;
 
+use crate::attr::errno;
 use crate::handles::{Handles, Key, Room};
 use crate::log::say;
 use crate::Failure;
@@ -14,7 +15,7 @@ use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, BLOCK, ROOT};
 use firn_core::store::{heal, Store, StoreError, REMOVAL_KEEPS};
 use firn_core::stored::{StoredEdit, StoredOp};
 use firn_core::tree::{Block, Body, File, Node, Volume};
-use firn_fuse::Kernel;
+use firn_fuse::{waited, Errno, Kernel, LATER};
 use pace::Pace;
 use std::collections::BTreeSet;
 use std::io;
@@ -25,7 +26,6 @@ use std::sync::{
     Arc, LockResult, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
     TryLockError, TryLockResult,
 };
-use std::thread;
 use std::time::{Duration, Instant};
 use turns::Turns;
 
@@ -71,10 +71,17 @@ pub struct State {
     released: u64,
     /// blocks `fallocate` was promised and no write has taken yet
     promised: u64,
+    /// of them, what a write may take: promised to removed files, and
+    /// nothing else moves
+    lent: u64,
     /// nodes of volumes dropped since: it leaves their records out
     unlogged: u64,
     /// removed, and the kernel has not let go of them yet
     lingering: u64,
+    /// the last of them
+    removed: Instant,
+    /// log bytes and `lingering`, and since when they are the same
+    seen: ((u64, u64), Instant),
     /// checkpoints, and nanoseconds every request waited for them
     paused: [u64; 2],
     epoch: Arc<Epoch>,
@@ -105,11 +112,16 @@ impl Default for Tuning {
     }
 }
 
-/// how long a removed file may keep its blocks from a writer
-const LINGER: Duration = Duration::from_millis(2);
-const LINGERS: u32 = 10;
-/// while the device is behind
-const HELD: u32 = 500;
+/// a removed file gives its blocks back once the kernel lets go of it.
+/// longest wait of a change for that: a program may have it open for good
+const PATIENCE: Duration = Duration::from_secs(5);
+/// with nothing moving. removed long ago, it is open
+const OPEN: Duration = Duration::from_millis(20);
+/// a cached write gives up before the changes a program waits for: the
+/// kernel sends a few at a time, and may say of a removed file only
+/// after them that it is closed
+const CACHED: Duration = Duration::from_millis(100);
+const WAITED_FOR: Duration = Duration::from_secs(1);
 
 /// a holder is done in microseconds, a sleeper wakes across cores
 const SPIN: Duration = Duration::from_micros(50);
@@ -210,8 +222,11 @@ impl Engine {
             stuck: 0,
             released: 0,
             promised: 0,
+            lent: 0,
             unlogged: 0,
             lingering: 0,
+            removed: Instant::now(),
+            seen: ((0, 0), Instant::now()),
             paused: [0; 2],
             epoch: epoch.clone(),
         };
@@ -342,32 +357,65 @@ impl Engine {
             state.reap_if_orphan(vol, ino);
         } else if state.orphan(vol, ino) {
             state.lingering += 1;
+            state.removed = Instant::now();
         }
     }
 
-    /// a file removed just now gives its blocks back when the kernel's
-    /// message arrives: a change refused for space waits a little for it
+    /// a change refused for space comes again while removed files still
+    /// have some, and something moves. `cached`: the file's kernel id, if
+    /// no program waits for the change
     pub fn with_space<T>(
         &self,
-        mut change: impl FnMut(&mut State) -> Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
-        for round in 0..=HELD {
-            // its last writes may be held
-            let longest = if self.pace.holds() { HELD } else { LINGERS };
-            let mut state = self.lock();
-            match change(&mut state) {
-                Err(StoreError::NoSpace) if state.lingering > 0 && round < longest => {}
-                done => return done,
+        cached: Option<u64>,
+        change: impl FnOnce(&mut State) -> Result<T, StoreError>,
+    ) -> Result<T, Errno> {
+        let mut state = self.lock();
+        let done = change(&mut state);
+        if matches!(done, Err(StoreError::NoSpace)) && state.lingering > 0 {
+            // its writer is told of an error already
+            let lost = |id| self.handles().refused(id, state.room()).is_some();
+            let limit = match cached {
+                Some(id) if lost(id) => Duration::ZERO,
+                _ if state.removed.elapsed() > WAITED_FOR => OPEN,
+                Some(_) => CACHED,
+                None => WAITED_FOR,
+            };
+            let moves = state.still() < limit || self.pace.held_within(limit);
+            if moves && waited() < PATIENCE {
+                return Err(LATER);
             }
-            drop(state);
-            thread::sleep(LINGER);
+            // what it was in the way of may move now
+            state.seen.1 = Instant::now();
+            if !moves && cached.is_some() && state.lend() {
+                return Err(LATER);
+            }
         }
-        unreachable!("ends in its last round")
+        done.map_err(errno)
     }
 
-    /// before a write of `len`, with no lock held
+    /// before a write of `len`. false: not yet
+    pub fn admits(&self, len: usize, before: usize) -> bool {
+        self.pace.admits(len, before) || self.passes(len)
+    }
+
+    /// waits until it does, with no lock held
     pub fn admit(&self, len: usize) {
-        self.pace.admit(len);
+        if !self.admits(len, 0) {
+            self.pace.admit(len);
+        }
+    }
+
+    /// true: let in past the window. the kernel says that a removed file
+    /// is closed after the cached writes it sent, and little room is left
+    fn passes(&self, len: usize) -> bool {
+        let state = self.view();
+        let room = state.spare_blocks() * BLOCK as u64;
+        let passes = state.lingering > 0 && room < self.pace.second();
+        drop(state);
+        if passes {
+            self.pace.passes(len);
+        }
+        passes
     }
 
     pub fn fsync(&self) -> Result<(), StoreError> {
@@ -408,6 +456,15 @@ impl State {
         }
         self.checkpoint()?;
         attempt(self)
+    }
+
+    /// how long nothing was changed or given back
+    fn still(&mut self) -> Duration {
+        let now = (self.store.log_free(), self.lingering);
+        if self.seen.0 != now {
+            self.seen = (now, Instant::now());
+        }
+        self.seen.1.elapsed()
     }
 
     /// log bytes since it was last compact, and what a dropped volume's
@@ -469,6 +526,31 @@ impl State {
         (written, kept)
     }
 
+    /// what removed files were promised may go to writes. false: nothing
+    /// that does not already
+    fn lend(&mut self) -> bool {
+        let mut promised = 0;
+        for (vol, _) in self
+            .store
+            .vols()
+            .iter()
+            .filter(|(_, volume)| !volume.sealed)
+        {
+            for (_, _, node) in self.changes(vol) {
+                match node.map(|node| (node.links.is_empty(), &node.body)) {
+                    Some((true, Body::File(file))) => file.each(0..usize::MAX, |_, block| {
+                        promised += block.is_kept() as u64;
+                        ControlFlow::Continue(())
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        let more = promised > self.lent;
+        self.lent = promised;
+        more
+    }
+
     /// blocks a write can still get, by a checkpoint or without
     pub fn spare_blocks(&self) -> u64 {
         (self.store.free_blocks() + self.released).saturating_sub(self.promised)
@@ -524,7 +606,9 @@ impl State {
         let blocks = off / BLOCK..end.div_ceil(BLOCK);
         let taken = blocks.end - blocks.start;
         let freed = self.letting_go(vol, ino, blocks);
-        if freed.0 + freed.1 < taken && self.spare_blocks() < taken + self.kept_blocks() {
+        let promised = self.promised.saturating_sub(self.lent);
+        let spare = (self.store.free_blocks() + self.released).saturating_sub(promised);
+        if freed.0 + freed.1 < taken && spare < taken + self.kept_blocks() {
             return Err(StoreError::NoSpace);
         }
         self.retrying(|state| state.store.pwrite(vol, ino, off, data, time, fsetid))
@@ -708,6 +792,7 @@ impl State {
             // failure: next mount reaps
             let _ = self.edit(vol, Edit::Reap { ino });
             self.lingering = self.lingering.saturating_sub(1);
+            self.lent = 0;
         }
     }
 

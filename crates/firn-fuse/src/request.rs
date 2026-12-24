@@ -4,6 +4,10 @@ use std::mem::size_of;
 /// positive
 pub type Errno = i32;
 
+/// in place of one: not now. nothing was changed, and the same request
+/// comes again a moment later
+pub const LATER: Errno = 0;
+
 /// names arrive without NUL
 pub enum Op<'a> {
     Lookup {

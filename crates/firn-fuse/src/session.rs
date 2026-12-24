@@ -3,11 +3,13 @@
 use crate::abi::*;
 use crate::gate::Gate;
 use crate::lanes::Lanes;
-use crate::request::{decode, fixed_len, read, Errno, Op, Out};
+use crate::later::Later;
+use crate::request::{decode, fixed_len, read, Errno, Op, Out, LATER};
 use crate::uring::{self, Line, LongWork, Posts};
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::io;
-use std::mem::{size_of, zeroed};
+use std::mem::{self, size_of, zeroed};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -16,6 +18,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const MAX_IO: usize = 1 << 20;
+
+/// requests in flight that no program waits for: writeback, readahead
+pub(crate) const MAX_BACKGROUND: u16 = 16;
 
 #[derive(Clone, Copy, Default)]
 pub struct Options {
@@ -26,6 +31,15 @@ pub struct Options {
 pub trait Serve: Send + Sync + 'static {
     /// reply body is what went into `out`
     fn serve(&self, header: &InHeader, op: Op<'_>, out: &mut Out<'_>) -> Result<(), Errno>;
+
+    /// before `serve`, with the length of what the request carries.
+    /// false: not yet, and it is asked again. so many wait `before` it
+    fn admits(&self, _opcode: u32, _len: usize, _before: usize) -> bool {
+        true
+    }
+
+    /// waits until it does
+    fn admit(&self, _opcode: u32, _len: usize) {}
 
     /// once, before first request
     fn attach(&self, _kernel: Kernel) {}
@@ -103,7 +117,7 @@ impl Drop for Held {
 }
 
 /// between two looks at who has not stopped yet
-const LOOK: Duration = Duration::from_millis(1);
+const GLANCE: Duration = Duration::from_millis(1);
 
 impl Kernel {
     /// stops serving, between requests. an idle queue has a place free,
@@ -138,7 +152,7 @@ impl Kernel {
         }
         let start = Instant::now();
         loop {
-            let mut late = gate.missing(LOOK);
+            let mut late = gate.missing(GLANCE);
             late.retain(|who| who >= lanes || !uring::offline(*who));
             if late.is_empty() {
                 return Ok(held);
@@ -202,29 +216,44 @@ impl Kernel {
 }
 
 thread_local! {
-    static SERVES: Cell<bool> = const { Cell::new(false) };
+    /// a request, that came so long ago
+    static SERVES: Cell<Option<Duration>> = const { Cell::new(None) };
 }
 
 /// a panic on this thread is one request's, see `Serve::panicked`
 pub fn serves() -> bool {
-    SERVES.get()
+    SERVES.get().is_some()
 }
 
-/// None: no reply wanted. else error field, body length
+/// the request that this thread serves, for `LATER`
+pub fn waited() -> Duration {
+    SERVES.get().unwrap_or_default()
+}
+
+pub(crate) enum Answer {
+    /// error field, and length of the body
+    Reply(i32, usize),
+    /// none is wanted
+    Silence,
+    Later,
+}
+
 pub(crate) fn answer<S: Serve>(
     server: &S,
     header: &InHeader,
     fixed: &[u8],
     rest: &[u8],
     reply: &mut [u8],
-) -> Option<(i32, usize)> {
+    waited: Duration,
+) -> Answer {
     let Some(op) = decode(header.opcode, fixed, rest) else {
-        return Some((-libc::EIO, 0));
+        return Answer::Reply(-libc::EIO, 0);
     };
     let start = Instant::now();
-    SERVES.set(true);
+    SERVES.set(Some(waited));
     let answered = match op {
-        Op::Other => (header.opcode != INTERRUPT).then_some((-libc::ENOSYS, 0)),
+        Op::Other if header.opcode == INTERRUPT => Answer::Silence,
+        Op::Other => Answer::Reply(-libc::ENOSYS, 0),
         op => {
             let wants_reply = op.wants_reply();
             let mut out = Out::new(reply);
@@ -234,14 +263,18 @@ pub(crate) fn answer<S: Serve>(
                 server.panicked();
                 Err(libc::EIO)
             });
-            wants_reply.then(|| match done {
-                Ok(()) => (0, out.len()),
-                Err(errno) => (-errno, 0),
-            })
+            match done {
+                Err(LATER) => Answer::Later,
+                _ if !wants_reply => Answer::Silence,
+                Ok(()) => Answer::Reply(0, out.len()),
+                Err(errno) => Answer::Reply(-errno, 0),
+            }
         }
     };
-    SERVES.set(false);
-    server.served(header.opcode, start.elapsed());
+    SERVES.set(None);
+    if !matches!(answered, Answer::Later) {
+        server.served(header.opcode, start.elapsed());
+    }
     answered
 }
 
@@ -312,7 +345,7 @@ fn init(dev: RawFd, header: &InHeader, body: &[u8], options: Options) -> io::Res
         max_readahead: MAX_IO as u32,
         flags: flags as u32,
         flags2: (flags >> 32) as u32,
-        max_background: 16,
+        max_background: MAX_BACKGROUND,
         congestion_threshold: 12,
         max_write: MAX_IO as u32,
         time_gran: 1,
@@ -380,16 +413,61 @@ struct Leftovers {
     turn: Mutex<()>,
 }
 
+fn parts(request: &[u8]) -> io::Result<(InHeader, &[u8], &[u8])> {
+    let (header, body) = header(request)?;
+    let (fixed, rest) = body.split_at(fixed_len(header.opcode).min(body.len()));
+    Ok((header, fixed, rest))
+}
+
+/// those that had to wait, again and again. goes on after an error:
+/// readers may be waiting to add one
+fn answer_later<S: Serve>(dev: RawFd, server: &S, later: &Later) -> io::Result<()> {
+    let (mut reply, mut waiting) = (vec![0u8; MAX_IO], VecDeque::new());
+    let mut done = Ok(());
+    while later.look(&mut waiting) {
+        let mut admits = true;
+        for mut one in mem::take(&mut waiting) {
+            let (header, fixed, rest) = parts(&one.request[..one.len])?;
+            if !one.admitted && admits && server.admits(header.opcode, rest.len(), 0) {
+                one.admitted = true;
+                later.admitted();
+            }
+            // the next ones stay behind it
+            admits &= one.admitted;
+            if !one.admitted {
+                waiting.push_back(one);
+                continue;
+            }
+            match answer(server, &header, fixed, rest, &mut reply, one.came.elapsed()) {
+                Answer::Later => {
+                    waiting.push_back(one);
+                    continue;
+                }
+                Answer::Reply(error, len) => {
+                    done = done.and(send(dev, header.unique, error, &reply[..len]));
+                }
+                Answer::Silence => {}
+            }
+            later.served(one.request);
+        }
+    }
+    done
+}
+
 fn read_and_answer<S: Serve>(
     dev: RawFd,
     server: &S,
     rest: &Leftovers,
+    later: &Later,
     gate: &Gate,
     who: usize,
 ) -> io::Result<()> {
     let (mut request, mut reply) = (buffer(), vec![0u8; MAX_IO]);
     loop {
-        gate.pass(who);
+        if gate.is_shut() {
+            later.empties();
+            gate.pass(who);
+        }
         let queued = rest.carries.load(Ordering::Relaxed);
         // one reader, pausing between reads: forgets batch
         let turn = queued.then(|| {
@@ -406,12 +484,16 @@ fn read_and_answer<S: Serve>(
             Some(0) => continue,
             Some(got) => got,
         };
-        let (header, body) = header(&request[..got])?;
-        let (fixed, tail) = body.split_at(fixed_len(header.opcode).min(body.len()));
-        if let Some((error, len)) = answer(server, &header, fixed, tail, &mut reply) {
-            send(dev, header.unique, error, &reply[..len])?;
-        } else if turn.is_some() {
-            thread::sleep(LINGER);
+        let (header, fixed, tail) = parts(&request[..got])?;
+        if !server.admits(header.opcode, tail.len(), later.before()) {
+            later.add(&mut request, got, false);
+            continue;
+        }
+        match answer(server, &header, fixed, tail, &mut reply, Duration::ZERO) {
+            Answer::Reply(error, len) => send(dev, header.unique, error, &reply[..len])?,
+            Answer::Later => later.add(&mut request, got, true),
+            Answer::Silence if turn.is_some() => thread::sleep(LINGER),
+            Answer::Silence => {}
         }
     }
 }
@@ -451,7 +533,7 @@ pub fn serve<S: Serve>(
         stopping: stopping.clone(),
     });
     heed_wake();
-    let rest = Leftovers::default();
+    let (rest, later) = (Leftovers::default(), Later::default());
     let lanes = match begun {
         Some(lanes) => {
             rest.carries.store(lanes.is_some(), Ordering::Relaxed);
@@ -485,16 +567,19 @@ pub fn serve<S: Serve>(
         // what io_uring does not carry still comes here
         let readers: Vec<_> = (stopping.readers.iter().enumerate())
             .map(|(reader, tid)| {
-                let (server, rest, gate) = (&*server, &rest, &stopping.gate);
+                let (server, gate) = (&*server, &stopping.gate);
+                let (rest, later) = (&rest, &later);
                 threads.spawn(move || {
                     // SAFETY: plain call
                     tid.store(unsafe { libc::gettid() }, Ordering::Relaxed);
-                    read_and_answer(dev, server, rest, gate, queues + reader)
+                    read_and_answer(dev, server, rest, later, gate, queues + reader)
                 })
             })
             .collect();
-        (readers.into_iter())
-            .map(|reader| reader.join().expect("reader panicked"))
-            .collect()
+        let last = threads.spawn(|| answer_later(dev, &*server, &later));
+        let ended = |reader: thread::ScopedJoinHandle<_>| reader.join().expect("reader panicked");
+        let done: Vec<io::Result<()>> = readers.into_iter().map(ended).collect();
+        later.close();
+        done.into_iter().chain([ended(last)]).collect()
     })
 }

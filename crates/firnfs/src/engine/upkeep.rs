@@ -43,7 +43,10 @@ impl Engine {
                 self.pace.lands();
                 whole
             }
-            None => true,
+            None => {
+                self.pace.rests();
+                true
+            }
         };
         turn.landed(whole);
         Ok(true)

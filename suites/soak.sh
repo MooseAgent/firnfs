@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # fsstress and fsx side by side, round after round. fsx knows what each byte
-# should be. After a round the filesystem is unmounted, or its server killed
-# once the kernel and a commit have everything, and every name, attribute and
-# byte has to be as before.
+# should be. In every second round the server is upgraded all the while, which
+# neither may notice. After a round the filesystem is unmounted, or its server
+# killed once the kernel and a commit have everything, and every name,
+# attribute and byte has to be as before.
 #
 #   sudo suites/soak.sh <firnfs binary> [seconds] [seed]
 . "$(dirname "$0")/rig.sh"
@@ -23,6 +24,12 @@ round() {
     rm -f "$vol"/fsx*
 }
 
+upgrades() {
+    while "$firnfs" upgrade "$top"; do
+        sleep 0.$((RANDOM % 10))
+    done
+}
+
 # state <file>: access times are left out, they move as files are read
 state() {
     (cd "$vol" && {
@@ -34,7 +41,16 @@ state() {
 rounds=0
 mkdir "$vol/stress"
 while [ "$SECONDS" -lt "$end" ]; do
-    round
+    if [ $((rounds % 2)) = 0 ]; then
+        round
+    else
+        upgrades 2>"$work/upgrades.log" &
+        upgrading=$!
+        round
+        # still at it: none failed
+        kill "$upgrading" || { cat "$work/upgrades.log"; exit 1; }
+        wait "$upgrading" || true
+    fi
     state before
     if [ $((rounds % 2)) = 0 ]; then
         unmount

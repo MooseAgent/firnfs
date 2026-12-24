@@ -90,6 +90,16 @@ func TestContainers(t *testing.T) {
 		}
 	})
 
+	t.Run("an upgrade of the server goes unnoticed", func(t *testing.T) {
+		b := h.start(t, "stays", image, idle)
+		b.must(0, "echo 'i=0; while echo $i; do i=$((i+1)); done' > /count; setsid sh /count > /counted 2> /failed < /dev/null &")
+		for range 5 {
+			h.upgrade(t)
+			time.Sleep(200 * time.Millisecond)
+		}
+		b.must(0, "pkill -f /count; ! test -s /failed; seq 0 $(($(wc -l < /counted) - 1)) | cmp - /counted")
+	})
+
 	t.Run("a removed container's volume is dropped", func(t *testing.T) {
 		var volume string
 		t.Run("while it runs", func(t *testing.T) {
@@ -135,5 +145,9 @@ func TestContainers(t *testing.T) {
 			t.Fatalf("tmpfiles now works with sharing on, so docs/limits.md is out of date: %s", out)
 		}
 		b.must(0, "chmod 600 /etc/services; test $(stat -c %a /etc/services) = 600")
+		h.upgrade(t)
+		if state := b.must(0, "systemctl is-system-running"); state != "running" {
+			t.Fatalf("after an upgrade of the server systemd is %s", state)
+		}
 	})
 }

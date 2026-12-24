@@ -159,6 +159,13 @@ func (h *host) root(t *testing.T, id string) string {
 	return mounts[0].Source
 }
 
+func (h *host) upgrade(t *testing.T) {
+	t.Helper()
+	if out, err := exec.Command(firnfs(), "upgrade", h.mount).CombinedOutput(); err != nil {
+		t.Fatalf("upgrade: %v: %s", err, out)
+	}
+}
+
 func (h *host) volumes(t *testing.T) []string {
 	t.Helper()
 	entries, err := os.ReadDir(h.mount)

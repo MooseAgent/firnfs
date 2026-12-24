@@ -23,6 +23,7 @@ The binary is `target/release/firnfs`. Running it needs `fusermount3` on `PATH`.
 | `firnfs apply <mountpoint> <volume> < layer.tar` | Unpacks a tar into a volume as an image layer, whiteouts included, without a request per file |
 | `firnfs usage <mountpoint> <volume>` | Prints how many files and directories a volume made or changed since it was forked, and the bytes it wrote for them |
 | `firnfs check <image or mountpoint>` | Reads every block, compares it with its checksum, and names what is damaged |
+| `firnfs upgrade <mountpoint>` | Puts the program that is now where the server was started from in the server's place, without unmounting |
 | `firnfs stats <mountpoint>` | Prints how many requests of each kind the mount has served, and the time the server spent in them |
 | `firnfs probe <image>` | Measures the device and prints values for the tuning options |
 
@@ -87,10 +88,22 @@ As a systemd service, in the foreground, so that systemd sees its messages and i
 [Service]
 Type=notify
 ExecStart=/usr/local/bin/firnfs mount /dev/nvme1n1 /srv --volume 1
+ExecReload=/usr/local/bin/firnfs upgrade /srv
 TimeoutStopSec=60
 ```
 
 Every option can be given as `--name value` or as `-o name=value`. The usual ones of mount(8), such as `ro`, `noexec`, `nodev` and `noatime`, go to the kernel.
+
+### Upgrading
+
+```console
+$ install target/release/firnfs /usr/local/bin/firnfs
+$ firnfs upgrade /srv
+```
+
+The server becomes the program that is now at the path it was started from. Programs with files open on the mount go on, after a wait of about 25 ms, or 1 ms for every thousand files if there are many. The options are those the filesystem was mounted with.
+
+If it cannot be done the server goes on as it was, and the command says why: the program at the path is of a version that cannot take over, it is gone, or a volume is taking a tar stream. A new version of the on-disk format needs an unmount in any case.
 
 ### Stopping
 

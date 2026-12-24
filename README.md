@@ -30,6 +30,7 @@ Experimental. firnfs passes its tests, other people's test suites with the excep
 - A checksum on every block of data and two copies of the metadata, checked when read.
 - Hard links, symlinks, FIFOs, sockets, device nodes, extended attributes, `mmap`, `fallocate` and file locks. `git`, `cargo`, `tar`, SQLite in WAL mode and PostgreSQL run on it.
 - A storage engine with [machine-checked proofs](#what-is-proved), run in CI.
+- Upgrades without unmounting: programs keep their open files and wait for some milliseconds.
 - FUSE over io_uring on Linux 6.14 and later, with `/dev/fuse` as the fallback.
 
 ## What happens to your data
@@ -189,7 +190,7 @@ $ cargo test --workspace
 $ sudo suites/pjdfstest.sh target/release/firnfs
 ```
 
-`suites/` holds what runs other people's tests and programs on a mount: pjdfstest, xfstests, PostgreSQL with the server killed under it, a soak that compares every byte after each kill, and a run that ages one server and looks for anything it does not give back. CI runs all five on every push, and the last two for five hours every week.
+`suites/` holds what runs other people's tests and programs on a mount: pjdfstest, xfstests, PostgreSQL with the server killed under it, a soak that upgrades and kills the server and compares every byte, and a run that ages one server and looks for anything it does not give back. CI runs all five on every push, and the last two for five hours every week.
 
 Checking the proofs needs Verus `0.2026.12.06.d8ac11a`, with `verus` and `cargo-verus` on `PATH`. A plain `cargo build` ignores the proofs, so Verus is not needed to build or run firnfs.
 

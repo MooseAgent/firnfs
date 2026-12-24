@@ -10,7 +10,7 @@ A caveat is behaviour POSIX allows that ext4 and the other common Linux filesyst
 
 - The on-disk format will change. An older image is refused, not converted.
 - File data has one copy. Every block has a checksum of 32 bits, so damage is an I/O error and not wrong bytes, except for about one damaged block in four billion that has the right sum by chance. The block is lost either way. The metadata has two copies.
-- If the server process dies, everything under the mount fails until the filesystem is mounted again. What was synced is there after that.
+- If the server process is killed, everything under the mount fails until the filesystem is mounted again. What was synced is there after that. An upgrade does not need that, and a panic while a request is served costs that request only: see [Another server under a mount](design.md#another-server-under-a-mount).
 - Metadata is held in memory, about 470 bytes per file, and has to fit in one log half.
 - Changes run one at a time across all volumes, and `fsync` on any file commits everything pending. One busy container slows the others.
 - Containers have run only as root, on containerd with runc.
@@ -69,9 +69,23 @@ Three suites that other people wrote run in CI. What is known to fail is listed 
 
 - [pjdfstest](https://github.com/pjd/pjdfstest), on what POSIX says of the calls that change a tree: 8,798 tests, of which 4 fail, all in `rename/24`. It expects a directory's link count to follow its subdirectories.
 - [xfstests](https://github.com/kdave/xfstests), which Linux's own filesystems are tested with, group `quick` on two block devices, some of them cut off or broken in the middle of a test. 255 tests apply and 17 fail. Five expect set-id bits to be cleared by a write that is refused here. Five need file handles. Four cut the device off and expect a direct write to fail at once, or changes to work again without a remount. The others are one each on a full device told of twice, times past 2262, and I/O charged to a cgroup. Most of those that do not apply need blocks shared between files, encryption, quotas or ACLs.
-- fsx and fsstress side by side, with the filesystem unmounted or its server killed after each round, and every name, attribute and byte compared.
+- fsx and fsstress side by side, with the server upgraded all through every second round, the filesystem unmounted or its server killed after each, and every name, attribute and byte compared.
 
 PostgreSQL runs there too, with the server killed under it and every commit it acknowledged looked for afterwards.
+
+`suites/age.sh` ages one server. What a server has been through counts in requests, forks and checkpoints more than in days, so they come as fast as they can: small requests of many kinds, sandboxes forked, changed and dropped, and streams. After each round everything made in it is removed, and the free blocks have to be what they were to the block, with no more descriptors or threads. CI does 15 minutes of it on each push and five hours a week. The longest run so far is 90 minutes on two cores: 401 million requests and 70,583 sandboxes, with at most 377 MiB of memory in the server. A heap profile over 3,000 forks that each got a file and were dropped showed nothing left behind but the number of each volume, about 20 bytes. This is one small machine for an hour and a half. It says nothing of many cores, large disks or weeks.
+
+## What was tried by hand
+
+These ran once or a few times on two cores, 8 GB of memory and a virtual disk, with the filesystem checked afterwards.
+
+- `stress-ng`, all its filesystem and I/O stressors with `--verify`, eight processes each.
+- `fio` with a CRC-32C of every block: nine patterns from random 4 KiB to 4 MiB streams, direct, cached and mapped, by up to 64 processes.
+- RocksDB with 8 million writes, its compactions and four threads, then every checksum.
+- The server killed 110 times at a random moment under four writers that sync each file, `fsstress`, a stream and forks, in 50 of them while it was upgraded all the time: every one of about 80,000 files that an `fsync` had answered for was there with its bytes.
+- 226 upgrades in two minutes under fsx, `fsstress`, SQLite, and programs that hold unnamed files, maps and locks.
+- The server short of what it needs: 10% of a core, a memory limit of 48 MiB, a memory limit shared with the program that writes, sixteen busy loops on its cores, stopped and continued, and the clock set back and forth.
+- Extremes: a million files in one directory, 3,000 directories deep, 65,000 names of one file, 5,000 forks of a volume, 500 forks in a line.
 
 ## Volumes
 
@@ -101,7 +115,7 @@ The rest are caveats or costs:
 ## Memory
 
 - Metadata is held in memory: the trees, one entry per file block, and one bit per device block for the allocator (32 MiB per TiB).
-- A file costs about 470 bytes with its name, measured with 300,000 empty files in 300 directories after a mount, and about 120 more while the kernel holds it. A block of data adds 16 bytes. Forks share what they have not changed.
+- A file costs about 470 bytes with its name, measured with 300,000 empty files in 300 directories after a mount, and about 90 more while the kernel holds it. A block of data adds 16 bytes. Forks share what they have not changed.
 - A block map holds one entry per block that the file holds or has reserved, 4 MiB for a 1 GiB file, however few runs the file is in on the device. Holes take no memory. Blocks scattered one by one over a long file cost up to 4 KiB each, because a leaf of the map covers 1 MiB.
 - A change to a file in a fork copies about 4 KiB of its block map, whatever the file's length. A change to a directory in a fork copies the path to the name in its table: the first name made in a forked directory of 300,000 took 0.07 ms.
 - Extended attributes are held in memory and in the log whole, with the rest of the metadata.
@@ -117,12 +131,13 @@ The rest are caveats or costs:
 ## Space and the log
 
 - A checkpoint rewrites the metadata log: every volume as what sets it apart from its parent. A mount replays it. Both grow with what volumes changed, not with the number of forks or the amount of data.
-- Each log half is 1/64 of the device, at least 1 MiB. What every volume changed has to fit in one half. When it is nearly full, changes that add something fail with `ENOSPC` first, and removing files, truncating and dropping volumes still work.
+- Each log half is 1/64 of the device, at least 1 MiB, the share ext4 gives its inodes by default. What every volume changed has to fit in one half. That is about 75 bytes and the name for each file: a million files with names of 40 bytes take 113 MB, which a device of 8 GB has room for.
+- When the log is nearly full, changes that add something fail with `ENOSPC` first, and removing files, truncating and dropping volumes still work. In a fork the removal of an inherited file is itself a record, so removing a million of them can run out of log too. Dropping the fork always works.
 - Space freed by an overwrite, a truncate, an unlink or a drop comes back at the next checkpoint. One runs when the device is short of blocks.
 - A 256th of the data blocks, at most 256 MiB, is held back for writes over data that is already there, so that those do not fail on a full device.
 - A truncation needs no free block.
 - A write that does not cover whole blocks reads the edge blocks first.
-- A file is at most 16 TiB long less one block, and has at most 65,000 names, both as on ext4.
+- A file is at most 16 TiB long less one block, and has at most 65,000 names, both as on ext4. The kernel takes a `write` past that length into its cache, and `fsync` or `close` then says `EFBIG`.
 - The device is not told which blocks are free. There is no `fstrim`, and a sparse image file does not shrink.
 - A filesystem cannot be resized.
 - An image or a device mounts once.
@@ -135,6 +150,7 @@ Each is tried in `crates/firnfs/tests` (`power`, `damage`, `full`, `server`) or 
 | --- | --- |
 | Power, or the host's kernel | The filesystem comes back at the last commit, which holds everything synced |
 | The server is killed | The same. Until the next mount every call on the old one fails with `ENOTCONN`, and containers on it have to be started again |
+| A panic while a request is served | The request fails with `EIO` and the server starts anew under the mount. A panic in the core ends the server, as if it were killed |
 | A data block | Reads of it fail with `EIO`. The server names the file, the place in it and the place in the image. Writing the block again mends it |
 | The metadata log | A mount puts it back from its second copy, and damage found under a mount is written anew from memory. If both copies are damaged in one place the image is refused, and no tool reads around that |
 | A head block | Each head is stored twice in its block, and there are two |

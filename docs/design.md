@@ -84,6 +84,14 @@ Each successful operation is appended, encoded, to a pending buffer. A commit ap
 
 The flush runs outside the store. Operations go on meanwhile and collect in the next batch. Their data lands only in free blocks, so it cannot disturb the batch being flushed.
 
+### Writers faster than the device
+
+There is one history, so an `fsync` waits for everything written before it, in any volume. Data goes to free blocks as it arrives, through the host's page cache if the image is a file, and what has piled up there decides how long the next flush takes. Four programs streaming 1 MiB writes made a small `fsync` beside them wait 1.5 to 2.2 s at the median.
+
+So a write waits before it is applied when more has been written since the last flush than the device takes in a tenth of a second (`engine/pace.rs`). The rate is what the flushes show: bytes covered over time taken, and a flush that is still going counts with the time it has taken so far. A pile of up to 32 MB is let through if the device takes it in 0.2 s, because more flushes of less would keep a fast device no longer busy. The waits come out as the device's own rate: writes that wait get a turn each, one after the other, and one write waits at most 250 ms, since other requests come by the same queue.
+
+Holding writes costs the stream nothing that we could measure, 2 to 5% with the noise as large. The streams' `fsync` neighbour above waits 120 to 175 ms at the median instead.
+
 ### Recovery
 
 A crash can leave the new head with only part of its batch. Recovery takes the newest head whose digests match the device, and otherwise the other head, whose batch an earlier flush made durable. It then replays the log. It reads file data only for the newest batch, to check its digest.
@@ -177,7 +185,7 @@ Every request is a round trip to user space, so firnfs lets the kernel answer wh
 
 Over io_uring each core has a queue and four server threads pinned to it, so a request is answered on the core it came from. Each thread has a ring of its own and holds one request at a time. The kernel gives a request to a thread that is waiting for one, so a thread asleep in a flush holds up nobody: with one thread per queue, every request from a core waited for the `fsync` in progress there, whichever tenant it belonged to. Whether the caller then wakes on that core is the scheduler's choice. It sees the core busy with the thread that is writing the reply, and prefers an idle core, which costs an interrupt between cores per request.
 
-So a queue thread runs in the idle scheduling class. A core that runs only idle-class threads counts as idle, the caller is woken on it, and the caller preempts the thread at once. An idle-class thread gets almost nothing while any other task wants its core, so a watchdog reads each serving thread's scheduler statistics ten times a second. A thread that spent half of a period waiting for its core, or was runnable for a whole period and never ran, goes to the normal class at nice -10, where a caller from the root control group still tends to wake in place. It stays there 200 ms, then yields again; each failure in a row doubles the stay, up to 64 s, and a second of yielding without starving resets it. A request that carries 64 KiB or more, or asks to read as much, is served in the normal class and the thread yields again before it replies: over that much work the thread could be kept off its core for a long time, and the caller still wakes in place. Leaving the idle class needs `CAP_SYS_NICE`, so a server without it never enters it. [performance.md](performance.md#the-round-trip) has the measurements.
+So a queue thread runs in the idle scheduling class. A core that runs only idle-class threads counts as idle, the caller is woken on it, and the caller preempts the thread at once. An idle-class thread gets almost nothing while any other task wants its core, so a watchdog reads each serving thread's scheduler statistics every 25 ms. A thread that spent four fifths of a period waiting for its core, or was runnable for a whole period and never ran, goes to the normal class at nice -10, where a caller from the root control group still tends to wake in place. It stays there 200 ms, then yields again; each failure in a row doubles the stay, up to 64 s, and a second of yielding without starving resets it. A thread that has served nothing for a second goes to the normal class too, until its next request: nobody would see it starve. A request that carries 64 KiB or more, or asks to read as much, is served in the normal class and the thread yields again before it replies: over that much work the thread could be kept off its core for a long time, and the caller still wakes in place. Leaving the idle class needs `CAP_SYS_NICE`, so a server without it never enters it. [performance.md](performance.md#the-round-trip) has the measurements.
 
 ### Names and attributes
 
@@ -224,6 +232,25 @@ Two things differ from containerd's applier. A hard link entry leaves the file's
 `snapshotter/layers_test.go` unpacks four images both ways, as streams and by containerd's own unpacker through the mount, and compares every entry: type, mode, owner, modification time, link count, link target, device number, content digest and extended attributes. Alpine, UBI 9 init with its 11,165 entries, `python:3.13-slim` and `postgres:17` come out the same. CI runs it.
 
 The gain is in [performance.md](performance.md#containers).
+
+## Another server under a mount
+
+`firnfs upgrade` puts another program in the place of the server. The mount stays. Programs on it keep their descriptors, maps, locks and files without a name, and their calls wait meanwhile: 25 ms with few files, 0.33 s with 300,000, which is the time to recover them from the image.
+
+The server does this to itself with `exec`. The process stays, with its number and the descriptors it wants to keep, and nothing else of the old program does.
+
+1. Each thread that serves ends the request it has and takes no other. Requests wait in the kernel.
+2. Everything is committed, as at an unmount.
+3. What the image does not say goes into a memory file: the numbers the kernel knows files by, with its count of lookups for each, the key of the name hash, so that listings go on where they were, the next free inode and volume numbers, and invalidations not sent yet.
+4. The new program starts in the same process, recovers the image, takes over the rest, and serves.
+
+Before step 1 the server runs the program that is to follow and asks whether it knows the format of step 3. A program that does not, or is not there, changes nothing. If a volume is taking a tar stream the upgrade is refused, because the stream is known to one process only.
+
+Over io_uring step 1 takes more. A server thread offers the kernel a place for a request and waits. When a thread goes, a request that arrives in its place just then fails with `ECANCELED`. A small test server under load, killed again and again, did that to a caller at the 34th time; the code is `fuse_uring_send_in_task` in Linux 6.18.44. So no place may be free when the threads go. A child of the server makes one request for each place, from each CPU. They fill the places that are free and wait there like requests of anybody else. The kernel writes requests to the addresses it was given, so the places are in shared memory at a fixed address, where the next program maps them again. It answers what it finds in them first.
+
+A bug that panics while a request is served costs that request, which fails with `EIO`. The server then upgrades itself to the program at its path, at most once a minute, so that what it counts beside the store is counted anew. A panic inside the core ends the server instead, because a change may be half made there.
+
+A server that is killed takes the mount with it. Up to 50 ms of changes that programs were told of are only in its memory, and so are the requests it was serving.
 
 ## Set-id files
 
@@ -327,7 +354,7 @@ crates/firn-core    verified library
   disk/             device model (trusted), files and block devices (trusted), block checksums
   store/            layout, block allocator, commit, checkpoint, second copy, recovery
 crates/firn-fuse    unverified transport: the FUSE protocol over /dev/fuse and io_uring
-crates/firnfs       unverified shell: CLI, lock, kernel ids, request handlers
+crates/firnfs       unverified shell: CLI, lock, kernel ids, request handlers, upgrades
 snapshotter         unverified containerd snapshotter, in Go
 suites              other people's tests, and long runs, against the mount
 bench               measurements beside ext4

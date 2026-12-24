@@ -107,7 +107,7 @@ The model has no bit rot, so what firnfs does about it is tested and not proved.
 
 Code with no proof:
 
-- `crates/firn-fuse`, which speaks the FUSE protocol to the kernel.
+- `crates/firn-fuse`, which speaks the FUSE protocol to the kernel, and stops for an upgrade.
 - `crates/firnfs`, the shell: the FUSE request handlers, the lock, the thread that commits and the one that builds checkpoints, the numbers it gives new inodes and volumes, the count of free and promised blocks, the table of what the kernel's ids stand for, and the translation of nodes into attributes and directory listings.
 - `snapshotter/`, a thin Go program.
 - The checkpoint planner (`tree/plan.rs`). It does not need one: the store replays its output and compares the result with the real volumes, so a wrong plan fails the checkpoint and changes nothing.
@@ -128,6 +128,6 @@ The proofs end at the device model on one side and at the store's interface on t
 
 - The crash model (`crates/firn-core/tests/crash.rs`) runs the store on a simulated device that stops at a random call and tears what was not flushed, and compares what recovery returns with a plain map.
 - `crates/firnfs/tests/power.rs` does the same to the whole server through a device that is itself a FUSE file: it loses power at a random write, with unflushed sectors kept, lost or torn. With the flush made a no-op both tests fail at once.
-- `damage.rs` flips bytes under a mount and beside one, `full.rs` fills the device and the log, `server.rs` stops the server.
+- `damage.rs` flips bytes under a mount and beside one, `full.rs` fills the device and the log, `server.rs` stops the server, `upgrade.rs` puts another in its place under programs that must not notice.
 - `mount.rs` compares the mount with a plain directory under random operations, and checks what the shell assumes of the kernel.
 - `suites/` runs other people's tests and programs: see [limits.md](limits.md#test-suites).

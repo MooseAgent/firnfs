@@ -2,6 +2,7 @@
 
 use crate::engine::check::{Checked, Place};
 use crate::tally::Counts;
+use crate::Failure;
 use firn_core::model::Vol;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -9,6 +10,8 @@ use std::mem::size_of;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const fn request(direction: u32, number: u32, size: u32) -> u32 {
     direction << 30 | size << 16 | 0xfe << 8 | number
@@ -27,6 +30,9 @@ pub const CHECK: u32 = request(READ | WRITE, 6, CHECK_WORDS as u32 * 8);
 const CHECK_WORDS: usize = 1024;
 /// in: volume. out: nodes, bytes changed since fork
 pub const USAGE: u32 = request(READ | WRITE, 5, 16);
+/// in: 1 asks for one, 0 only how it went. out: see `Upgrades`
+pub const UPGRADE: u32 = request(READ | WRITE, 7, UPGRADE_WORDS as u32 * 8);
+const UPGRADE_WORDS: usize = 64;
 pub const STATS: u32 = request(READ, 4, size_of::<Counts>() as u32);
 
 fn send(mount: &Path, request: u32, arg: &mut [u64]) -> io::Result<()> {
@@ -85,17 +91,32 @@ pub fn check(mount: &Path, from: Place) -> io::Result<Checked> {
     let mut arg = [0; CHECK_WORDS];
     arg[..3].copy_from_slice(&[from.vol, from.ino, from.block]);
     send(mount, CHECK, &mut arg)?;
-    let [vol, ino, block, blocks, damaged, rest @ ..] = arg;
-    let said: Vec<u8> = (rest.iter())
-        .flat_map(|word| word.to_ne_bytes())
-        .take_while(|byte| *byte != 0)
-        .collect();
+    let [vol, ino, block, blocks, damaged, said @ ..] = arg;
     Ok(Checked {
         next: (vol != Vol::MAX).then_some(Place { vol, ino, block }),
         blocks,
         damaged,
-        said: String::from_utf8_lossy(&said).into_owned(),
+        said: text(&said),
     })
+}
+
+fn text(words: &[u64]) -> String {
+    let said: Vec<u8> = (words.iter())
+        .flat_map(|word| word.to_ne_bytes())
+        .take_while(|byte| *byte != 0)
+        .collect();
+    String::from_utf8_lossy(&said).into_owned()
+}
+
+/// as much as fits in so many. one word stays zero: the text ends
+fn words(text: &str, room: usize) -> impl Iterator<Item = u64> + '_ {
+    let said = &text.as_bytes()[..text.len().min(8 * (room - 1))];
+    let words = said.chunks(8).map(|part| {
+        let mut word = [0; 8];
+        word[..part.len()].copy_from_slice(part);
+        u64::from_ne_bytes(word)
+    });
+    words.chain([0])
 }
 
 /// as `check` reads it
@@ -113,15 +134,53 @@ pub fn answer(checked: &Checked) -> Vec<u64> {
         checked.blocks,
         checked.damaged,
     ];
-    // one word stays zero: the text ends
-    let room = 8 * (CHECK_WORDS - head.len() - 1);
-    let said = &checked.said.as_bytes()[..checked.said.len().min(room)];
-    let text = said.chunks(8).map(|part| {
-        let mut word = [0; 8];
-        word[..part.len()].copy_from_slice(part);
-        u64::from_ne_bytes(word)
-    });
-    head.into_iter().chain(text).chain([0]).collect()
+    let said = words(&checked.said, CHECK_WORDS - head.len());
+    head.into_iter().chain(said).collect()
+}
+
+/// what the server knows of its own upgrades
+pub struct Upgraded {
+    /// servers there were before this one
+    pub before: u64,
+    /// attempts since then that came to nothing, and why the last did
+    pub failed: u64,
+    pub why: String,
+}
+
+impl Upgraded {
+    pub fn words(&self) -> Vec<u64> {
+        let head = [self.before, self.failed];
+        let why = words(&self.why, UPGRADE_WORDS - head.len());
+        head.into_iter().chain(why).collect()
+    }
+}
+
+/// longest that programs on a mount may have to wait for the next one
+const UPGRADED: Duration = Duration::from_secs(60);
+
+/// returns when another server answers
+pub fn upgrade(mount: &Path) -> Result<(), Failure> {
+    let told = |ask| -> io::Result<Upgraded> {
+        let mut arg = [0; UPGRADE_WORDS];
+        arg[0] = ask;
+        send(mount, UPGRADE, &mut arg)?;
+        let [before, failed, why @ ..] = arg;
+        Ok(Upgraded {
+            before,
+            failed,
+            why: text(&why),
+        })
+    };
+    let (was, start) = (told(1)?, Instant::now());
+    loop {
+        let now = told(0)?;
+        match (now.before != was.before, now.failed != was.failed) {
+            (true, _) => return Ok(()),
+            (_, true) => return Err(format!("it goes on as it is: {}", now.why).into()),
+            _ if start.elapsed() > UPGRADED => return Err("nothing came of it".into()),
+            _ => thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 pub fn stats(mount: &Path) -> io::Result<Counts> {

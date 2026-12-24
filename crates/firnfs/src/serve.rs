@@ -1,16 +1,20 @@
 //! the mount command: its options, and how the server lives beside the host
 
 use crate::claim::Claim;
-use crate::engine::{Durability, Engine, Tuning};
+use crate::engine::{Durability, Engine, Given, Tuning};
 use crate::fuse::Mount;
+use crate::handover::{Handover, Start, VERSION};
 use crate::log::{say, to_syslog};
 use crate::{parse_size, volume, Failure, USAGE};
+use firn_core::digest;
 use firn_core::disk::FileDisk;
 use firn_core::model::{Vol, BLOCK};
+use firn_fuse::Connection;
+use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::zeroed;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
 use std::panic;
@@ -97,6 +101,19 @@ impl Options {
         Ok(false)
     }
 
+    /// for the next server, as `parse` takes them. the mount has its
+    /// flags already
+    fn again(&self) -> Vec<String> {
+        let mut options = vec![
+            format!("commit-ms={}", self.tuning.commit_every.as_millis()),
+            format!("hash-budget={}", self.tuning.hash_budget),
+        ];
+        options.extend((self.durability == Durability::Relaxed).then(|| "relaxed".into()));
+        options.extend(self.unshared.then(|| "unshared".into()));
+        options.extend(self.volume.map(|vol| format!("volume={vol}")));
+        vec!["-o".into(), options.join(",")]
+    }
+
     /// `--name value` and `-o name=value` say the same
     fn parse(args: &[&str]) -> Result<Options, Failure> {
         let mut options = Options::default();
@@ -162,6 +179,107 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
         true => Some(detach()?),
         false => None,
     };
+    let signals = prepare();
+    let named = |e: &dyn std::fmt::Display| format!("cannot mount {}: {e}", image.display());
+    let claim = released(|| Claim::on(image)).map_err(|e| named(&e))?;
+    let engine = open(image, &options, Given::default()).map_err(|e| named(&e))?;
+    if let Some(vol) = options.volume {
+        if engine.view().volume(vol).is_none() {
+            return Err(named(&format!("it has no volume {vol}")).into());
+        }
+    }
+    // SAFETY: cannot fail
+    let privileged = unsafe { libc::geteuid() } == 0;
+    // the kernel makes the device its own then: it tells of sync and
+    // syncfs, and umount waits for the last commit
+    let backed = privileged && claim.is_device();
+    let flags = mount_flags(image, privileged, backed, &options.flags);
+    // resolved first: a path below the mount is a request to us
+    let at = (mountpoint.canonicalize()).map_err(|e| format!("{}: {e}", mountpoint.display()))?;
+    let start = Start {
+        image: image.canonicalize().unwrap_or_else(|_| image.to_path_buf()),
+        at,
+        program: env::current_exe()?,
+        options: options.again(),
+        syslog: starter.is_some(),
+        backed,
+        upgrades: 0,
+    };
+    let _claim = (!backed).then_some(claim);
+    let dev = firn_fuse::mount(&start.at, &flags)?;
+    let mount = Mount::new(engine.clone(), options.volume);
+    signals.watch(engine.clone(), start.at.clone());
+    ready(starter);
+    host(engine, mount, dev.into(), start, &options)
+}
+
+/// in the place of a server that wrote `handover`, in its process. none:
+/// only whether this one could be
+pub fn resume(version: &str, handover: &[&str]) -> Result<(), Failure> {
+    if version.as_bytes() != VERSION.to_bytes() {
+        return Err("this version does not know what the running one would leave".into());
+    }
+    let [handover] = handover else {
+        return Ok(());
+    };
+    let signals = prepare();
+    let own = |fd| {
+        // SAFETY: left open for this process, which has no other use for
+        // the number
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            OwnedFd::from_raw_fd(fd)
+        }
+    };
+    let Handover {
+        start,
+        device,
+        requests,
+        hash_key,
+        child,
+        listed,
+        next_ino,
+        next_vol,
+        dropped,
+        handles,
+        stale,
+    } = Handover::read(own(handover.parse()?))?;
+    if start.syslog {
+        to_syslog();
+    }
+    digest::set_key(hash_key);
+    let given = Given {
+        next_ino,
+        next_vol,
+        dropped,
+        handles,
+    };
+    let go_on = || -> Result<(), Failure> {
+        let connection = Connection::inherit(own(device), requests.map(own))?;
+        let options: Vec<&str> = start.options.iter().map(String::as_str).collect();
+        let options = Options::parse(&options)?;
+        let claim = match start.backed {
+            true => None,
+            false => Some(released(|| Claim::on(&start.image))?),
+        };
+        let engine = open(&start.image, &options, given)?;
+        let mount = Mount::resumed(engine.clone(), listed, stale);
+        signals.watch(engine.clone(), start.at.clone());
+        thread::spawn(move || {
+            // SAFETY: plain call. it asked for something, and is answered
+            unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0) }
+        });
+        let _claim = claim;
+        host(engine, mount, connection, start, &options)
+    };
+    go_on().inspect_err(|e| {
+        // whoever started it reads nothing from it any more
+        say(&format!("the filesystem is gone, mount it again: {e}"));
+    })
+}
+
+/// before anything else in a server
+fn prepare() -> Signals {
     panic::set_hook(Box::new(|info| {
         // a dead thread would leave its callers waiting for good
         say(&format!("bug, stopping: {info}"));
@@ -169,36 +287,34 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
     }));
     let signals = Signals::block();
     // SAFETY: cannot fail
-    let privileged = unsafe { libc::geteuid() } == 0;
-    if privileged {
+    if unsafe { libc::geteuid() } == 0 {
         depended_on();
     }
-    let named = |e: &dyn std::fmt::Display| format!("cannot mount {}: {e}", image.display());
-    let claim = released(|| Claim::on(image)).map_err(|e| named(&e))?;
-    let engine = Engine::open(
+    signals
+}
+
+fn open(image: &Path, options: &Options, given: Given) -> Result<Arc<Engine>, Failure> {
+    Engine::open(
         || released(|| FileDisk::open(image)),
         options.durability,
         !options.unshared,
         options.tuning,
+        given,
     )
-    .map_err(|e| named(&e))?;
-    if let Some(vol) = options.volume {
-        if engine.view().volume(vol).is_none() {
-            return Err(named(&format!("it has no volume {vol}")).into());
-        }
-    }
-    // the kernel makes the device its own then: it tells of sync and
-    // syncfs, and umount waits for the last commit
-    let backed = privileged && claim.is_device();
-    let flags = mount_flags(image, privileged, backed, &options.flags);
-    // resolved first: a path below the mount is a request to us
-    let at = (mountpoint.canonicalize()).map_err(|e| format!("{}: {e}", mountpoint.display()))?;
-    let _claim = (!backed).then_some(claim);
-    let dev = firn_fuse::mount(&at, &flags)?;
-    signals.watch(engine.clone(), at);
-    ready(starter);
-    let mount = Mount::new(engine.clone(), options.volume);
-    let served = firn_fuse::serve(dev, Arc::new(mount), options.transport);
+}
+
+/// until it is unmounted, or upgraded
+fn host(
+    engine: Arc<Engine>,
+    mount: Mount,
+    connection: Connection,
+    start: Start,
+    options: &Options,
+) -> Result<(), Failure> {
+    let image = start.image.clone();
+    let mount = Arc::new(mount);
+    mount.upgrade_when_asked(start);
+    let served = firn_fuse::serve(connection, mount, options.transport);
     (engine.rest())
         .map_err(|e| format!("last commit of {}: {}", image.display(), engine.cause(&e)))?;
     Ok(served?)
@@ -214,6 +330,7 @@ pub fn engine(image: &Path) -> Result<(Arc<Engine>, Claim), Failure> {
         options.durability,
         true,
         options.tuning,
+        Given::default(),
     );
     Ok((engine.map_err(|e| failed(&e))?, claim))
 }

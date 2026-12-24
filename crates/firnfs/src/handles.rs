@@ -1,5 +1,6 @@
 //! kernel node ids. forks share a file's inode (`model/lineage.rs`)
 
+use crate::handover::{Reader, Writer};
 use firn_core::model::{Ino, Vol};
 use firn_fuse::abi::ROOT_ID;
 use firn_fuse::Errno;
@@ -18,6 +19,27 @@ pub enum Key {
     Intake {
         vol: Vol,
     },
+}
+
+impl Key {
+    fn write(&self, to: &mut Writer) {
+        let (kind, vol, ino) = match *self {
+            Key::Top => (0, 0, 0),
+            Key::Node { vol, ino } => (1, vol, ino),
+            Key::Intake { vol } => (2, vol, 0),
+        };
+        to.words([kind, vol, ino]);
+    }
+
+    fn read(from: &mut Reader) -> Option<Key> {
+        let (kind, vol, ino) = (from.word()?, from.word()?, from.word()?);
+        match kind {
+            0 => Some(Key::Top),
+            1 => Some(Key::Node { vol, ino }),
+            2 => Some(Key::Intake { vol }),
+            _ => None,
+        }
+    }
 }
 
 /// change reached a file through a non-owning name
@@ -132,6 +154,50 @@ impl Handles {
             breaks: HashMap::new(),
             refused: HashMap::new(),
         }
+    }
+}
+
+/// for the server that follows
+impl Handles {
+    pub fn write(&self, to: &mut Writer) {
+        to.each(self.slots.iter(), |to, slot| {
+            slot.key.write(to);
+            to.words([slot.count, slot.turn as u64]);
+        });
+        to.each(self.breaks.iter(), |to, (thread, broken)| {
+            to.word(*thread as u64);
+            broken.key.write(to);
+            to.word(broken.refused as u64);
+        });
+        to.each(self.refused.iter(), |to, (id, refused)| {
+            let Refused { why, room } = *refused;
+            to.words([*id, why as u64, room.0, room.1]);
+        });
+    }
+
+    pub fn read(from: &mut Reader) -> Option<Handles> {
+        let slots = from.each(|from| {
+            Some(Slot {
+                key: Key::read(from)?,
+                count: from.word()?,
+                turn: from.word()? as u32,
+            })
+        })?;
+        let breaks = from.each(|from| {
+            let thread = from.word()? as u32;
+            let (key, refused) = (Key::read(from)?, from.word()? != 0);
+            Some((thread, Break { key, refused }))
+        })?;
+        let refused = from.each(|from| {
+            let (id, why) = (from.word()?, from.word()? as Errno);
+            let room = (from.word()?, from.word()?);
+            Some((id, Refused { why, room }))
+        })?;
+        Some(Handles {
+            breaks: breaks.into_iter().collect(),
+            refused: refused.into_iter().collect(),
+            ..Handles::of(slots)
+        })
     }
 }
 
@@ -263,7 +329,8 @@ mod tests {
         Key::Node { vol: 7, ino }
     }
 
-    /// beside a map that says what the kernel holds
+    /// beside a map that says what the kernel holds, through a handover
+    /// now and then
     #[test]
     fn the_kernels_ids_name_what_they_named() {
         let mut seed = 9u64;
@@ -274,7 +341,7 @@ mod tests {
         let mut handles = Handles::default();
         let mut held: BTreeMap<u64, (Key, u64)> = BTreeMap::new();
         let mut gone = BTreeSet::new();
-        for _ in 0..200_000 {
+        for step in 0..200_000 {
             let key = node(below(500));
             match below(3) {
                 0 => {
@@ -296,6 +363,11 @@ mod tests {
                     assert_eq!(there.0, key);
                     there.1 += 1;
                 }
+            }
+            if step % 20_000 == 0 {
+                let mut to = Writer::default();
+                handles.write(&mut to);
+                handles = Handles::read(&mut Reader::of(&to)).unwrap();
             }
         }
         for (id, (key, _)) in &held {

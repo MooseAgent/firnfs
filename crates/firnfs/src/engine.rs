@@ -79,6 +79,15 @@ pub struct State {
     epoch: Arc<Epoch>,
 }
 
+/// what a server before this one gave out, and the kernel still knows
+#[derive(Default)]
+pub struct Given {
+    pub next_ino: Ino,
+    pub next_vol: Vol,
+    pub dropped: Vec<Vol>,
+    pub handles: Handles,
+}
+
 /// device-dependent, measured by `firnfs probe`
 #[derive(Clone, Copy)]
 pub struct Tuning {
@@ -173,6 +182,7 @@ impl Engine {
         durability: Durability,
         shared: bool,
         tuning: Tuning,
+        given: Given,
     ) -> Result<Arc<Engine>, Failure> {
         let (mut store, reader) = recovered(open)?;
         let epoch = Arc::new(Epoch::default());
@@ -182,18 +192,20 @@ impl Engine {
             .filter_map(|(_, volume)| volume.fs.nodes().last())
             .max()
             .unwrap_or(ROOT)
+            .max(given.next_ino.saturating_sub(1))
             + 1;
         let next_vol = store
             .vols()
             .iter()
             .map(|(vol, _)| vol + 1)
             .max()
-            .unwrap_or(1);
+            .unwrap_or(1)
+            .max(given.next_vol);
         let mut state = State {
             store,
             next_ino,
             next_vol,
-            dropped: BTreeSet::new(),
+            dropped: given.dropped.into_iter().collect(),
             stuck: 0,
             released: 0,
             promised: 0,
@@ -206,7 +218,7 @@ impl Engine {
             .map(|(vol, volume)| (vol, !volume.sealed))
             .collect();
         for (vol, _) in vols.iter().filter(|(_, open)| *open) {
-            state.reap_orphans(*vol)?;
+            state.reap_orphans(*vol, &given.handles)?;
         }
         // log replays as found: checkpoint only when due
         if state.due() {
@@ -224,7 +236,7 @@ impl Engine {
         let (due, wake) = sync_channel(1);
         let engine = Arc::new(Engine {
             state: RwLock::new(state),
-            handles: Mutex::default(),
+            handles: Mutex::new(given.handles),
             committing: Mutex::default(),
             durability,
             shared,
@@ -606,7 +618,7 @@ impl State {
 
     /// orphans go first: sealed volume could never drop them
     pub fn seal(&mut self, vol: Vol) -> Result<(), StoreError> {
-        self.reap_orphans(vol)?;
+        self.reap_orphans(vol, &Handles::default())?;
         // nobody writes there again
         let kept = match self.promised {
             0 => 0,
@@ -698,15 +710,23 @@ impl State {
         }
     }
 
-    /// sealed parent has no orphans: all are among changed nodes
-    fn reap_orphans(&mut self, vol: Vol) -> Result<(), StoreError> {
-        let orphans: Vec<Ino> = (self.changes(vol))
+    /// but for those `held`. sealed parent has no orphans: all are among
+    /// changed nodes
+    fn reap_orphans(&mut self, vol: Vol, held: &Handles) -> Result<(), StoreError> {
+        let (open, orphans): (Vec<Ino>, Vec<Ino>) = (self.changes(vol))
             .filter(|(ino, _, node)| *ino != ROOT && node.is_some_and(|node| node.links.is_empty()))
             .map(|(ino, _, _)| ino)
-            .collect();
+            .partition(|ino| held.holds(Key::Node { vol, ino: *ino }));
+        self.lingering += open.len() as u64;
         orphans
             .into_iter()
             .try_for_each(|ino| self.edit(vol, Edit::Reap { ino }))
+    }
+
+    /// see `Given`
+    pub fn given(&self) -> (Ino, Vol, Vec<Vol>) {
+        let dropped = self.dropped.iter().copied().collect();
+        (self.next_ino, self.next_vol, dropped)
     }
 }
 

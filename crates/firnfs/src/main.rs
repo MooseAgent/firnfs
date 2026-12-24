@@ -4,10 +4,12 @@ mod control;
 mod engine;
 mod fuse;
 mod handles;
+mod handover;
 mod intake;
 mod log;
 mod probe;
 mod serve;
+mod stale;
 mod tally;
 mod tar;
 
@@ -30,6 +32,7 @@ usage: firnfs mkfs <image> <size>[K|M|G] [--sparse]
        firnfs usage <mountpoint> <volume>
        firnfs check <image or mountpoint>
        firnfs stats <mountpoint>
+       firnfs upgrade <mountpoint>
        firnfs probe <image>
 
 mkfs   creates <image> holding volume 1, empty, and writes every byte
@@ -56,6 +59,10 @@ check  reads every block of every file and compares it with its
        mountpoint, while it is in use
 stats  prints how many requests of each kind the mount has served and
        how long the server took over them
+upgrade
+       puts the firnfs that is now where the running one was started from
+       in its place, under the same mount; programs on it keep their
+       files and wait for a moment
 probe  measures the device that holds <image> and prints values for
        the tuning options; it writes a scratch file beside the image
        and removes it
@@ -99,6 +106,10 @@ fn main() -> ExitCode {
         ["mount", image, mountpoint, options @ ..] => {
             serve::mount(Path::new(image), Path::new(mountpoint), options)
         }
+        ["upgrade", mountpoint] => control::upgrade(Path::new(mountpoint)),
+        // by a server, for itself
+        ["resume", version, handover @ ..] => serve::resume(version, handover),
+        ["knock", mountpoint] => fuse::knock(Path::new(mountpoint)),
         ["probe", image] => probe::run(Path::new(image)).map_err(Failure::from),
         ["fork", mountpoint, vol] => fork(Path::new(mountpoint), vol, None),
         ["fork", mountpoint, vol, wanted] => fork(Path::new(mountpoint), vol, Some(wanted)),

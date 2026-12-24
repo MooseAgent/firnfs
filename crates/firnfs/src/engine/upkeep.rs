@@ -17,7 +17,7 @@ const STEPS_AT_REST: u32 = 32;
 
 impl Engine {
     /// one flush in flight
-    pub(super) fn turn(&self) -> MutexGuard<'_, ()> {
+    pub fn turn(&self) -> MutexGuard<'_, ()> {
         self.committing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -66,10 +66,15 @@ impl Engine {
         Ok(more)
     }
 
+    /// true: nothing long begins any more
+    pub fn leave(&self, leaving: bool) {
+        self.leaving.store(leaving, Ordering::Relaxed);
+    }
+
     /// everything committed, the log twice on the image and known to be:
     /// what goes wrong with the image after this is told as damage
     pub fn rest(&self) -> Result<(), StoreError> {
-        self.leaving.store(true, Ordering::Relaxed);
+        self.leave(true);
         self.commit()?;
         while self.twin()? {}
         self.settle_log()

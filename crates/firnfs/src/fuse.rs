@@ -1,3 +1,5 @@
+mod upgrade;
+
 use crate::attr::{
     attr, errno, file_type, intake_attr, nanos, now, top_attr, PERM_MASK, SPECIAL, TOP_INO,
 };
@@ -6,6 +8,7 @@ use crate::engine::check::Place;
 use crate::engine::{link, Engine, State};
 use crate::handles::{Handles, Key};
 use crate::intake::Intake;
+use crate::stale::{Invalidations, Stale};
 use crate::tally::{Tally, CHECKPOINTS};
 use firn_core::model::{Edit, Error, Ino, Meta, Vol, BLOCK, NAME_MAX, ROOT, XATTR_MAX};
 use firn_core::store::StoreError;
@@ -18,12 +21,13 @@ use firn_fuse::abi::{
     FOPEN_KEEP_CACHE, GETATTR_FH, WRITE_CACHE, WRITE_KILL_SUIDGID,
 };
 use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
+pub use upgrade::knock;
+use upgrade::Upgrades;
 
 /// sole writer inside a volume: any TTL is safe
 const TTL: u64 = 3600;
@@ -31,16 +35,9 @@ const TTL: u64 = 3600;
 /// `fh` of a descriptor that can write
 const WRITER: u64 = 1;
 
-/// what the kernel caches and must ask for again
-enum Stale {
-    Name { dir: u64, name: Vec<u8> },
-    Attr { id: u64 },
-}
-
 pub struct Mount {
     engine: Arc<Engine>,
-    /// own thread: kernel may block the sender on a request
-    stale: OnceLock<Mutex<Sender<Stale>>>,
+    stale: Arc<Invalidations>,
     kernel: OnceLock<Kernel>,
     /// last fork or drop: the top directory's mtime
     listed: AtomicU64,
@@ -49,6 +46,7 @@ pub struct Mount {
     intakes: Mutex<HashMap<Vol, Arc<Mutex<Intake>>>>,
     /// `intakes.len()`, read without the lock
     taking: AtomicUsize,
+    upgrades: Upgrades,
 }
 
 /// kernel's limit on a symlink's target
@@ -133,14 +131,27 @@ impl Mount {
             let root = Key::Node { vol, ino: ROOT };
             *engine.handles() = Handles::below(root);
         }
+        Mount::over(engine)
+    }
+
+    /// what a server before this one left. the engine has the handles
+    pub fn resumed(engine: Arc<Engine>, listed: u64, stale: VecDeque<Stale>) -> Mount {
+        let mount = Mount::over(engine);
+        mount.listed.store(listed, Ordering::Relaxed);
+        stale.into_iter().for_each(|stale| mount.stale.add(stale));
+        mount
+    }
+
+    fn over(engine: Arc<Engine>) -> Mount {
         Mount {
             engine,
-            stale: OnceLock::new(),
+            stale: Arc::default(),
             kernel: OnceLock::new(),
             listed: AtomicU64::new(now()),
             tally: Tally::default(),
             intakes: Mutex::default(),
             taking: AtomicUsize::new(0),
+            upgrades: Upgrades::default(),
         }
     }
 
@@ -369,13 +380,7 @@ impl Mount {
 
     /// a moment later, from the thread that may wait
     fn forget(&self, what: Stale) {
-        if let Some(stale) = self.stale.get() {
-            let stale = stale
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // unmounted: nobody listens
-            let _ = stale.send(what);
-        }
+        self.stale.add(what);
     }
 
     fn forget_name(&self, dir: u64, name: &[u8]) {
@@ -833,7 +838,7 @@ impl Mount {
         out: &mut Out<'_>,
     ) -> Result<(), Errno> {
         let top = self.key(header.nodeid)? == Key::Top;
-        let any = matches!(cmd, control::STATS | control::CHECK);
+        let any = matches!(cmd, control::STATS | control::CHECK | control::UPGRADE);
         if !top && !(header.nodeid == ROOT_ID && any) {
             return Err(libc::ENOTTY);
         }
@@ -880,6 +885,14 @@ impl Mount {
                 };
                 control::answer(&self.engine.check(from))
             }
+            control::UPGRADE => {
+                // as it was before: this one may have failed by the next line
+                let told = self.upgrades.told();
+                if word(data, 0)? != 0 {
+                    self.upgrades.ask();
+                }
+                told.words()
+            }
             control::STATS => {
                 let mut counts = self.tally.counts();
                 counts[CHECKPOINTS] = self.engine.view().paused();
@@ -910,18 +923,8 @@ impl Serve for Mount {
     fn attach(&self, kernel: Kernel) {
         let _ = self.kernel.set(kernel.clone());
         self.engine.attach(kernel.clone());
-        let (stale, all) = channel::<Stale>();
-        if self.stale.set(Mutex::new(stale)).is_ok() {
-            thread::spawn(move || {
-                for stale in all {
-                    // failure: nothing cached, or the TTL ends it
-                    let _ = match stale {
-                        Stale::Name { dir, name } => kernel.forget_name(dir, &name),
-                        Stale::Attr { id } => kernel.forget_attr(id),
-                    };
-                }
-            });
-        }
+        let stale = self.stale.clone();
+        thread::spawn(move || stale.send(&kernel));
     }
 
     fn served(&self, opcode: u32, took: Duration) {

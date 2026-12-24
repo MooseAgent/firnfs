@@ -39,6 +39,8 @@ pub struct Bench {
     pub said: Option<PathBuf>,
     /// the server runs in this one
     pub group: Option<Group>,
+    /// the server's
+    pub program: PathBuf,
 }
 
 /// a control group with a limit on memory
@@ -105,6 +107,7 @@ impl Bench {
             options: &[],
             said: None,
             group: None,
+            program: env!("CARGO_BIN_EXE_firnfs").into(),
         })
     }
 
@@ -127,10 +130,19 @@ impl Bench {
     }
 
     pub fn control(&self, verb: &str, vol: u64) -> Result<String, String> {
+        self.ask(&[verb], &[&vol.to_string()])
+    }
+
+    /// another server under the same mount
+    pub fn upgrade(&self) -> Result<String, String> {
+        self.ask(&["upgrade"], &[])
+    }
+
+    fn ask(&self, verb: &[&str], args: &[&str]) -> Result<String, String> {
         let done = Command::new(env!("CARGO_BIN_EXE_firnfs"))
-            .arg(verb)
+            .args(verb)
             .arg(self.top())
-            .arg(vol.to_string())
+            .args(args)
             .output()
             .unwrap();
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
@@ -154,10 +166,9 @@ impl Bench {
             .append(true)
             .open(self.said.as_deref().unwrap_or(&self.root.join("said")))
             .unwrap();
-        let program = env!("CARGO_BIN_EXE_firnfs");
         let mut server = match &self.group {
-            Some(group) => group.command(program),
-            None => Command::new(program),
+            Some(group) => group.command(&self.program.to_string_lossy()),
+            None => Command::new(&self.program),
         };
         server
             .arg("mount")

@@ -1,0 +1,18 @@
+name: containerd
+description: Puts the containerd that snapshotter/go.mod names, with ctr, first on PATH. Docker keeps its own.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        version=$(sed -n 's|^\tgithub.com/containerd/containerd/v2 ||p' snapshotter/go.mod)
+        archive="containerd-${version#v}-linux-$(dpkg --print-architecture).tar.gz"
+        cd "$RUNNER_TEMP"
+        curl -sSfLO "https://github.com/containerd/containerd/releases/download/${version}/${archive}"
+        curl -sSfLO "https://github.com/containerd/containerd/releases/download/${version}/${archive}.sha256sum"
+        sha256sum -c "${archive}.sha256sum"
+        sudo mkdir -p /opt/containerd
+        sudo tar -xzf "$archive" -C /opt/containerd
+        echo /opt/containerd/bin >> "$GITHUB_PATH"
+        /opt/containerd/bin/containerd --version
+        runc --version

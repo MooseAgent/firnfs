@@ -228,3 +228,36 @@ fn an_upgrade_that_cannot_be_changes_nothing() {
     drop((open, stream));
     bench.unmount();
 }
+
+/// a bug in the server costs one request, and the server starts anew
+#[test]
+#[cfg(debug_assertions)]
+fn a_panic_fails_one_request() {
+    let Some(mut bench) = Bench::new("panic") else {
+        return;
+    };
+    bench.mount();
+    let mut open = File::create(bench.mnt().join("open")).unwrap();
+    let failed = fs::metadata(bench.mnt().join("a name that panics")).unwrap_err();
+    assert_eq!(failed.raw_os_error(), Some(libc::EIO));
+    // the process is the same, its program another
+    let server = bench.server.as_ref().unwrap().id();
+    let resumed = || fs::read_to_string(format!("/proc/{server}/cmdline")).unwrap();
+    for _ in 0..500 {
+        if resumed().contains("resume") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(resumed().contains("resume"));
+    open.write_all(b"written").unwrap();
+    open.sync_all().unwrap();
+    assert_eq!(
+        fs::read(bench.mnt().join("open")).unwrap(),
+        b"written".as_slice()
+    );
+    drop(open);
+    let said = fs::read_to_string(bench.root.join("said")).unwrap();
+    assert!(said.contains("bug, one request fails"), "{said}");
+    bench.unmount();
+}

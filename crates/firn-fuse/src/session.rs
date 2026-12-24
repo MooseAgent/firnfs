@@ -5,9 +5,11 @@ use crate::gate::Gate;
 use crate::lanes::Lanes;
 use crate::request::{decode, fixed_len, read, Errno, Op, Out};
 use crate::uring::{self, Line, LongWork, Posts};
+use std::cell::Cell;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -30,6 +32,9 @@ pub trait Serve: Send + Sync + 'static {
 
     /// every request, unknown opcodes too
     fn served(&self, _opcode: u32, _took: Duration) {}
+
+    /// a request ended in a panic, and fails with EIO
+    fn panicked(&self) {}
 
     /// for whoever runs the server
     fn say(&self, text: &str) {
@@ -196,6 +201,15 @@ impl Kernel {
     }
 }
 
+thread_local! {
+    static SERVES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// a panic on this thread is one request's, see `Serve::panicked`
+pub fn serves() -> bool {
+    SERVES.get()
+}
+
 /// None: no reply wanted. else error field, body length
 pub(crate) fn answer<S: Serve>(
     server: &S,
@@ -208,18 +222,25 @@ pub(crate) fn answer<S: Serve>(
         return Some((-libc::EIO, 0));
     };
     let start = Instant::now();
+    SERVES.set(true);
     let answered = match op {
         Op::Other => (header.opcode != INTERRUPT).then_some((-libc::ENOSYS, 0)),
         op => {
             let wants_reply = op.wants_reply();
             let mut out = Out::new(reply);
-            let done = server.serve(header, op, &mut out);
+            // what it may leave half done is the server's to judge
+            let serve = AssertUnwindSafe(|| server.serve(header, op, &mut out));
+            let done = catch_unwind(serve).unwrap_or_else(|_| {
+                server.panicked();
+                Err(libc::EIO)
+            });
             wants_reply.then(|| match done {
                 Ok(()) => (0, out.len()),
                 Err(errno) => (-errno, 0),
             })
         }
     };
+    SERVES.set(false);
     server.served(header.opcode, start.elapsed());
     answered
 }

@@ -339,6 +339,8 @@ impl Mount {
             Key::Intake { .. } => return Err(libc::ENOTDIR),
         };
         let name = checked(name)?;
+        // for the tests: a bug
+        debug_assert!(name != b"a name that panics");
         let state = self.engine.view();
         let found = match state.store().lookup(vol, dir, name) {
             Ok(found) => found,
@@ -929,6 +931,10 @@ impl Serve for Mount {
 
     fn served(&self, opcode: u32, took: Duration) {
         self.tally.add(opcode, took);
+    }
+
+    fn panicked(&self) {
+        self.upgrades.ask_after_a_bug();
     }
 
     fn say(&self, text: &str) {

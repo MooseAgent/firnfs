@@ -281,6 +281,12 @@ pub fn resume(version: &str, handover: &[&str]) -> Result<(), Failure> {
 /// before anything else in a server
 fn prepare() -> Signals {
     panic::set_hook(Box::new(|info| {
+        // one inside the core may leave a change half made there
+        let outside = (info.location()).is_some_and(|at| at.file().starts_with("crates/firnfs/"));
+        if firn_fuse::serves() && outside {
+            say(&format!("bug, one request fails: {info}"));
+            return;
+        }
         // a dead thread would leave its callers waiting for good
         say(&format!("bug, stopping: {info}"));
         process::abort();

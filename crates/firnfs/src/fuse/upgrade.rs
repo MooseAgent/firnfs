@@ -22,12 +22,14 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// what whoever asks for an upgrade is told
 #[derive(Default)]
 pub(super) struct Upgrades {
     ask: OnceLock<SyncSender<()>>,
+    /// last one that nobody asked for
+    unasked: Mutex<Option<Instant>>,
     before: OnceLock<u64>,
     /// how often it came to nothing, and why the last time
     failed: Mutex<(u64, String)>,
@@ -43,6 +45,16 @@ impl Upgrades {
             before: self.before.get().copied().unwrap_or(0),
             failed: failed.0,
             why: failed.1.clone(),
+        }
+    }
+
+    /// what the server counts beside the store may be wrong now. the
+    /// next one counts anew, and one a minute is enough
+    pub fn ask_after_a_bug(&self) {
+        let mut last = (self.unasked.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.is_none_or(|last| last.elapsed() > Duration::from_secs(60)) {
+            *last = Some(Instant::now());
+            self.ask();
         }
     }
 

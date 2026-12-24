@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 
 	diffapi "github.com/containerd/containerd/api/services/diff/v1"
 	snapshotsapi "github.com/containerd/containerd/api/services/snapshots/v1"
@@ -25,6 +26,10 @@ type service struct {
 func listen(address, root, mountpoint, containerd string) (*service, error) {
 	sn, err := newSnapshotter(root, mountpoint)
 	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(address), 0755); err != nil {
+		sn.Close()
 		return nil, err
 	}
 	if err := os.RemoveAll(address); err != nil {
@@ -54,7 +59,7 @@ func (s *service) Close() error {
 }
 
 func main() {
-	address := flag.String("address", "/run/firnfs-snapshotter.sock", "socket containerd reaches this snapshotter on")
+	address := flag.String("address", "/run/firnfs/snapshotter.sock", "socket containerd reaches this snapshotter on")
 	root := flag.String("root", "/var/lib/firnfs-snapshotter", "directory for the names of snapshots")
 	mountpoint := flag.String("mount", "", "where the firnfs that holds the snapshots is mounted")
 	containerd := flag.String("containerd", "/run/containerd/containerd.sock", "containerd's socket, to read the layers it asks this plugin to apply")

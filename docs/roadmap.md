@@ -54,7 +54,6 @@ POSIX is the boundary ([limits.md](limits.md)). What it requires and firnfs does
 5. A stream into a volume that is in use. Today the kernel must hold nothing of the volume. With a message to the kernel for every changed name a live sandbox could take an archive the same way.
 6. Wider workloads on the snapshotter: image builds, many replicas of one image with memory measured, Kubernetes, rootless containers.
 7. A Docker container's root on firnfs. Docker containers get volumes today ([usage.md](usage.md#docker)). Docker 29 keeps images in a containerd snapshotter, so the one here may serve it as it serves containerd. This is not tried.
-8. The snapshotter in the container image, started beside the server.
 
 ## Performance
 
@@ -107,6 +106,6 @@ The kernel has io_uring for FUSE off by default, and over `/dev/fuse` an empty c
 
 ## Housekeeping
 
-No release is published. A tag `v<version>` on a commit that passes CI pushes the container image for x86-64 and arm64 to `ghcr.io` (`.github/workflows/ci.yml`). The job has not run, and its commands were tried against a registry on one machine only.
+No release is published. The `publish` and `release` jobs ([release.md](release.md)) run only in `firnfs/firnfs` and have not run. Their steps were tried once on a fork short of two calls: the image went to a registry inside the job, not to `ghcr.io`, and the release was made as a draft with its five files and deleted, not published. Starting a build from a release's image has not run either: until there is a release, the build starts from an image made on its runner.
 
 The volume, overlayfs and `/usr` tables in [performance.md](performance.md) come from scripts run by hand. `bench/cases.sh` and the container test reproduce the others.

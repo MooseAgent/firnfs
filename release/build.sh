@@ -43,8 +43,11 @@ else
     where=overlayfs src=$work/src
 fi
 
+ctr() { command ctr -a "$socket" -n firnfs "$@"; }
+builds=()
+
 cleanup() {
-    local status=$?
+    local status=$? said
     set +e
     trap - ERR
     if [ "$status" != 0 ]; then
@@ -54,11 +57,14 @@ cleanup() {
         [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error::${said//$'\n'/%0A}"
         docker logs "$name" 2>&1 | grep -v '^Error response'
         docker logs "$name-snapshotter" 2>&1 | grep -v '^Error response'
-        # a build still going: its ctr removes the container when the task ends
-        for task in $(ctr tasks ls -q 2>/dev/null); do ctr tasks kill -s KILL "$task"; done
-        wait "${beside:-}"
     fi
-    [ -z "${daemon:-}" ] || { kill -INT "$daemon"; wait "$daemon"; }
+    if [ -n "${daemon:-}" ]; then
+        # a build still going: its ctr removes the container when the task ends
+        for task in $(ctr tasks ls -q); do ctr tasks kill -s KILL "$task"; done
+        [ ${#builds[@]} = 0 ] || wait "${builds[@]}"
+        kill -INT "$daemon"
+        wait "$daemon"
+    fi
     docker rm -f "$name-snapshotter" "$name" >/dev/null 2>&1
     grep -o " $work[^ ]*" /proc/mounts | sort -r | xargs -r umount -l
     rm -rf --one-file-system "$work"
@@ -124,7 +130,6 @@ ${plugins:-}
 EOF
 containerd -c "$work/containerd.toml" >"$work/containerd.log" 2>&1 &
 daemon=$!
-ctr() { command ctr -a "$socket" -n firnfs "$@"; }
 until ctr version >/dev/null 2>&1; do
     kill -0 "$daemon" || { tail "$work/containerd.log"; exit 1; }
     sleep 0.1
@@ -156,9 +161,12 @@ snapshotter() {
 start=$SECONDS step=0
 git -C "$repo" archive HEAD | tar -x -C "$src"
 firnfs >"$work/firnfs.log" 2>&1 &
-beside=$!
-snapshotter >"$work/snapshotter.log" 2>&1
-wait "$beside"
+builds+=($!)
+snapshotter >"$work/snapshotter.log" 2>&1 &
+builds+=($!)
+# one for each: a build that fails does not wait for the other
+wait -n
+wait -n
 install -t "$out" "$src/target/release/firnfs" "$src/target/release/firnfs-snapshotter"
 took=$((SECONDS - start))
 

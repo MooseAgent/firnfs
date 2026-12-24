@@ -372,6 +372,7 @@ crates/firn-core    verified library
 crates/firn-fuse    unverified transport: the FUSE protocol over /dev/fuse and io_uring
 crates/firnfs       unverified shell: CLI, lock, kernel ids, request handlers, upgrades
 snapshotter         unverified containerd snapshotter, in Go
+release             the build of the two programs in containers, and their image
 suites              other people's tests, and long runs, against the mount
 bench               measurements beside ext4
 ```

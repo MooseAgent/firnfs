@@ -94,9 +94,19 @@ So there is a window on the bytes that are written and not flushed, as a network
 
 The window is never narrower than 8 MiB. Half of that still shows how fast the device is, so writers are back at the device's rate as soon as a device or a server that stood still goes on. Holding writers to an estimated rate does not have this property: a low estimate makes small flushes, and a small flush cannot show that the device is faster.
 
-One write waits at most 250 ms, since other requests come by the same queue. A write of up to 64 KiB may go over the window by an eighth of it: it adds little, and would otherwise wait as long as a large one.
+A write of up to 64 KiB may go over the window by an eighth of it: it adds little, and would otherwise wait as long as a large one. A larger one goes behind those that wait already.
 
-On a modelled device of 400 MB/s, four streams get 397 MB/s, and a small `fsync` beside them waits 90 ms at the median and 140 at the 99th percentile.
+On a modelled device of 400 MB/s, four streams get 397 to 399 MB/s, and a small `fsync` beside them waits 84 ms at the median and 99 at the 99th percentile. Over io_uring it is 102 and 139.
+
+### Requests that wait
+
+A write can wait for the window. A change refused for space can wait for the blocks of a file that was just removed, because the kernel holds on to the file for a moment. Neither keeps a thread that reads `/dev/fuse`. There are eight of them, and if all eight waited, nobody would read the message that ends the wait.
+
+Instead the server says "not now" and has changed nothing. The transport keeps the request and brings it again every 2 ms, from one thread and in the order the requests came (`firn-fuse/src/later.rs`). Beside 32 streams on the device above, a read, a lookup and a create take 0.1 to 0.3 ms at the median.
+
+Over io_uring a request is bound to its place in the queue until it is answered, so its thread waits with it. A core has four of them: see [Concurrency](limits.md#concurrency).
+
+A change waits for space while blocks come back or writes land, and for 5 s at most. There is a circle to avoid. The kernel sends 16 cached writes at a time and says that a file is closed only after the writes it queued before, so 16 writes that wait for the space of a closed and removed file wait for themselves. Two rules prevent it. While removed files hold blocks and there is less room than the device fills in a second, no write waits for the window. And if nothing has moved for 100 ms, cached writes may take what was promised to removed files.
 
 ### Recovery
 

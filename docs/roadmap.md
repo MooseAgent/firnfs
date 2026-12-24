@@ -81,6 +81,8 @@ Most of the distance to ext4 on small files is requests the protocol sends and f
 7. Extent maps: the server tells the kernel where a file's blocks are and the kernel reads and writes them itself. Reads and writes of file data then never reach the server, and forks share cached pages block by block. Work on this exists for block devices; its state is not checked here.
 8. Keep a file's block count across a close that wrote nothing. Under the writeback cache every `close` drops it (`fuse_flush`), so the next `stat` of that file is a request. A cached Python start sends 160 requests for attributes, one per file it opens, and this is our reading of why.
 9. Let a server say it has no ioctls for files. Python asks every file it opens whether it is a terminal, which is a round trip here and a constant on a kernel filesystem.
+10. Send the message that a file is closed outside the limit on background requests. It waits behind cached writes today, and a removed file keeps its blocks until it is answered.
+11. Let a server put a request aside over io_uring and take the next one in its place. A write that waits for the device keeps one of a core's four places today: see [limits.md](limits.md#concurrency).
 
 ### Fewer and cheaper requests
 

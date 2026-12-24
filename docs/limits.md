@@ -31,6 +31,7 @@ Each of these is something the standard says shall hold and here does not.
 - Reading a file does not mark its access time for update. The time is stored, and `utimensat` sets it. Linux mounted with `noatime` makes the same choice.
 - A file's identity is not unique across volumes. POSIX says distinct files shall have distinct pairs of `st_dev` and `st_ino`. Inode numbers are per volume and every volume shows one device number, so a file and the changed copy of it in a fork share a pair. A tool that walks several volumes at once and matches files by that pair, as `tar` and `rsync -H` do for hard links, takes the two for one file. Inside one volume the pair is unique.
 - In a fork, `posix_fallocate` holds space for holes and not for data the file inherited. The first write over an inherited block needs a new one and can find the device full.
+- A file that was removed while a program has it open can lose what `posix_fallocate` promised it. That takes a device with no other room, and cached writes of other files that wait for some.
 - A listing can miss a name. Two names in one directory with the same hash are listed in one reply, and a program whose buffer ends between them misses the second, though the name was there throughout. The two names have to share 63 bits of a keyed hash: for directories of a million names, about one in twenty million has such a pair. See [Directories](design.md#directories).
 - Times outside 1677 to 2262 are stored as the nearest end of that range.
 - With page sharing, which is the default, three more: see [Page sharing](#page-sharing). `--unshared` has none of them.
@@ -73,7 +74,7 @@ Three suites that other people wrote run in CI. What is known to fail is listed 
 
 PostgreSQL runs there too, with the server killed under it and every commit it acknowledged looked for afterwards.
 
-`suites/age.sh` ages one server. What a server has been through counts in requests, forks and checkpoints more than in days, so they come as fast as they can: small requests of many kinds, sandboxes forked, changed and dropped, and streams. After each round everything made in it is removed, and the free blocks have to be what they were to the block, with no more descriptors or threads. CI does 15 minutes of it on each push and five hours a week. The longest run so far is 90 minutes on two cores: 401 million requests and 70,583 sandboxes, with at most 377 MiB of memory in the server. A heap profile over 3,000 forks that each got a file and were dropped showed nothing left behind but the number of each volume, about 20 bytes. This is one small machine for an hour and a half. It says nothing of many cores, large disks or weeks.
+`suites/age.sh` ages one server. What a server has been through counts in requests, forks and checkpoints more than in days, so they come as fast as they can: small requests of many kinds, sandboxes forked, changed and dropped, and streams. After each round everything made in it is removed, and the free blocks have to be what they were to the block, with no more descriptors or threads. CI does 15 minutes of it on each push and five hours a week. The longest run so far is 90 minutes on two cores: 401 million requests and 70,583 sandboxes, with at most 377 MiB of memory in the server. In a run of 25 rounds the allocator counted 36 to 37 MB in use after each, while the process held 61 to 140 MiB: what grows is fragments. A heap profile over 3,000 forks that each got a file and were dropped showed nothing left behind but the number of each volume, about 20 bytes. This is one small machine for an hour and a half. It says nothing of many cores, large disks or weeks.
 
 ## What was tried by hand
 
@@ -84,6 +85,9 @@ These ran once or a few times on two cores, 8 GB of memory and a virtual disk, w
 - RocksDB with 8 million writes, its compactions and four threads, then every checksum.
 - The server killed 110 times at a random moment under four writers that sync each file, `fsstress`, a stream and forks, in 50 of them while it was upgraded all the time: every one of about 80,000 files that an `fsync` had answered for was there with its bytes.
 - 226 upgrades in two minutes under fsx, `fsstress`, SQLite, and programs that hold unnamed files, maps and locks.
+- A modelled device, made by a library that gives the server's writes and flushes a rate, a latency, stalls and refusals. From 50 MB/s to 2 GB/s streams got the rate of the device, and got it again within half a second after the device stood still for 10 s. After a refusal every write fails at once and reads go on.
+- A device that is nearly full, while up to 40 programs write, sync and remove files and 40 more allocate and remove theirs: of 7,740 files written and 7,740 allocated, none was refused.
+- 116 upgrades with writes waiting for a slow device, every block compared afterwards.
 - The server short of what it needs: 10% of a core, a memory limit of 48 MiB, a memory limit shared with the program that writes, sixteen busy loops on its cores, stopped and continued, and the clock set back and forth.
 - Extremes: a million files in one directory, 3,000 directories deep, 65,000 names of one file, 5,000 forks of a volume, 500 forks in a line.
 
@@ -127,6 +131,8 @@ The rest are caveats or costs:
 - Changes run one at a time across all volumes. Reads run in parallel with each other. A read finds its blocks between changes and reads the device beside them.
 - A checkpoint is built beside the running filesystem and stops it for two short steps, together about 2 ms with 300,000 files. If the log or the device fills up before one is ready, every request waits for a whole one. A checkpoint's last step waits for the device reads in flight.
 - Nothing waits for a commit's flush, only for its two short steps.
+- Over io_uring, writers that are faster than the device hold up other requests from the same core, once four of their writes wait there. With 32 direct streams on two cores and a modelled device of 400 MB/s, a lookup took 0.2 s at the median and 3.3 s at the 99th percentile. Over `/dev/fuse` it took 0.15 and 7.7 ms.
+- Up to 32 writes that wait for the device are held in memory, 1 MiB each at most.
 
 ## Space and the log
 

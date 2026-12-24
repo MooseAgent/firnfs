@@ -70,6 +70,7 @@ let_go() {
 unrig() {
     local status=$?
     set +e
+    trap - ERR
     cd /
     let_go "$top"
     wait

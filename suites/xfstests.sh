@@ -24,6 +24,7 @@ mkdir "$work/test" "$work/scratch"
 devices=()
 unrig() {
     set +e
+    trap - ERR
     cd /
     let_go "$work/test"
     let_go "$work/scratch"

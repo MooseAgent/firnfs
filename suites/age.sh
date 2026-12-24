@@ -87,9 +87,9 @@ while [ "$SECONDS" -lt "$end" ]; do
     done
     echo "$rounds rounds, $(requests) requests, $boxes sandboxes: $blocks_now blocks free," \
         "$files_now descriptors, $threads_now threads, $memory_now MiB"
-    # twice as much is a leak long before it is a problem
+    # fragments alone made it twice as much in 24 rounds, with as much in use
     if [ "$blocks_now" != "$blocks" ] || [ "$files_now" -gt "$files" ] ||
-        [ "$threads_now" -gt "$threads" ] || [ "$memory_now" -gt $((2 * memory + 64)) ]; then
+        [ "$threads_now" -gt "$threads" ] || [ "$memory_now" -gt $((3 * memory + 64)) ]; then
         fail "round $rounds: $blocks_now blocks free, $files_now descriptors, $threads_now threads, $memory_now MiB." \
             "after the first: $blocks, $files, $threads, $memory"
     fi

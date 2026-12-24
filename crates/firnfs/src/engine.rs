@@ -3,6 +3,7 @@
 pub mod check;
 mod compact;
 mod pace;
+mod turns;
 mod upkeep;
 
 use crate::handles::{Handles, Key, Room};
@@ -26,6 +27,7 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
+use turns::Turns;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Durability {
@@ -40,8 +42,7 @@ pub struct Engine {
     state: RwLock<State>,
     /// taken under `state`: no kernel reference appears before reap
     handles: Mutex<Handles>,
-    /// held across a commit: one batch in flight
-    committing: Mutex<()>,
+    turns: Turns,
     durability: Durability,
     /// see `Engine::key`
     shared: bool,
@@ -237,7 +238,7 @@ impl Engine {
         let engine = Arc::new(Engine {
             state: RwLock::new(state),
             handles: Mutex::new(given.handles),
-            committing: Mutex::default(),
+            turns: Turns::default(),
             durability,
             shared,
             reader,

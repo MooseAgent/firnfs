@@ -1,10 +1,11 @@
 //! what happens beside requests: commits, and the log's second copy
 
+use super::turns::Turn;
 use super::{release_freed, Engine, State};
 use crate::log::say;
 use firn_core::store::{StoreError, Ticket, TWIN_STEP};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -16,11 +17,8 @@ const STEPS: u32 = 4;
 const STEPS_AT_REST: u32 = 32;
 
 impl Engine {
-    /// one flush in flight
-    pub fn turn(&self) -> MutexGuard<'_, ()> {
-        self.committing
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    pub fn turn(&self) -> Turn<'_> {
+        self.turns.take()
     }
 
     /// flush waits without `state`
@@ -29,21 +27,31 @@ impl Engine {
         self.lock().store.settle(flushed)
     }
 
-    pub fn commit(&self) -> Result<(), StoreError> {
-        let _turn = self.turn();
-        // unhashed data rides first flush, second round commits it
-        for _ in 0..2 {
-            let Some(ticket) = self.lock().store.seal()? else {
-                break;
-            };
-            self.pace.flushes();
-            let partial = ticket.partial();
-            self.land(ticket)?;
-            self.pace.landed();
-            if !partial {
-                break;
+    /// what was there before flush `since` ended. false: it is on the
+    /// device already
+    fn flush(&self, since: u64) -> Result<bool, StoreError> {
+        let Some(turn) = self.turns.flush(since) else {
+            return Ok(false);
+        };
+        // lock is let go of before the match
+        let ticket = self.lock().store.seal()?;
+        let whole = match ticket {
+            Some(ticket) => {
+                self.pace.flushes();
+                let whole = !ticket.partial();
+                self.land(ticket)?;
+                self.pace.landed();
+                whole
             }
-        }
+            None => true,
+        };
+        turn.landed(whole);
+        Ok(true)
+    }
+
+    pub fn commit(&self) -> Result<(), StoreError> {
+        let since = self.turns.begun();
+        while self.flush(since)? {}
         if self.view().due() {
             // awake already, or at it
             let _ = self.due.try_send(());

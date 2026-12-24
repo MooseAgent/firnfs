@@ -31,7 +31,8 @@ Experimental. firnfs passes its tests, other people's test suites with the excep
 - Hard links, symlinks, FIFOs, sockets, device nodes, extended attributes, `mmap`, `fallocate` and file locks. `git`, `cargo`, `tar`, SQLite in WAL mode and PostgreSQL run on it.
 - A storage engine with [machine-checked proofs](#what-is-proved), run in CI.
 - Upgrades without unmounting: programs keep their open files and wait for some milliseconds.
-- One static file of 2.5 MB, which is all its container image holds.
+- Built on itself. Each release is compiled in containers whose roots are firnfs forks, and has to match a build on overlayfs byte for byte.
+- One static file of 2.5 MB. Its container image holds that and the snapshotter, and nothing else.
 - FUSE over io_uring on Linux 6.14 and later, with `/dev/fuse` as the fallback.
 
 ## What happens to your data
@@ -73,7 +74,9 @@ Only a sealed volume can be forked. Sealing is what lets a fork rely on the file
 
 ```console
 $ cargo static
-$ docker build -t firnfs .
+$ (cd snapshotter && CGO_ENABLED=0 go build -o ../target/release/firnfs-snapshotter .)
+$ docker build -t firnfs -f release/Dockerfile target/release
+$ mkdir -p /srv/firn
 $ docker run --rm -v /var/lib/firnfs:/data firnfs mkfs /data/disk.img 64G
 $ docker run -d --name firnfs --device /dev/fuse --cap-add SYS_ADMIN \
       --security-opt apparmor=unconfined -v /var/lib/firnfs:/data \
@@ -82,7 +85,9 @@ $ docker run -d --name firnfs --device /dev/fuse --cap-add SYS_ADMIN \
 $ docker run --rm -v /srv/firn/1:/work alpine touch /work/file
 ```
 
-`cargo static` links libc in, and the image is that one file. These are the least privileges it starts with: [docs/usage.md](docs/usage.md#docker) has the ones that make it fast, and how to upgrade it in place. In CI a container builds firnfs on a volume served from this image, and the result has to equal a build beside it byte for byte.
+The image is the server and the snapshotter, both static. These are the least privileges the server starts with: [docs/usage.md](docs/usage.md#docker) has the ones that make it fast, and how to upgrade it in place.
+
+CI builds every commit on firnfs. An earlier firnfs serves a filesystem: the image of the last release, or one made on the runner while there is no release. containerd unpacks the Rust and Go toolchains into volumes of it, and the two programs are compiled in forks. They have to equal a build on overlayfs byte for byte, and a second build on the firnfs that came out. In one CI run on x86-64 the two builds on firnfs took 61 and 63 s and the one on overlayfs 65 s, pulls included. [docs/release.md](docs/release.md) has the rest.
 
 ### With containerd
 
@@ -90,8 +95,7 @@ An image layer is a sealed volume and a container is a fork of one. The snapshot
 
 ```console
 $ go build -o firnfs-snapshotter ./snapshotter
-$ firnfs-snapshotter -mount /mnt/firn -root /var/lib/firnfs-snapshotter \
-      -address /run/firnfs-snapshotter.sock
+$ firnfs-snapshotter -mount /mnt/firn
 ```
 
 Add it to `/etc/containerd/config.toml`:
@@ -99,12 +103,12 @@ Add it to `/etc/containerd/config.toml`:
 ```toml
 [proxy_plugins.firnfs]
   type = "snapshot"
-  address = "/run/firnfs-snapshotter.sock"
+  address = "/run/firnfs/snapshotter.sock"
 
 # The same socket unpacks layers: each goes to its volume as one stream.
 [proxy_plugins.firnfs-layers]
   type = "diff"
-  address = "/run/firnfs-snapshotter.sock"
+  address = "/run/firnfs/snapshotter.sock"
 [plugins."io.containerd.service.v1.diff-service"]
   default = ["firnfs-layers", "walking"]
 
@@ -196,6 +200,7 @@ A volume's tree is a trie with reference-counted nodes. A fork takes a reference
 - [docs/proof.md](docs/proof.md): what is proved, what is assumed, what is not covered
 - [docs/performance.md](docs/performance.md): all measurements and how they were taken
 - [docs/limits.md](docs/limits.md): where firnfs falls short of POSIX, and where it does what POSIX allows and ext4 does not
+- [docs/release.md](docs/release.md): what a release holds, how it is built on firnfs, and which CI job may write what
 - [docs/roadmap.md](docs/roadmap.md): what comes next
 
 ## Building and testing
@@ -206,7 +211,7 @@ $ cargo test --workspace
 $ sudo suites/pjdfstest.sh target/release/firnfs
 ```
 
-`suites/` holds what runs other people's tests and programs on a mount: pjdfstest, xfstests, PostgreSQL with the server killed under it, a soak that upgrades and kills the server and compares every byte, a run that ages one server and looks for anything it does not give back, and the container image with firnfs built on it. CI runs all six on every push, and the soak and the ageing run for five hours every week.
+`suites/` holds what runs other people's tests and programs on a mount: pjdfstest, xfstests, PostgreSQL with the server killed under it, a soak that upgrades and kills the server and compares every byte, a run that ages one server and looks for anything it does not give back, and the container image run as the docs say. CI runs all six on every push, on the programs it built on firnfs for the release, and the soak and the ageing run for five hours every week.
 
 Checking the proofs needs Verus `0.2026.12.06.d8ac11a`, with `verus` and `cargo-verus` on `PATH`. A plain `cargo build` ignores the proofs, so Verus is not needed to build or run firnfs.
 

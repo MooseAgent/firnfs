@@ -140,16 +140,20 @@ An image can be copied as a file only while it is not mounted.
 
 ## Docker
 
-The server runs from an image that holds one file, the program. No image is published yet, so make it from a checkout:
+The image holds two static programs and nothing else: `/firnfs`, which it starts, and `/firnfs-snapshotter` for [containerd](#containerd). No image is published yet, so make it from a checkout:
 
 ```console
 $ cargo static
-$ docker build -t firnfs .
+$ (cd snapshotter && CGO_ENABLED=0 go build -o ../target/release/firnfs-snapshotter .)
+$ docker build -t firnfs -f release/Dockerfile target/release
 ```
+
+`release/build.sh` builds the two programs the way a release has them: see [release.md](release.md).
 
 Make a filesystem and serve it:
 
 ```console
+$ mkdir -p /srv/firn
 $ docker run --rm -v /var/lib/firnfs:/data firnfs mkfs /data/disk.img 64G
 $ docker run -d --name firnfs --restart unless-stopped --network none \
       --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
@@ -196,7 +200,7 @@ $ docker exec firnfs /firnfs upgrade /srv/firn
 
 `docker stop` is the SIGTERM of [Stopping](#stopping): the mount point is detached and the server ends when the last file on it is closed. Docker kills it 10 seconds later if it has not, unless `--stop-timeout` gives it longer.
 
-`suites/image.sh` does all of the above with an image made from the binary it is given, and then has a container build firnfs on a fork: see [limits.md](limits.md#test-suites).
+`suites/image.sh` does all of the above with an image made from the programs it is given.
 
 ## containerd
 
@@ -204,17 +208,17 @@ Run the snapshotter beside a mounted filesystem and name it in containerd's conf
 
 ```
 go build -o firnfs-snapshotter ./snapshotter
-firnfs-snapshotter -mount /mnt/firn -root /var/lib/firnfs-snapshotter -address /run/firnfs-snapshotter.sock
+firnfs-snapshotter -mount /mnt/firn
 
 # /etc/containerd/config.toml
 [proxy_plugins.firnfs]
   type = "snapshot"
-  address = "/run/firnfs-snapshotter.sock"
+  address = "/run/firnfs/snapshotter.sock"
 
 # The same socket unpacks layers: each goes to its volume as one stream.
 [proxy_plugins.firnfs-layers]
   type = "diff"
-  address = "/run/firnfs-snapshotter.sock"
+  address = "/run/firnfs/snapshotter.sock"
 [plugins."io.containerd.service.v1.diff-service"]
   default = ["firnfs-layers", "walking"]
 
@@ -228,6 +232,19 @@ firnfs-snapshotter -mount /mnt/firn -root /var/lib/firnfs-snapshotter -address /
 ctr images pull --snapshotter firnfs docker.io/library/alpine:latest
 ctr run --rm -t --snapshotter firnfs docker.io/library/alpine:latest demo sh
 ```
+
+The [image](#docker) has the snapshotter too. It runs beside the server's container and needs no privilege:
+
+```console
+$ docker run -d --name firnfs-snapshotter --restart unless-stopped --network none \
+      --entrypoint /firnfs-snapshotter \
+      -v /run/firnfs:/run/firnfs -v /run/containerd:/run/containerd \
+      -v /var/lib/firnfs-snapshotter:/var/lib/firnfs-snapshotter \
+      --mount type=bind,src=/srv,dst=/srv,bind-propagation=rslave \
+      firnfs -mount /srv/firn
+```
+
+The mount point has to be at the same path in this container and on the host, because containerd binds the paths the snapshotter names. `rslave` lets the mount of a server that starts later reach the container. `release/build.sh` builds firnfs on a snapshotter that runs this way.
 
 Prepare is a fork, Commit is a seal, Remove is a drop, and a snapshot reaches the runtime as a bind mount of its volume's directory. The `firnfs-layers` plugin reads a layer from containerd's content store, at the socket `-containerd` names, and writes it to the volume's `.tar` file ([design.md](design.md#layers-as-streams)). For a snapshot that is not a firnfs volume it declines, and containerd's own unpacker, `walking`, takes over. Leave the plugin out and every layer is unpacked file by file through the mount, which works and is slower. A container's root is then one filesystem with nothing stacked on it, and every container is served from one mount. containerd's snapshotter suite passes.
 

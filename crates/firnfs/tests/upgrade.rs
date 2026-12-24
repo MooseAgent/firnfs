@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -172,6 +173,13 @@ fn programs_go_on_over_upgrades_unshared() {
     upgrades("upgrades-unshared", &["--unshared"]);
 }
 
+/// by a process of its own: one that another test starts meanwhile would
+/// have the copy open for writing, and nobody can run it then
+fn copy(from: &Path, to: &Path) {
+    let done = Command::new("cp").arg(from).arg(to).status().unwrap();
+    assert!(done.success());
+}
+
 /// what cannot take its place leaves the server as it is
 #[test]
 fn an_upgrade_that_cannot_be_changes_nothing() {
@@ -180,7 +188,7 @@ fn an_upgrade_that_cannot_be_changes_nothing() {
     };
     let real = bench.program.clone();
     bench.program = bench.root.join("firnfs");
-    fs::copy(&real, &bench.program).unwrap();
+    copy(&real, &bench.program);
     bench.mount();
     let kept = bench.mnt().join("kept");
     let mut open = File::create(&kept).unwrap();
@@ -207,7 +215,7 @@ fn an_upgrade_that_cannot_be_changes_nothing() {
     assert!(refused.contains("No such file"), "{refused}");
     there(&bench, &mut open, 3);
     // a stream would be lost with the process
-    fs::copy(&real, &bench.program).unwrap();
+    copy(&real, &bench.program);
     let vol = bench.fork(0);
     let mut stream = (OpenOptions::new().write(true))
         .custom_flags(libc::O_DIRECT)
@@ -237,12 +245,12 @@ fn no_upgrade_to_a_program_on_the_mount() {
     };
     let real = bench.program.clone();
     bench.program = bench.top().join("firnfs");
-    fs::copy(&real, &bench.program).unwrap();
+    copy(&real, &bench.program);
     bench.options = &["--volume", "1"];
     bench.mount();
     // the mount covers the one it came from
     assert!(!bench.program.exists());
-    fs::copy(&real, &bench.program).unwrap();
+    copy(&real, &bench.program);
     let refused = bench.upgrade().unwrap_err();
     assert!(refused.contains("filesystem it serves"), "{refused}");
     assert_eq!(fs::read(&bench.program).unwrap(), fs::read(&real).unwrap());

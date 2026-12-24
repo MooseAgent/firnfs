@@ -84,13 +84,19 @@ Each successful operation is appended, encoded, to a pending buffer. A commit ap
 
 The flush runs outside the store. Operations go on meanwhile and collect in the next batch. Their data lands only in free blocks, so it cannot disturb the batch being flushed.
 
+One batch is in flight at a time, but an `fsync` does not wait for a turn to flush. It waits for flushes that begin after it arrived, whoever starts them (`engine/turns.rs`). One is enough if it takes everything pending, and two always are, because what a flush leaves out for [want of a digest](#what-gets-hashed) the next one takes. So callers that arrive during a flush share the ones after it, and none can lose the race for a turn again and again. With a flush of 100 µs, one thread that appends 512 bytes and calls `fsync` does so 4,500 times a second, 16 threads together 20,700 times.
+
 ### Writers faster than the device
 
 There is one history, so an `fsync` waits for everything written before it, in any volume. Data goes to free blocks as it arrives, through the host's page cache if the image is a file, and what has piled up there decides how long the next flush takes. Four programs streaming 1 MiB writes made a small `fsync` beside them wait 1.5 to 2.2 s at the median.
 
-So a write waits before it is applied when more has been written since the last flush than the device takes in a tenth of a second (`engine/pace.rs`). The rate is what the flushes show: bytes covered over time taken, and a flush that is still going counts with the time it has taken so far. A pile of up to 32 MB is let through if the device takes it in 0.2 s, because more flushes of less would keep a fast device no longer busy. The waits come out as the device's own rate: writes that wait get a turn each, one after the other, and one write waits at most 250 ms, since other requests come by the same queue.
+So there is a window on the bytes that are written and not flushed, as a network connection has one on what is sent and not acknowledged (`engine/pace.rs`). A write that finds it full waits before it is applied, and a flush that lands lets the next ones in. A flush begins once half a window waits for one, and the other half fills while it runs. The time a flush took sizes the window to what the device takes in 50 ms. One flush widens it by at most a quarter and narrows it by at most three quarters.
 
-Holding writes costs the stream nothing that we could measure, 2 to 5% with the noise as large. The streams' `fsync` neighbour above waits 120 to 175 ms at the median instead.
+The window is never narrower than 8 MiB. Half of that still shows how fast the device is, so writers are back at the device's rate as soon as a device or a server that stood still goes on. Holding writers to an estimated rate does not have this property: a low estimate makes small flushes, and a small flush cannot show that the device is faster.
+
+One write waits at most 250 ms, since other requests come by the same queue. A write of up to 64 KiB may go over the window by an eighth of it: it adds little, and would otherwise wait as long as a large one.
+
+On a modelled device of 400 MB/s, four streams get 397 MB/s, and a small `fsync` beside them waits 90 ms at the median and 140 at the 99th percentile.
 
 ### Recovery
 

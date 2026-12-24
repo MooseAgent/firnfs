@@ -163,7 +163,7 @@ Some of what they say:
 - A caller who may not keep a set-uid bit cannot change that file's bytes.
 - A write never touches a block that any file, in any volume, still refers to.
 
-The proofs are stated against a model of about 1,800 lines in `crates/firn-core/src/model`, which is the part to read to judge them. They assume the device behaves as `disk/mod.rs` describes and that nobody can find two inputs with the same BLAKE3 digest. They do not cover the FUSE layer and the server around the engine, about 6,400 lines that are tested and not verified. [docs/proof.md](docs/proof.md) has the full list.
+The proofs are stated against a model of about 1,800 lines in `crates/firn-core/src/model`, which is the part to read to judge them. They assume the device behaves as `disk/mod.rs` describes and that nobody can find two inputs with the same BLAKE3 digest. They do not cover the FUSE layer and the server around the engine, about 8,300 lines that are tested and not verified. [docs/proof.md](docs/proof.md) has the full list.
 
 The tests also crash a simulated device at random points and check what recovery returns, and run thousands of random operations against firnfs and a plain directory side by side.
 

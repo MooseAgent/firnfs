@@ -16,3 +16,4 @@ generic/252  # the same
 generic/441  # after a failed write every change fails until a remount
 generic/484  # the same
 generic/563  # what the server writes is not charged to the caller's cgroup
+generic/003  # a read does not move the access time

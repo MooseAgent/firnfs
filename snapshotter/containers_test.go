@@ -92,12 +92,12 @@ func TestContainers(t *testing.T) {
 
 	t.Run("an upgrade of the server goes unnoticed", func(t *testing.T) {
 		b := h.start(t, "stays", image, idle)
-		b.must(0, "echo 'i=0; while echo $i; do i=$((i+1)); done' > /count; setsid sh /count > /counted 2> /failed < /dev/null &")
+		b.must(0, "echo 'echo $$ > /pid; i=0; while echo $i; do i=$((i+1)); done' > /count; setsid sh /count > /counted 2> /failed < /dev/null &")
 		for range 5 {
 			h.upgrade(t)
 			time.Sleep(200 * time.Millisecond)
 		}
-		b.must(0, "pkill -f /count; ! test -s /failed; seq 0 $(($(wc -l < /counted) - 1)) | cmp - /counted")
+		b.must(0, "kill $(cat /pid); ! test -s /failed; seq 0 $(($(wc -l < /counted) - 1)) | cmp - /counted")
 	})
 
 	t.Run("a removed container's volume is dropped", func(t *testing.T) {

@@ -40,6 +40,7 @@ jobs:
       - name: Test the io_uring transport
         run: |
           sudo modprobe fuse
+          echo "::notice::kernel $(uname -r)"
           flag=/sys/module/fuse/parameters/enable_uring
           if [ ! -e "$flag" ]; then
             echo "::warning::kernel $(uname -r) has no FUSE over io_uring; transport not tested"

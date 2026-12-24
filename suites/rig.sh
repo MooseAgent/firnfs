@@ -104,6 +104,7 @@ judge() {
     known=$(sed 's/#.*//' "$1" | awk 'NF { print $1 }' | sort -u)
     new=$(comm -23 <(echo "$failed") <(echo "$known") | awk 'NF')
     echo "known to fail and did not: $(comm -13 <(echo "$failed") <(echo "$known") | xargs)"
-    [ -z "$new" ] || { echo "failed: $new"; return 1; }
+    # the prefix puts it on the run's page
+    [ -z "$new" ] || { echo "${GITHUB_ACTIONS:+::error::}failed:" $new; return 1; }
     echo "failed: only what is known to"
 }

@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, probe]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -441,3 +441,111 @@ jobs:
               -H 'Content-Type: application/octet-stream' --input "$file" --silent
           done
           gh api -X PATCH "repos/$GH_REPO/releases/$draft" -F draft=false --jq .html_url
+
+  probe-publish:
+    needs: [build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      image: ${{ steps.push.outputs.image }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      amd64: ${{ needs.build.outputs.amd64 }}
+      arm64: ${{ needs.build.outputs.arm64 }}
+    steps:
+      - name: Read the version
+        id: version
+        run: |
+          trap 'echo "::error::line $LINENO: $BASH_COMMAND: $(tr "\n" " " <err | cut -c1-300)"' ERR
+          gh --version | head -1 | sed 's/^/::notice::/'
+          version=$(gh api "repos/$GH_REPO/contents/Cargo.toml?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw' 2>err | sed -n 's/^version = "\(.*\)"$/\1/p')
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/v$version" --jq '.[].ref' 2>err)
+          echo "::notice::version $version, matching tags: [$tags]"
+          if grep -qx "refs/tags/v$version" <<<"$tags"; then
+            echo "::notice::$version is released"
+          else
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Take what was built
+        if: steps.version.outputs.version
+        run: |
+          trap 'echo "::error::line $LINENO: $BASH_COMMAND: $(tr "\n" " " <err | cut -c1-300)"' ERR
+          for arch in amd64 arm64; do
+            gh run download "$GITHUB_RUN_ID" -n "programs-$arch" -D "$arch" 2>err
+            [ "$(cd "$arch" && sha256sum firnfs firnfs-snapshotter)" = "${!arch}" ]
+          done
+          echo "::notice::downloaded in the run and equal to the outputs: $(ls amd64 arm64 | tr '\n' ' ')"
+      - name: Push one image for both kinds of machine
+        id: push
+        if: steps.version.outputs.version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          trap 'echo "::error::line $LINENO: $BASH_COMMAND: $(tr "\n" " " <err | cut -c1-300)"' ERR
+          docker run -d -q -p 5000:5000 mirror.gcr.io/library/registry:2 >/dev/null 2>err
+          docker version -f '::notice::docker {{.Server.Version}}, buildx {{index .Client.Plugins 0 | printf "%v"}}' 2>/dev/null || docker version -f '::notice::docker {{.Server.Version}}'
+          image=localhost:5000/${GH_REPO,,}
+          gh api "repos/$GH_REPO/contents/release/Dockerfile?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw' > Dockerfile 2>err
+          for arch in amd64 arm64; do
+            docker build -q --provenance=false --platform "linux/$arch" -t "$image:$VERSION-$arch" -f Dockerfile "$arch" 2>err
+            docker push -q "$image:$VERSION-$arch" 2>err
+          done
+          docker buildx imagetools create -t "$image:$VERSION" -t "$image:latest" \
+            "$image:$VERSION-amd64" "$image:$VERSION-arm64" 2>err
+          digest=$(docker buildx imagetools inspect "$image:$VERSION" --format '{{json .Manifest}}' 2>err | jq -r .digest)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "::notice::index $digest: $(docker buildx imagetools inspect "$image:$VERSION" | grep Platform | tr -s ' \n' ' ')"
+          docker run --rm "$image@$digest" version | sed 's/^/::notice::the pulled image says /'
+          echo "image=ghcr.io/${GH_REPO,,}@$digest" >> "$GITHUB_OUTPUT"
+
+  probe-release:
+    needs: [build, probe-publish]
+    if: needs.probe-publish.outputs.version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.probe-publish.outputs.version }}
+      IMAGE: ${{ needs.probe-publish.outputs.image }}
+      amd64: ${{ needs.build.outputs.amd64 }}
+      arm64: ${{ needs.build.outputs.arm64 }}
+    steps:
+      - name: Take what was built
+        run: |
+          trap 'echo "::error::line $LINENO: $BASH_COMMAND: $(tr "\n" " " <err | cut -c1-300)"' ERR
+          mkdir files
+          for arch in amd64 arm64; do
+            gh run download "$GITHUB_RUN_ID" -n "programs-$arch" -D "$arch" 2>err
+            [ "$(cd "$arch" && sha256sum firnfs firnfs-snapshotter)" = "${!arch}" ]
+            mv "$arch/firnfs" "files/firnfs-linux-$arch"
+            mv "$arch/firnfs-snapshotter" "files/firnfs-snapshotter-linux-$arch"
+          done
+          echo "$IMAGE" > files/image
+      - name: Release, as a draft that is deleted
+        run: |
+          trap 'echo "::error::line $LINENO: $BASH_COMMAND: $(tr "\n" " " <err | cut -c1-300)"' ERR
+          gh api "repos/$GH_REPO/releases" --paginate \
+            --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" 2>err |
+            while read -r left; do gh api -X DELETE "repos/$GH_REPO/releases/$left"; done
+          draft=$(gh api "repos/$GH_REPO/releases" -f "tag_name=$TAG" -f "name=$TAG" \
+            -f "target_commitish=$GITHUB_SHA" -F draft=true -F generate_release_notes=true --jq .id 2>err)
+          for file in files/*; do
+            gh api "https://uploads.github.com/repos/$GH_REPO/releases/$draft/assets?name=${file#files/}" \
+              -H 'Content-Type: application/octet-stream' --input "$file" --silent 2>err
+          done
+          gh api "repos/$GH_REPO/releases/$draft" --jq '"::notice::draft \(.draft), tag \(.tag_name), target \(.target_commitish), immutable \(.immutable), assets: \([.assets[] | "\(.name) \(.size)"] | join(", "))"' 2>err
+          echo "::notice::tags after the draft: [$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref' 2>err)]"
+          again=$(gh api "repos/$GH_REPO/releases" --paginate --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" 2>err)
+          echo "::notice::found again by tag name: $([ "$again" = "$draft" ] && echo yes || echo "no: $again")"
+          gh api -X DELETE "repos/$GH_REPO/releases/$draft" 2>err
+          echo "::notice::drafts left: [$(gh api "repos/$GH_REPO/releases" --paginate --jq '.[] | select(.draft) | .id' 2>err)]"

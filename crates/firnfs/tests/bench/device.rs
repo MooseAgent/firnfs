@@ -173,7 +173,14 @@ impl Attached {
         std::fs::create_dir_all(at).unwrap();
         let device = Arc::new(Device::new(bytes));
         let served = device.clone();
-        let fuse = firn_fuse::mount(at, "fsname=device").unwrap();
+        let fuse = firn_fuse::mount(&firn_fuse::Mount {
+            at,
+            source: Path::new("device"),
+            subtype: "device",
+            block: None,
+            flags: &[],
+        })
+        .unwrap();
         thread::spawn(move || firn_fuse::serve(fuse, served, Default::default()).unwrap());
         Attached {
             device,

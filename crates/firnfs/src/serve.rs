@@ -9,7 +9,7 @@ use crate::{parse_size, volume, Failure, USAGE};
 use firn_core::digest;
 use firn_core::disk::FileDisk;
 use firn_core::model::{Vol, BLOCK};
-use firn_fuse::Connection;
+use firn_fuse::{Connection, FLAGS};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -33,28 +33,9 @@ struct Options {
     /// None: the directory of volumes
     volume: Option<Vol>,
     background: bool,
-    /// for `fusermount3`
+    /// of `firn_fuse::FLAGS`
     flags: Vec<String>,
 }
-
-/// what mount(8) and fstab say about any filesystem, passed on
-const FLAGS: &[&str] = &[
-    "ro",
-    "rw",
-    "suid",
-    "nosuid",
-    "dev",
-    "nodev",
-    "exec",
-    "noexec",
-    "sync",
-    "async",
-    "dirsync",
-    "atime",
-    "noatime",
-    "nodiratime",
-    "relatime",
-];
 
 /// theirs alone
 const IGNORED: &[&str] = &[
@@ -94,7 +75,7 @@ impl Options {
                 self.tuning.hash_budget = parse_size(given()?)?;
                 return Ok(true);
             }
-            name if FLAGS.contains(&name) => self.flags.push(name.to_string()),
+            name if FLAGS.iter().any(|flag| flag.0 == name) => self.flags.push(name.to_string()),
             name if IGNORED.contains(&name) || name.starts_with("x-") => {}
             name => return Err(format!("unknown mount option: {name}\n\n{USAGE}").into()),
         }
@@ -193,7 +174,6 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
     // the kernel makes the device its own then: it tells of sync and
     // syncfs, and umount waits for the last commit
     let backed = privileged && claim.is_device();
-    let flags = mount_flags(image, privileged, backed, &options.flags);
     // resolved first: a path below the mount is a request to us
     let at = (mountpoint.canonicalize()).map_err(|e| format!("{}: {e}", mountpoint.display()))?;
     let start = Start {
@@ -206,7 +186,13 @@ fn run(image: &Path, mountpoint: &Path, options: Options) -> Result<(), Failure>
         upgrades: 0,
     };
     let _claim = (!backed).then_some(claim);
-    let dev = firn_fuse::mount(&start.at, &flags)?;
+    let dev = firn_fuse::mount(&firn_fuse::Mount {
+        at: &start.at,
+        source: &start.image,
+        subtype: "firnfs",
+        block: backed.then_some(BLOCK),
+        flags: &options.flags,
+    })?;
     let mount = Mount::new(engine.clone(), options.volume);
     signals.watch(engine.clone(), start.at.clone());
     ready(starter);
@@ -360,28 +346,6 @@ pub fn released<T>(open: impl Fn() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
-/// kernel checks permissions. root's mount serves container roots
-fn mount_flags(image: &Path, privileged: bool, backed: bool, asked: &[String]) -> String {
-    let source = image.canonicalize().unwrap_or_else(|_| image.to_path_buf());
-    let source = source
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace(',', "\\,");
-    let rights = match privileged {
-        true => "allow_other,suid,dev",
-        false => "nosuid,nodev",
-    };
-    let mut flags = format!("fsname={source},subtype=firnfs,default_permissions,{rights}");
-    if backed {
-        flags.push_str(&format!(",blkdev,blksize={BLOCK}"));
-    }
-    for flag in asked {
-        flags.push(',');
-        flags.push_str(flag);
-    }
-    flags
-}
-
 /// linux/prctl.h
 const PR_SET_IO_FLUSHER: libc::c_int = 57;
 
@@ -475,10 +439,7 @@ impl Signals {
                 at.display()
             ));
             let _ = engine.commit();
-            let _ = Command::new("fusermount3")
-                .args(["-u", "-z", "--"])
-                .arg(&at)
-                .status();
+            firn_fuse::detach(&at);
             self.wait();
             let _ = engine.commit();
             say("asked again to stop: users still there lose the filesystem");

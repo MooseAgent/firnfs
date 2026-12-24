@@ -1,9 +1,12 @@
-//! `fusermount3` mounts, hands back `/dev/fuse`
+//! the mount. root asks the kernel, anyone else asks `fusermount3`
 
-use std::fs;
+use std::ffi::CString;
+use std::fmt::Display;
+use std::fs::{self, File};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -42,10 +45,123 @@ fn receive_fd(socket: &UnixStream) -> io::Result<OwnedFd> {
     }
 }
 
-/// `options`: for `fusermount3 -o`
-pub fn mount(mountpoint: &Path, options: &str) -> io::Result<OwnedFd> {
+/// what to mount. root's mount serves all users, with set-id files and
+/// device nodes, as a container's root needs. anyone else's is their own
+pub struct Mount<'a> {
+    pub at: &'a Path,
+    /// shown as the device
+    pub source: &'a Path,
+    pub subtype: &'a str,
+    /// the source is a block device, of blocks this long: the kernel
+    /// makes it its own. root only
+    pub block: Option<u64>,
+    /// words of `FLAGS`
+    pub flags: &'a [String],
+}
+
+/// what mount(8) says about any filesystem: the bit, and whether the
+/// word sets it
+pub const FLAGS: &[(&str, libc::c_ulong, bool)] = &[
+    ("ro", libc::MS_RDONLY, true),
+    ("rw", libc::MS_RDONLY, false),
+    ("nosuid", libc::MS_NOSUID, true),
+    ("suid", libc::MS_NOSUID, false),
+    ("nodev", libc::MS_NODEV, true),
+    ("dev", libc::MS_NODEV, false),
+    ("noexec", libc::MS_NOEXEC, true),
+    ("exec", libc::MS_NOEXEC, false),
+    ("sync", libc::MS_SYNCHRONOUS, true),
+    ("async", libc::MS_SYNCHRONOUS, false),
+    ("dirsync", libc::MS_DIRSYNC, true),
+    ("noatime", libc::MS_NOATIME, true),
+    ("atime", libc::MS_NOATIME, false),
+    ("nodiratime", libc::MS_NODIRATIME, true),
+    ("relatime", libc::MS_RELATIME, true),
+];
+
+fn root() -> bool {
+    // SAFETY: cannot fail
+    unsafe { libc::geteuid() == 0 }
+}
+
+fn named(what: impl Display, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
+fn c_string(bytes: impl Into<Vec<u8>>) -> io::Result<CString> {
+    CString::new(bytes).map_err(io::Error::other)
+}
+
+/// the mount, and the kernel's end of it
+pub fn mount(mount: &Mount) -> io::Result<OwnedFd> {
     // before the mount: after it a look at the path is a request
-    let at = mountpoint.canonicalize()?;
+    let at = mount.at.canonicalize()?;
+    let dev = match root() {
+        true => ask_kernel(mount)?,
+        false => ask_helper(mount)?,
+    };
+    widen(&at);
+    Ok(dev)
+}
+
+/// root needs no helper, and no libfuse where it runs
+fn ask_kernel(mount: &Mount) -> io::Result<OwnedFd> {
+    let dev = (File::options().read(true).write(true).open("/dev/fuse"))
+        .map_err(|e| named("/dev/fuse", e))?;
+    let flags = mount.flags.iter().fold(0, |flags, word| {
+        match FLAGS.iter().find(|(name, ..)| name == word) {
+            Some((_, bit, true)) => flags | bit,
+            Some((_, bit, false)) => flags & !bit,
+            None => flags,
+        }
+    });
+    let mut data = format!(
+        "fd={},rootmode=40000,user_id=0,group_id=0,default_permissions,allow_other",
+        dev.as_raw_fd()
+    );
+    let kind = match mount.block {
+        Some(len) => {
+            data.push_str(&format!(",blksize={len}"));
+            "fuseblk"
+        }
+        None => "fuse",
+    };
+    let source = c_string(mount.source.as_os_str().as_bytes())?;
+    let at = c_string(mount.at.as_os_str().as_bytes())?;
+    let kind = c_string(format!("{kind}.{}", mount.subtype))?;
+    let data = c_string(data)?;
+    // SAFETY: strings end with a zero and outlive the call
+    let done = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            at.as_ptr(),
+            kind.as_ptr(),
+            flags,
+            data.as_ptr().cast(),
+        )
+    };
+    match done {
+        0 => Ok(dev.into()),
+        _ => Err(named(
+            format_args!("mount at {}", mount.at.display()),
+            io::Error::last_os_error(),
+        )),
+    }
+}
+
+/// set-uid root: it mounts for a user what is theirs alone
+fn ask_helper(mount: &Mount) -> io::Result<OwnedFd> {
+    let source = (mount.source.to_string_lossy())
+        .replace('\\', "\\\\")
+        .replace(',', "\\,");
+    let mut options = format!(
+        "fsname={source},subtype={},default_permissions,nosuid,nodev",
+        mount.subtype
+    );
+    for flag in mount.flags {
+        options.push(',');
+        options.push_str(flag);
+    }
     let (ours, theirs) = UnixStream::pair()?;
     let theirs_fd = theirs.as_raw_fd();
     let mut helper = Command::new("fusermount3");
@@ -53,7 +169,7 @@ pub fn mount(mountpoint: &Path, options: &str) -> io::Result<OwnedFd> {
         .arg("-o")
         .arg(options)
         .arg("--")
-        .arg(mountpoint)
+        .arg(mount.at)
         .env("_FUSE_COMMFD", theirs_fd.to_string());
     // SAFETY: only `fcntl` between fork and exec, async-signal-safe
     unsafe {
@@ -62,14 +178,28 @@ pub fn mount(mountpoint: &Path, options: &str) -> io::Result<OwnedFd> {
             _ => Ok(()),
         });
     }
-    let mut helper = helper.spawn()?;
+    let mut helper = helper.spawn().map_err(|e| named("fusermount3", e))?;
     drop(theirs);
     let dev = receive_fd(&ours);
     if !helper.wait()?.success() {
         return Err(io::Error::other("fusermount3 failed"));
     }
-    widen(&at);
     dev
+}
+
+/// no new users. those there are keep their files
+pub fn detach(at: &Path) {
+    if root() {
+        if let Ok(at) = c_string(at.as_os_str().as_bytes()) {
+            // SAFETY: string ends with a zero and outlives the call
+            unsafe { libc::umount2(at.as_ptr(), libc::MNT_DETACH) };
+        }
+    } else {
+        let _ = Command::new("fusermount3")
+            .args(["-u", "-z", "--"])
+            .arg(at)
+            .status();
+    }
 }
 
 /// kernel's defaults for a FUSE mount: dirty pages capped at 1% of
